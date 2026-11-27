@@ -1,0 +1,64 @@
+{
+  "listen": "0.0.0.0:7900",
+  "cache_dir": "/var/lib/dtfs/cache",
+  "local_backend": null,
+  "s3": {
+    "endpoint": "https://s3.example.invalid",
+    "bucket": "dtfs",
+    "prefix": "ci-data/",
+    "region": "us-east-1",
+    "access_key_env": "DTFS_S3_ACCESS_KEY",
+    "secret_key_env": "DTFS_S3_SECRET_KEY"
+  },
+  "web_dir": "/opt/dtfs/web",
+  "production": true,
+  "users": [
+    {
+      "username": "ci",
+      "password_env": "DTFS_CI_PASSWORD",
+      "token_env": "DTFS_CI_TOKEN",
+      "s3_secret_env": "DTFS_CI_S3_SECRET",
+      "uid": 1000,
+      "gid": 1000,
+      "test_only": false
+    }
+  ],
+  "workers": 8,
+  "limits": {
+    "memory_bytes": 536870912,
+    "hot_bytes": 134217728,
+    "inflight_bytes": 67108864,
+    "metadata_bytes": 134217728,
+    "disk_bytes": 17179869184,
+    "logical_bytes": 68719476736,
+    "max_inodes": 100000,
+    "max_handles": 8192,
+    "max_snapshots": 128,
+    "list_entries": 100000,
+    "max_request_bytes": 8388608,
+    "grouped_overwrites": false
+  },
+  "native_listen": null,
+  "native_workers": 8,
+  "hot": {
+    "enabled": true,
+    "entries": 1048576,
+    "epoch_ms": 600000
+  },
+  "prefetch": {
+    "enabled": true,
+    "max_dirs": 4096,
+    "max_dir_entries": 1048576,
+    "max_meta_bytes": 67108864,
+    "max_files": 1024,
+    "max_blob_bytes": 268435456,
+    "max_file_bytes": 16777216,
+    "frame_bytes": 1048576,
+    "min_recent_reads": 2
+  },
+  "meta_cache": {
+    "entries": 4096,
+    "bytes": 33554432,
+    "max_listing_entries": 65536
+  }
+}

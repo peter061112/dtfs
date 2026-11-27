@@ -1,0 +1,32 @@
+{
+  "listen": "0.0.0.0:7900",
+  "health_listen": "0.0.0.0:7901",
+  "native_listen": "0.0.0.0:7922",
+  "cache_dir": "/var/lib/dtfs/cache",
+  "web_dir": null,
+  "production": false,
+  "checkpoint_interval_ms": 1000,
+  "profile": "performance",
+  "limits": {
+    "memory_bytes": 805306368,
+    "hot_bytes": 134217728,
+    "inflight_bytes": 268435456,
+    "metadata_bytes": 117440512,
+    "disk_bytes": 4294967296,
+    "logical_bytes": 17179869184,
+    "max_inodes": 200000,
+    "max_handles": 32768,
+    "max_snapshots": 128,
+    "list_entries": 200000,
+    "max_request_bytes": 8388608,
+    "page_overwrites": true,
+    "grouped_overwrites": true,
+    "packed_overwrites": true,
+    "compact_group_overwrites": false,
+    "checkpoint_group_packs": true,
+    "checkpoint_compression": true,
+    "checkpoint_page_deltas": true,
+    "volatile_packed_writes": true,
+    "volatile_raw_extents": true
+  }
+}

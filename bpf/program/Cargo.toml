@@ -1,0 +1,19 @@
+[package]
+name = "dtfs-bpf-program"
+version = "0.1.4"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace]
+
+[dependencies]
+aya-ebpf = "=0.1.1"
+
+[[bin]]
+name = "dtfs-observer"
+path = "src/main.rs"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1

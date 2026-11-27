@@ -1,0 +1,190 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "DTFS HTTP API",
+    "version": "0.1.4"
+  },
+  "paths": {
+    "/api/v1/session": {
+      "post": {
+        "summary": "Sign in with configured username/password",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "username",
+                  "password"
+                ],
+                "properties": {
+                  "username": {
+                    "type": "string"
+                  },
+                  "password": {
+                    "type": "string",
+                    "format": "password"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Token and user"
+          },
+          "401": {
+            "description": "Invalid account"
+          }
+        }
+      },
+      "get": {
+        "summary": "Current identity",
+        "responses": {
+          "200": {
+            "description": "User"
+          },
+          "401": {
+            "description": "Expired"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Invalidate session",
+        "responses": {
+          "200": {
+            "description": "Invalidated"
+          }
+        }
+      }
+    },
+    "/api/v1/rpc": {
+      "post": {
+        "summary": "Bounded namespace RPC",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "op",
+                  "args"
+                ],
+                "properties": {
+                  "op": {
+                    "type": "string"
+                  },
+                  "args": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Inspect ok and result/error, not HTTP status alone"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "503": {
+            "description": "Admission pressure"
+          }
+        }
+      }
+    },
+    "/api/v1/download": {
+      "get": {
+        "summary": "Stream file; bearer or single-use short-lived ticket",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "ticket",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Range",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "File bytes"
+          },
+          "206": {
+            "description": "Byte range"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Process liveness only"
+          }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Prometheus counters"
+          }
+        }
+      }
+    },
+    "/usage.md": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Markdown usage and limitations"
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "This OpenAPI definition"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    }
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "name": "@dtfs/nas",
+  "version": "0.1.4",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.28.2",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "bash ../../../scripts/test-mem-guard.sh -- pnpm exec vitest run",
+    "test:e2e": "bash ../../../scripts/test-mem-guard.sh -- pnpm exec playwright test"
+  },
+  "dependencies": {
+    "@emotion/react": "11.14.0",
+    "@emotion/styled": "11.14.0",
+    "@mui/material": "6.4.12",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "react-router-dom": "6.30.0",
+    "@noble/hashes": "1.7.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.51.1",
+    "@types/node": "22.14.1",
+    "@types/react": "18.3.20",
+    "@types/react-dom": "18.3.6",
+    "@vitejs/plugin-react": "4.4.0",
+    "typescript": "5.8.3",
+    "vite": "6.2.6",
+    "vitest": "3.1.1"
+  }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "dtfs-bpf-agent"
+version = "0.1.4"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace]
+
+[dependencies]
+aya = "=0.13.1"
+tiny_http = "=0.12.0"

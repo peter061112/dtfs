@@ -1,0 +1,157 @@
+load("//bazel:cargo.bzl", "cargo_binary", "cargo_test")
+load("//bazel:kernel.bzl", "kernel_module")
+load("//bazel:kernel_srv.bzl", "kernel_srv_module")
+load("//bazel:unit_test.bzl", "dtfs_c_unit_test")
+
+filegroup(
+    name = "rust_sources",
+    srcs = glob([
+        "crates/**/*.rs",
+        "crates/**/Cargo.toml",
+        "crates/**/*.proto",
+        "crates/**/LICENSE",
+        "proto/**/*.proto",
+        "third_party/h2/src/**/*.rs",
+        "third_party/h2/Cargo.toml",
+        "third_party/h2/LICENSE",
+        "doc/*.json",
+        "config/*.json",
+    ]) + [
+        "Cargo.toml",
+        "Cargo.lock",
+        "usage.md",
+    ],
+)
+
+[
+    cargo_binary(
+        name = binary,
+        package = package,
+        binary = binary,
+        manifest = "Cargo.toml",
+        srcs = [":rust_sources"],
+        cargo = "@dtfs_rust//:bin/cargo",
+        rustc = "@dtfs_rust//:bin/rustc",
+        toolchain = ["@dtfs_rust//:toolchain"],
+        vendor = ["@dtfs_vendor//:sources"],
+    )
+    for package, binary in [
+        ("dtfs-server", "dtfs-server"),
+        ("dtfs-cli", "dtfs"),
+        ("dtfs-csi", "dtfs-csi"),
+        ("dtfs-csi-operator", "dtfs-csi-operator"),
+        ("dtfs-gitcache", "dtfs-gitcached"),
+        ("dtfs-gitcache", "dtfs-git"),
+        ("dtfs-gitworktree", "dtfs-git-worktree"),
+        ("dtfs-kep-exporter", "dtfs-kep-exporter"),
+    ]
+]
+
+genrule(
+    name = "buffered-bench",
+    srcs = ["tests/performance/buffered_io.rs"],
+    outs = ["dtfs-buffered-bench"],
+    cmd = "$(location @dtfs_rust//:bin/rustc) --edition=2021 -O $(location tests/performance/buffered_io.rs) -o $@",
+    executable = True,
+    tools = [
+        "@dtfs_rust//:bin/rustc",
+        "@dtfs_rust//:toolchain",
+    ],
+)
+
+# Client VFS/TCP kernel module (dtfs.ko), statically compiled against the host
+# Linux 6.8+ kbuild tree. Does not load modules or mount any filesystem.
+kernel_module(
+    name = "dtfs-kernel",
+    srcs = [
+        "kernel/dtfs.c",
+        "kernel/dtfs.h",
+        "kernel/dtfs_cache_disk.h",
+        "kernel/Kbuild",
+        "kernel/Makefile",
+    ],
+)
+
+# Kernel-side FS core and DTF1 data plane module (dtfs_srv.ko), statically
+# compiled against the host Linux 6.8+ kbuild tree.
+kernel_srv_module(
+    name = "dtfs-srv-kernel",
+    srcs = glob([
+        "kernel/srv/*.c",
+        "kernel/srv/*.h",
+        "kernel/srv/Kbuild",
+        "kernel/srv/Makefile",
+    ]) + ["kernel/dtf1_proto.h"],
+)
+
+# Host C unit checks for local-disk cache parameter validation.
+genrule(
+    name = "cache-disk-params-unit",
+    srcs = [
+        "kernel/dtfs_cache_disk.h",
+        "kernel/tests/cache_disk_params_test.c",
+    ],
+    outs = ["cache-disk-params-unit.log"],
+    cmd = "CC=$$(command -v gcc-13 || command -v gcc) && " +
+          "$$CC -std=gnu11 -Wall -Wextra -Werror " +
+          "-I$$(dirname $(location kernel/dtfs_cache_disk.h)) " +
+          "$(location kernel/tests/cache_disk_params_test.c) " +
+          "-o $(@D)/cache-disk-params-unit-bin && " +
+          "$(@D)/cache-disk-params-unit-bin > $@",
+)
+
+genrule(
+    name = "cache-disk-params-coverage",
+    srcs = [
+        "kernel/dtfs_cache_disk.h",
+        "kernel/tests/cache_disk_params_test.c",
+    ],
+    outs = ["cache-disk.gcov.json.gz"],
+    cmd = """
+        tmp=$$(mktemp -d)
+        trap 'rm -rf -- "$$tmp"' EXIT
+        CC=$$(command -v gcc-13 || command -v gcc)
+        GCOV=$$(command -v gcov-13 || command -v gcov)
+        "$$CC" -std=gnu11 -Wall -Wextra -Werror -fanalyzer --coverage \
+            -fprofile-abs-path -I$$(dirname $(location kernel/dtfs_cache_disk.h)) \
+            -c $(location kernel/tests/cache_disk_params_test.c) -o "$$tmp/cache-disk.o"
+        "$$CC" --coverage "$$tmp/cache-disk.o" -o "$$tmp/cache-disk-test"
+        "$$tmp/cache-disk-test"
+        (cd "$$tmp" && "$$GCOV" --json-format --branch-probabilities --branch-counts cache-disk.gcno)
+        cp "$$tmp/cache-disk.gcov.json.gz" "$@"
+    """,
+)
+
+dtfs_c_unit_test(
+    name = "cache-disk-params-test",
+    srcs = ["kernel/tests/cache_disk_params_test.c"],
+    hdrs = ["kernel/dtfs_cache_disk.h"],
+)
+
+dtfs_c_unit_test(
+    name = "digest-xattr-unit-test",
+    srcs = ["kernel/tests/digest_xattr_unit_test.c"],
+)
+
+# Rust unit tests executed via `bazel test`.
+[
+    cargo_test(
+        name = name,
+        package = package,
+        target_kind = kind,
+        target_name = target_name,
+        manifest = "Cargo.toml",
+        srcs = [":rust_sources"],
+        cargo = "@dtfs_rust//:bin/cargo",
+        rustc = "@dtfs_rust//:bin/rustc",
+        toolchain = ["@dtfs_rust//:toolchain"],
+        vendor = ["@dtfs_vendor//:sources"],
+    )
+    for name, package, kind, target_name in [
+        ("dtfs-core-test", "dtfs-core", "lib", ""),
+        ("dtfs-csi-test", "dtfs-csi", "lib", ""),
+        ("dtfs-csi-operator-test", "dtfs-csi-operator", "bin", "dtfs-csi-operator"),
+        ("dtfs-gitcache-test", "dtfs-gitcache", "lib", ""),
+        ("dtfs-cli-test", "dtfs-cli", "bin", "dtfs"),
+    ]
+]

@@ -751,7 +751,7 @@ void dts_conn_pins_waive(void);
  * advances the watermark; a concurrently re-claimed or expired mount simply
  * discards the state (the client retires its stream on the epoch move). */
 int dts_journal_frame_begin(u64 mount_id, u64 frame_epoch, u64 base_seq,
-			    u32 count, u32 *out_errno);
+			    u32 count, u32 *out_errno, u32 *skip_out);
 void dts_journal_frame_done(u64 mount_id, u64 frame_epoch, u64 base_seq,
 			    const u32 *errno_vec, u32 count);
 /* Claim enforcement (H12): enabled by the claim_enforce module parameter
@@ -776,6 +776,8 @@ int dts_file_read_pinned(struct dts_inode *inode, u64 offset, u32 size,
 			 struct dts_chunk_pin *pins, u32 cap, u32 *npins,
 			 u32 *out_len);
 int dts_file_write(struct dts_inode *inode, u64 offset, const u8 *data, u32 len);
+int dts_file_write_mtime(struct dts_inode *inode, u64 offset, const u8 *data,
+			 u32 len, u32 mtime_flags, u64 mtime_ns);
 int dts_file_truncate(struct dts_inode *inode, u64 size);
 u64 dts_inode_blocks(const struct dts_inode *inode);
 void dts_inode_free_data(struct dts_inode *inode);

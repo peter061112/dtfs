@@ -130,6 +130,7 @@ pub struct Driver {
     /// and every HTTP-dependent path fails with a clear precondition error.
     http_enabled: bool,
     kernel_mount: Option<KernelMount>,
+    bind_profiles: Option<BTreeMap<String, String>>,
     _state_lock: Arc<std::fs::File>,
 }
 fn default_driver() -> String {
@@ -354,6 +355,79 @@ fn mountinfo_covers_dtfs(mountinfo: &str, base: &str) -> bool {
 
 const DEFAULT_BIND_BASE: &str = "/srv/dtfs/.csidata";
 
+pub fn is_valid_bind_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Parse administrator-owned `DTFS_CSI_BIND_PROFILES` (`name=/abs/path/.csidata,...`).
+/// Rejects malformed entries, invalid names, non-canonical/traversal paths and duplicates.
+pub fn parse_bind_profiles(raw: &str) -> Result<BTreeMap<String, String>, Status> {
+    let mut profiles = BTreeMap::new();
+    if raw.trim().is_empty() {
+        return Ok(profiles);
+    }
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return Err(invalid("DTFS_CSI_BIND_PROFILES contains an empty entry"));
+        }
+        let (name, path) = entry.split_once('=').ok_or_else(|| {
+            invalid("DTFS_CSI_BIND_PROFILES entries must be name=/abs/path")
+        })?;
+        let name = name.trim();
+        let path = path.trim();
+        if !is_valid_bind_profile_name(name) {
+            return Err(invalid(&format!(
+                "invalid bind profile name {name:?}; expected [A-Za-z0-9_-]{{1,64}}"
+            )));
+        }
+        if canonical_absolute_path(path).as_deref() != Some(path) {
+            return Err(invalid(&format!(
+                "bind profile {name:?} path must be a canonical absolute non-root path"
+            )));
+        }
+        if profiles.insert(name.to_owned(), path.to_owned()).is_some() {
+            return Err(invalid(&format!(
+                "duplicate bind profile name {name:?} in DTFS_CSI_BIND_PROFILES"
+            )));
+        }
+    }
+    Ok(profiles)
+}
+
+fn verify_bind_base_dir(base: &Path) -> Result<(), Status> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    // SAFETY: geteuid takes no arguments and has no memory effects.
+    let owner = unsafe { libc::geteuid() };
+    let metadata = std::fs::symlink_metadata(base).map_err(|error| {
+        Status::failed_precondition(format!(
+            "bind base {} is unavailable: {error}",
+            base.display()
+        ))
+    })?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(Status::failed_precondition(
+            "bind base must be a real directory",
+        ));
+    }
+    if metadata.uid() != 0 && metadata.uid() != owner {
+        return Err(Status::failed_precondition(
+            "bind base must be administrator-owned",
+        ));
+    }
+    if metadata.permissions().mode() & 0o777 != 0o700 {
+        return Err(Status::failed_precondition(
+            "bind base must have 0700 permissions",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
 struct BindPlan {
     source: PathBuf,
 }
@@ -363,15 +437,33 @@ fn bind_plan_from(
     subdir: &str,
     params: &BTreeMap<String, String>,
     env_base: Option<&str>,
+    profiles: &BTreeMap<String, String>,
     mountinfo: &str,
 ) -> Result<BindPlan, Status> {
     let id8 = csidata_id8(volume_id)
         .ok_or_else(|| invalid("bind driver requires a csidata:<id8> volume id"))?;
-    let base = params
-        .get("bind_base")
-        .map(String::as_str)
-        .or(env_base)
-        .unwrap_or(DEFAULT_BIND_BASE);
+    if params.contains_key("bind_profile") && params.contains_key("bind_base") {
+        return Err(invalid("bind_profile and bind_base are mutually exclusive"));
+    }
+    let base = if let Some(profile_name) = params.get("bind_profile") {
+        if !is_valid_bind_profile_name(profile_name) {
+            return Err(invalid("bind_profile must match [A-Za-z0-9_-]{1,64}"));
+        }
+        profiles
+            .get(profile_name)
+            .map(String::as_str)
+            .ok_or_else(|| {
+                invalid(&format!(
+                    "unknown bind_profile {profile_name:?}; not configured in DTFS_CSI_BIND_PROFILES"
+                ))
+            })?
+    } else {
+        params
+            .get("bind_base")
+            .map(String::as_str)
+            .or(env_base)
+            .unwrap_or(DEFAULT_BIND_BASE)
+    };
     let base = canonical_absolute_path(base)
         .ok_or_else(|| invalid("bind_base must be a canonical absolute non-root path"))?;
     let namespace_root = format!("{CSIDATA_ROOT}/{id8}");
@@ -392,6 +484,7 @@ fn bind_plan_from(
             "bind_base is not covered by a dtfs mount",
         ));
     }
+    verify_bind_base_dir(Path::new(&base))?;
     let metadata = std::fs::symlink_metadata(&source).map_err(|error| {
         Status::failed_precondition(format!(
             "bind source {} is unavailable: {error}",
@@ -572,6 +665,61 @@ fn snapshot(s: &SnapshotRecord) -> Snapshot {
         group_snapshot_id: String::new(),
     }
 }
+fn parse_mount_group(raw: &str) -> Result<Option<u32>, Status> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid(
+            "volume_mount_group must be a non-negative decimal gid",
+        ));
+    }
+    raw.parse::<u32>()
+        .map(Some)
+        .map_err(|_| invalid("volume_mount_group must fit in a 32-bit gid"))
+}
+
+fn extract_mount_group(cap: &VolumeCapability) -> Result<Option<u32>, Status> {
+    match &cap.access_type {
+        Some(volume_capability::AccessType::Mount(m)) => parse_mount_group(&m.volume_mount_group),
+        _ => Err(invalid("only dtfs filesystem volumes are supported")),
+    }
+}
+
+fn is_readonly_capability(cap: &VolumeCapability) -> bool {
+    cap.access_mode
+        .as_ref()
+        .map(|m| m.mode == 2 || m.mode == 3)
+        .unwrap_or(false)
+}
+
+/// Apply CSI `volume_mount_group` (`fsGroup`) on the mounted volume root in O(1).
+///
+/// Advertised via `NodeServiceCapability.VOLUME_MOUNT_GROUP` so kubelet delegates
+/// fsGroup ownership to the driver and skips recursive `SetVolumeOwnership` walks
+/// across millions of cached files. Only the mount root directory is checked and
+/// updated (at most 1 `chown` + 1 `chmod` syscall); newly created entries inherit
+/// `gid` and `setgid` natively through DTFS core (`0o2000`).
+fn apply_mount_group_o1(path: &Path, gid: u32) -> Result<(), Status> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = std::fs::symlink_metadata(path).map_err(internal)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(Status::failed_precondition(
+            "volume mount target must be a real directory",
+        ));
+    }
+    if meta.gid() != gid {
+        std::os::unix::fs::chown(path, None, Some(gid)).map_err(internal)?;
+    }
+    let current_mode = meta.permissions().mode() & 0o7777;
+    let desired_mode = current_mode | 0o2070;
+    if current_mode != desired_mode {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(desired_mode))
+            .map_err(internal)?;
+    }
+    Ok(())
+}
+
 fn capabilities(cs: &[VolumeCapability]) -> Result<(), Status> {
     if cs.is_empty() {
         return Err(invalid("volume_capabilities is required"));
@@ -586,9 +734,7 @@ fn capabilities(cs: &[VolumeCapability]) -> Result<(), Status> {
                         "mount_flags are not supported; use driver parameters",
                     ));
                 }
-                if !m.volume_mount_group.is_empty() {
-                    return Err(invalid("volume_mount_group is not supported"));
-                }
+                parse_mount_group(&m.volume_mount_group)?;
             }
             _ => return Err(invalid("only dtfs filesystem volumes are supported")),
         }
@@ -614,6 +760,7 @@ struct MountContract {
     fsync: Option<ContractFsync>,
     exclusive: Option<bool>,
     cache_profile: Option<ContractCacheProfile>,
+    local_meta: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -710,10 +857,21 @@ impl MountContract {
                 )))
             }
         };
+        let local_meta = match pick(parameters, &["local_meta"])? {
+            None => None,
+            Some("true") => Some(true),
+            Some("false") => Some(false),
+            Some(other) => {
+                return Err(invalid(&format!(
+                    "local_meta must be true or false, not {other}"
+                )))
+            }
+        };
         Ok(Self {
             fsync,
             exclusive,
             cache_profile,
+            local_meta,
         })
     }
 
@@ -726,7 +884,7 @@ impl MountContract {
         }
         if driver == "bind" {
             return Err(invalid(
-                "driver=bind cannot express fsync/exclusive/cache_profile",
+                "driver=bind cannot express fsync/exclusive/cache_profile/local_meta",
             ));
         }
         if driver == "kernel" {
@@ -755,6 +913,9 @@ impl MountContract {
             return Ok(());
         }
         // FUSE is the default and the only remaining driver.
+        if self.local_meta.is_some() {
+            return Err(invalid("local_meta is a native kernel parameter"));
+        }
         if self.cache_profile == Some(ContractCacheProfile::MemoryFirst) {
             return Err(invalid("cache_profile=memory-first requires driver=kernel"));
         }
@@ -811,6 +972,18 @@ impl MountContract {
         }
         self.cache_profile.map(ContractCacheProfile::as_str)
     }
+
+    /// `--local-meta` value for the mount argv (kernel-only).
+    fn local_meta_value(&self, driver: &str) -> Option<&'static str> {
+        if driver != "kernel" {
+            return None;
+        }
+        match self.local_meta {
+            Some(true) => Some("true"),
+            Some(false) => Some("false"),
+            None => None,
+        }
+    }
 }
 
 fn validate_parameters(p: &BTreeMap<String, String>) -> Result<(), Status> {
@@ -856,12 +1029,20 @@ fn validate_parameters(p: &BTreeMap<String, String>) -> Result<(), Status> {
                 }
             }
             "csidata" if v == "true" || v == "false" => {}
-            // A01 mount-contract parameters (QA-001 A01). Values and
-            // driver combinations are checked by `MountContract` below; the
-            // keys accept plain and `dtfs.io/`-namespaced spellings.
+            // A01 mount-contract parameters (QA-001 A01) plus kernel local_meta.
+            // Values and driver combinations are checked by `MountContract` below.
             "fsync" | "dtfs.io/fsync" => {}
             "exclusive" | "dtfs.io/exclusive" => {}
             "cache_profile" | "cache-profile" | "dtfs.io/cache-profile" => {}
+            "local_meta" => {}
+            // `dtfs mount --driver kernel` does not accept --statfs-usage; fail
+            // closed instead of silently dropping the parameter or passing an
+            // unknown CLI flag.
+            "statfs_usage" => {
+                return Err(invalid(
+                    "statfs_usage is not supported by the dtfs CLI (driver=kernel already scopes statfs to each PVC root_ino; driver=bind inherits statfs_usage from the host DTFS mount)",
+                ));
+            }
             // Host path of the kernel-stack reserved root; bind mounts source
             // `<bind_base>/<id8>` into the staging target.
             "bind_base" => {
@@ -871,15 +1052,32 @@ fn validate_parameters(p: &BTreeMap<String, String>) -> Result<(), Status> {
                     ));
                 }
             }
+            // Named host bind profile resolved against administrator-configured
+            // DTFS_CSI_BIND_PROFILES (`name=/abs/path/.csidata,...`).
+            "bind_profile" => {
+                if !is_valid_bind_profile_name(v) {
+                    return Err(invalid("bind_profile must match [A-Za-z0-9_-]{1,64}"));
+                }
+            }
             // Recorded in the volume context in this batch; the inline
             // provisioner consumes it when it creates the reflink clone.
             "snap-from" => {}
             _ => return Err(invalid("unsupported volume parameter")),
         }
     }
+    let driver = p.get("driver").map(String::as_str).unwrap_or("fuse");
     let contract = MountContract::parse(p)?;
-    contract.validate_for_driver(p.get("driver").map(String::as_str).unwrap_or("fuse"))?;
-    if p.get("driver").map(String::as_str).unwrap_or("fuse") == "kernel" {
+    contract.validate_for_driver(driver)?;
+    if p.contains_key("bind_profile") && p.contains_key("bind_base") {
+        return Err(invalid("bind_profile and bind_base are mutually exclusive"));
+    }
+    if p.contains_key("bind_profile") && driver != "bind" {
+        return Err(invalid("bind_profile requires driver=bind"));
+    }
+    if driver == "bind" && p.contains_key("cache_bytes") {
+        return Err(invalid("cache_bytes is not supported with driver=bind"));
+    }
+    if driver == "kernel" {
         if p.contains_key("data_transport") || p.contains_key("max_inflight") {
             return Err(invalid(
                 "data_transport and max_inflight are FUSE parameters",
@@ -917,6 +1115,19 @@ fn validate_parameters(p: &BTreeMap<String, String>) -> Result<(), Status> {
         ));
     }
     Ok(())
+}
+
+fn append_kernel_mount_args(
+    cmd: &mut Command,
+    contract: &MountContract,
+    params: &BTreeMap<String, String>,
+) {
+    if let Some(slots) = params.get("rpc_slots") {
+        cmd.arg("--rpc-slots").arg(slots);
+    }
+    if let Some(local_meta) = contract.local_meta_value("kernel") {
+        cmd.arg("--local-meta").arg(local_meta);
+    }
 }
 
 fn append_fuse_transport_args(cmd: &mut Command, params: &BTreeMap<String, String>) {
@@ -1053,11 +1264,16 @@ impl Driver {
             degraded: Arc::new(AtomicBool::new(false)),
             http_enabled,
             kernel_mount: None,
+            bind_profiles: None,
             _state_lock: Arc::new(state_lock),
         })
     }
     pub fn with_kernel_mount(mut self, config: KernelMount) -> Self {
         self.kernel_mount = Some(config);
+        self
+    }
+    pub fn with_bind_profiles(mut self, profiles: BTreeMap<String, String>) -> Self {
+        self.bind_profiles = Some(profiles);
         self
     }
     async fn verify_kernel_node(&self) -> Result<&KernelMount, Status> {
@@ -1103,13 +1319,35 @@ impl Driver {
             .is_ok()
     }
     fn bind_plan(
+        &self,
         volume_id: &str,
         subdir: &str,
         params: &BTreeMap<String, String>,
     ) -> Result<BindPlan, Status> {
         let env_base = std::env::var("DTFS_CSI_HOST_BASE").ok();
+        let env_profiles;
+        let profiles = match &self.bind_profiles {
+            Some(configured) => configured,
+            None => {
+                env_profiles = match std::env::var("DTFS_CSI_BIND_PROFILES")
+                    .ok()
+                    .filter(|value| !value.is_empty())
+                {
+                    Some(raw) => parse_bind_profiles(&raw)?,
+                    None => BTreeMap::new(),
+                };
+                &env_profiles
+            }
+        };
         let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(internal)?;
-        bind_plan_from(volume_id, subdir, params, env_base.as_deref(), &mountinfo)
+        bind_plan_from(
+            volume_id,
+            subdir,
+            params,
+            env_base.as_deref(),
+            profiles,
+            &mountinfo,
+        )
     }
     fn persist(&self, s: &Registry) -> Result<(), Status> {
         write_state_file(&self.state_file, s)
@@ -2130,9 +2368,12 @@ impl node_server::Node for Driver {
         self.reject_if_degraded()?;
         let q = request.into_inner();
         required(&q.volume_id, "volume_id")?;
-        capabilities(&[q
+        let cap = q
             .volume_capability
-            .ok_or_else(|| invalid("volume_capability"))?])?;
+            .ok_or_else(|| invalid("volume_capability"))?;
+        let cap_readonly = is_readonly_capability(&cap);
+        let mount_group = extract_mount_group(&cap)?;
+        capabilities(&[cap])?;
         let path = Self::mount_path(&q.staging_target_path)?;
         let root = q
             .volume_context
@@ -2162,7 +2403,7 @@ impl node_server::Node for Driver {
             ));
         }
         let bind_plan = if driver == "bind" {
-            Some(Self::bind_plan(&q.volume_id, root, &params)?)
+            Some(self.bind_plan(&q.volume_id, root, &params)?)
         } else {
             None
         };
@@ -2206,6 +2447,11 @@ impl node_server::Node for Driver {
                     },
                 );
                 self.persist(&s)?;
+            }
+            if !cap_readonly {
+                if let Some(gid) = mount_group {
+                    apply_mount_group_o1(&path, gid)?;
+                }
             }
             return Ok(Response::new(NodeStageVolumeResponse {}));
         }
@@ -2258,9 +2504,7 @@ impl node_server::Node for Driver {
                     .as_ref()
                     .ok_or_else(|| Status::failed_precondition("kernel mount config missing"))?;
                 cmd.arg("--kernel-server").arg(config.server.to_string());
-                if let Some(slots) = params.get("rpc_slots") {
-                    cmd.arg("--rpc-slots").arg(slots);
-                }
+                append_kernel_mount_args(&mut cmd, &contract, &params);
             } else {
                 append_fuse_transport_args(&mut cmd, &params);
             }
@@ -2314,6 +2558,11 @@ impl node_server::Node for Driver {
                 tokio::spawn(async move {
                     let _ = child.wait().await;
                 });
+            }
+        }
+        if !cap_readonly {
+            if let Some(gid) = mount_group {
+                apply_mount_group_o1(&path, gid)?;
             }
         }
         let mut state = self.state.lock().await;
@@ -2400,14 +2649,10 @@ impl node_server::Node for Driver {
             .volume_capability
             .clone()
             .ok_or_else(|| invalid("volume_capability"))?;
-        if cap
-            .access_mode
-            .as_ref()
-            .map(|m| m.mode == 2 || m.mode == 3)
-            .unwrap_or(false)
-        {
+        if is_readonly_capability(&cap) {
             q.readonly = true;
         }
+        let mount_group = extract_mount_group(&cap)?;
         capabilities(&[cap])?;
         let stage = Self::mount_path(&q.staging_target_path)?;
         let target = Self::mount_path(&q.target_path)?;
@@ -2484,6 +2729,11 @@ impl node_server::Node for Driver {
                     "different volume or readonly mode at publish path",
                 ));
             }
+            if !q.readonly {
+                if let Some(gid) = mount_group {
+                    apply_mount_group_o1(&target, gid)?;
+                }
+            }
             return Ok(Response::new(NodePublishVolumeResponse {}));
         }
         {
@@ -2502,6 +2752,11 @@ impl node_server::Node for Driver {
             )
             .await
             {
+                let _ = Self::command(Command::new("umount").arg(&target)).await;
+                return Err(e);
+            }
+        } else if let Some(gid) = mount_group {
+            if let Err(e) = apply_mount_group_o1(&target, gid) {
                 let _ = Self::command(Command::new("umount").arg(&target)).await;
                 return Err(e);
             }
@@ -3476,6 +3731,7 @@ mod tests {
         std::fs::create_dir_all(base.join("Kf7QaZ2m")).unwrap();
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mountinfo = format!("36 25 0:32 / {} rw - dtfs dtfs rw\n", root.display());
+        let no_profiles = BTreeMap::new();
         let mut params =
             BTreeMap::from([("bind_base".into(), base.to_string_lossy().into_owned())]);
         let plan = bind_plan_from(
@@ -3483,6 +3739,7 @@ mod tests {
             "/.csidata/Kf7QaZ2m",
             &params,
             None,
+            &no_profiles,
             &mountinfo,
         )
         .unwrap();
@@ -3494,6 +3751,7 @@ mod tests {
             &host_subdir.to_string_lossy(),
             &params,
             None,
+            &no_profiles,
             &mountinfo,
         )
         .unwrap();
@@ -3512,6 +3770,7 @@ mod tests {
             "/.csidata/Kf7QaZ2m",
             &BTreeMap::new(),
             Some(&base.to_string_lossy()),
+            &no_profiles,
             &mountinfo,
         )
         .unwrap();
@@ -3557,7 +3816,7 @@ mod tests {
         ] {
             params.insert("bind_base".into(), base_value.clone());
             assert!(
-                bind_plan_from(volume_id, subdir, &params, None, &info).is_err(),
+                bind_plan_from(volume_id, subdir, &params, None, &no_profiles, &info).is_err(),
                 "{volume_id} {subdir} {base_value}"
             );
         }
@@ -3569,10 +3828,254 @@ mod tests {
             "/.csidata/Kf7QaZ2m",
             &params,
             None,
+            &no_profiles,
             &mountinfo
         )
         .is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bind_profiles_resolve_multiple_mounts_and_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "dtfs-csi-profiles-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let eph_mount = root.join("dtfs");
+        let bos_mount = root.join("dtfs-bos");
+        let eph_base = eph_mount.join(".csidata");
+        let bos_base = bos_mount.join(".csidata");
+        std::fs::create_dir_all(eph_base.join("EphVol01")).unwrap();
+        std::fs::create_dir_all(bos_base.join("BosVol02")).unwrap();
+        std::fs::set_permissions(&eph_base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&bos_base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let spec = format!(
+            "ephemeral={},bos={}",
+            eph_base.display(),
+            bos_base.display()
+        );
+        let profiles = parse_bind_profiles(&spec).unwrap();
+        assert_eq!(profiles.len(), 2);
+
+        let mountinfo = format!(
+            "36 25 0:32 / {} rw - dtfs dtfs rw\n\
+             37 25 0:33 / {} rw - dtfs dtfs rw\n",
+            eph_mount.display(),
+            bos_mount.display()
+        );
+        let bos_params = BTreeMap::from([
+            ("driver".into(), "bind".into()),
+            ("csidata".into(), "true".into()),
+            ("bind_profile".into(), "bos".into()),
+        ]);
+        assert!(validate_parameters(&bos_params).is_ok());
+        let bos_plan = bind_plan_from(
+            "csidata:BosVol02",
+            "/.csidata/BosVol02",
+            &bos_params,
+            Some(&eph_base.to_string_lossy()),
+            &profiles,
+            &mountinfo,
+        )
+        .unwrap();
+        assert_eq!(bos_plan.source, bos_base.join("BosVol02"));
+
+        let eph_params = BTreeMap::from([
+            ("driver".into(), "bind".into()),
+            ("csidata".into(), "true".into()),
+            ("bind_profile".into(), "ephemeral".into()),
+        ]);
+        let eph_plan = bind_plan_from(
+            "csidata:EphVol01",
+            "/.csidata/EphVol01",
+            &eph_params,
+            None,
+            &profiles,
+            &mountinfo,
+        )
+        .unwrap();
+        assert_eq!(eph_plan.source, eph_base.join("EphVol01"));
+
+        // Unknown profile fails closed with InvalidArgument.
+        let unknown = BTreeMap::from([("bind_profile".into(), "missing".into())]);
+        let err = bind_plan_from(
+            "csidata:BosVol02",
+            "/.csidata/BosVol02",
+            &unknown,
+            None,
+            &profiles,
+            &mountinfo,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // Profile not covered by a live dtfs mount fails closed.
+        let only_eph_mountinfo = format!("36 25 0:32 / {} rw - dtfs dtfs rw\n", eph_mount.display());
+        let err = bind_plan_from(
+            "csidata:BosVol02",
+            "/.csidata/BosVol02",
+            &bos_params,
+            None,
+            &profiles,
+            &only_eph_mountinfo,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+        // Non-0700 base directory fails closed.
+        std::fs::set_permissions(&bos_base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = bind_plan_from(
+            "csidata:BosVol02",
+            "/.csidata/BosVol02",
+            &bos_params,
+            None,
+            &profiles,
+            &mountinfo,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        std::fs::set_permissions(&bos_base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Malformed DTFS_CSI_BIND_PROFILES fail closed.
+        for bad in [
+            "bos",
+            "bos=",
+            "bad/name=/srv/dtfs/.csidata",
+            "bos=/srv/../etc",
+            "bos=relative/path",
+            "bos=/srv/dtfs/.csidata/",
+            "bos=/srv/dtfs/.csidata,bos=/srv/dtfs-bos/.csidata",
+        ] {
+            assert_eq!(
+                parse_bind_profiles(bad).unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "{bad:?}"
+            );
+        }
+
+        // Parameter validation rejects bind_profile on non-bind drivers and with bind_base.
+        for bad_params in [
+            BTreeMap::from([
+                ("driver".into(), "kernel".into()),
+                ("bind_profile".into(), "bos".into()),
+            ]),
+            BTreeMap::from([
+                ("driver".into(), "bind".into()),
+                ("bind_profile".into(), "bos".into()),
+                ("bind_base".into(), "/srv/dtfs-bos/.csidata".into()),
+            ]),
+            BTreeMap::from([
+                ("driver".into(), "bind".into()),
+                ("bind_profile".into(), "bad/profile".into()),
+            ]),
+        ] {
+            assert_eq!(
+                validate_parameters(&bad_params).unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "{bad_params:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kernel_optional_mount_parameters_validate_and_build_argv() {
+        let params = BTreeMap::from([
+            ("driver".into(), "kernel".into()),
+            ("csidata".into(), "true".into()),
+            ("local_meta".into(), "true".into()),
+            ("rpc_slots".into(), "32".into()),
+            ("cache_bytes".into(), "268435456".into()),
+        ]);
+        assert!(validate_parameters(&params).is_ok());
+        let contract = MountContract::parse(&params).unwrap();
+        assert_eq!(contract.local_meta_value("kernel"), Some("true"));
+        assert_eq!(contract.local_meta_value("fuse"), None);
+        let mut cmd = Command::new("dtfs");
+        cmd.arg("mount");
+        append_kernel_mount_args(&mut cmd, &contract, &params);
+        assert!(cmd.as_std().get_args().eq([
+            "mount",
+            "--rpc-slots",
+            "32",
+            "--local-meta",
+            "true",
+        ]));
+
+        // Default kernel params add no extra kernel args.
+        let empty = BTreeMap::new();
+        let mut default_cmd = Command::new("dtfs");
+        default_cmd.arg("mount");
+        append_kernel_mount_args(&mut default_cmd, &MountContract::default(), &empty);
+        assert!(default_cmd.as_std().get_args().eq(["mount"]));
+
+        // owns_stage distinguishes local_meta, rpc_slots, cache_bytes, and bind_profile.
+        let stage = MountRecord {
+            driver: "kernel".into(),
+            parameters: params.clone(),
+            volume_id: "csidata:Kf7QaZ2m".into(),
+            source: "/.csidata/Kf7QaZ2m".into(),
+            readonly: false,
+            kind: "stage".into(),
+        };
+        assert!(stage.owns_stage("csidata:Kf7QaZ2m", "/.csidata/Kf7QaZ2m", "kernel", &params));
+        for (key, value) in [
+            ("local_meta", "false"),
+            ("rpc_slots", "16"),
+            ("cache_bytes", "67108864"),
+        ] {
+            let mut changed = params.clone();
+            changed.insert(key.into(), value.into());
+            assert!(!stage.owns_stage(
+                "csidata:Kf7QaZ2m",
+                "/.csidata/Kf7QaZ2m",
+                "kernel",
+                &changed
+            ));
+        }
+
+        // statfs_usage is explicitly refused fail-closed (unsupported by dtfs CLI).
+        for driver in ["kernel", "bind", "fuse"] {
+            let bad = BTreeMap::from([
+                ("driver".into(), driver.into()),
+                ("statfs_usage".into(), "path".into()),
+            ]);
+            let err = validate_parameters(&bad).unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+            assert!(err.message().contains("statfs_usage"), "{}", err.message());
+        }
+        // local_meta is kernel-only and must be true|false.
+        for bad in [
+            BTreeMap::from([
+                ("driver".into(), "kernel".into()),
+                ("local_meta".into(), "on".into()),
+            ]),
+            BTreeMap::from([
+                ("driver".into(), "fuse".into()),
+                ("local_meta".into(), "true".into()),
+            ]),
+            BTreeMap::from([
+                ("driver".into(), "bind".into()),
+                ("local_meta".into(), "true".into()),
+            ]),
+            BTreeMap::from([
+                ("driver".into(), "bind".into()),
+                ("cache_bytes".into(), "67108864".into()),
+            ]),
+        ] {
+            assert_eq!(
+                validate_parameters(&bad).unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -4327,6 +4830,87 @@ mod tests {
         .unwrap_err();
         assert_eq!(expand.code(), tonic::Code::Unimplemented);
         assert!(expand.message().contains("node_expansion_required=false"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn volume_mount_group_parser_and_o1_root_apply_never_recurse() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        assert_eq!(parse_mount_group("").unwrap(), None);
+        assert_eq!(parse_mount_group("0").unwrap(), Some(0));
+        assert_eq!(parse_mount_group("1000").unwrap(), Some(1000));
+        assert_eq!(parse_mount_group("4294967295").unwrap(), Some(u32::MAX));
+        for bad in ["-1", "+1000", "abc", "1000 ", " 1000", "4294967296", "10\0"] {
+            assert_eq!(
+                parse_mount_group(bad).unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "invalid mount group {bad:?} must be rejected"
+            );
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "dtfs-csi-mount-group-o1-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let nested = root.join("nested");
+        let child = nested.join("keep-mode.txt");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(&child, b"data").unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Use current process egid so the test works for both root and non-root runners.
+        // SAFETY: getegid has no preconditions or side effects.
+        let gid = unsafe { libc::getegid() };
+        apply_mount_group_o1(&root, gid).unwrap();
+
+        let root_meta = std::fs::symlink_metadata(&root).unwrap();
+        assert_eq!(root_meta.gid(), gid);
+        assert_eq!(root_meta.permissions().mode() & 0o2777, 0o2770);
+
+        // Strictly O(1): descendants must NOT be walked or modified.
+        assert_eq!(
+            std::fs::symlink_metadata(&nested)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&child)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
+
+        // Idempotent second call succeeds and preserves mode bits.
+        apply_mount_group_o1(&root, gid).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&root)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o2777,
+            0o2770
+        );
+
+        // Symlink targets must be rejected fail-closed.
+        let link = root.join("link");
+        symlink(&nested, &link).unwrap();
+        assert_eq!(
+            apply_mount_group_o1(&link, gid).unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

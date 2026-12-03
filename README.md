@@ -30,12 +30,15 @@ storage.
 - **Userspace FUSE3 Fallback (`dtfs-fuse`)**:
   Full POSIX FUSE3 client with `compatible`, `isolated-cache`, and
   `isolated-writeback` profiles when kernel modules are unavailable.
-- **S3 / Multi-Bucket Checkpoints, CoW Clones & Snapshots**:
+- **S3 / Multi-Bucket Checkpoints, CoW Clones & Lock-Free Data GC**:
   Segmented compressed checkpoints, content-addressed deduplication, copy-on-write
-  directory clones (`FICLONE` / RPC `clone`), and durable snapshots.
+  directory clones (`FICLONE` / RPC `clone`), durable snapshots, lock-free
+  two-phase data GC with parallel multi-bucket list/delete, and hardened
+  post-restart `ESTALE` / OOM resilience across server and kernel layers.
 - **Kubernetes CSI Driver & Operator (`dtfs-csi`, `dtfs-csi-operator`)**:
-  CSI v1.9 implementation with volume provisioning, cloning, snapshots, and
-  declarative manifest rendering/supervision.
+  CSI v1.9 implementation with volume provisioning, cloning, snapshots,
+  `VOLUME_MOUNT_GROUP` with O(1) root `fsGroup` enforcement, and declarative
+  manifest rendering/supervision.
 - **Git Mirror Accelerator (`dtfs-gitcached`, `dtfs-git`, `dtfs-git-worktree`)**:
   Node-local bare mirror daemon with `insteadOf` interception and fast worktree
   provisioning.
@@ -43,6 +46,43 @@ storage.
   Pure Starlark Bazel module extensions pin the Rust `1.95.0` toolchain and all
   `Cargo.lock` dependencies with SHA-256 verification and full support for
   `--downloader_config` mirror rewrites.
+
+---
+
+## Kernel Client (`dtfs.ko`) vs. FUSE Client (`dtfs-fuse`)
+
+DTFS maintains both a **Kernel client (`dtfs.ko`)** and a **FUSE client (`dtfs-fuse`)** as a **complementary dual-track access layer** rather than mutual replacements:
+
+- **Kernel Client (`dtfs.ko`) — Maximum Application Compatibility & Peak Performance**
+  - Built for high-intensity production workloads and specialized kernel VFS semantics: runs directly inside Linux VFS over the binary DTF1 TCP protocol with zero FUSE userspace copies or context switches on the hot path.
+  - Supports `--report-fstype ext4` (as well as `xfs`/`btrfs`) to present a native `ext4` `statfs` `SUPER_MAGIC` and stable `f_fsid`, along with VFS primitives including `O_TMPFILE`, `RENAME_WHITEOUT` / `RENAME_EXCHANGE`, `trusted.overlay.*` negative probe caching, and 64-bit `FILEID_INO64_GEN` file handles—reliably supporting **Docker `overlay2` / `overlayfs`**, high-concurrency CI/CD runners, and large Bazel monorepos.
+- **FUSE Client (`dtfs-fuse`) — Broadest Client OS Compatibility & Zero-Kernel-Build Access**
+  - Built for heterogeneous environments and general-purpose low-to-medium workloads: runs purely in userspace on standard `libfuse3` (gRPC metadata plane + HTTP data plane).
+  - **Requires no kernel rebuilds, no matching `linux-headers`, and no `.ko` module loading**, offering out-of-the-box compatibility across Linux distributions, kernel versions, and unprivileged or restricted nodes.
+
+### Feature & Scenario Comparison
+
+| Dimension | Kernel Client (`dtfs.ko`) | FUSE Client (`dtfs-fuse`) |
+| --- | --- | --- |
+| **Core Positioning** | **Maximum application compatibility + peak performance** (production workhorse & specialized workloads) | **Broadest client OS compatibility + universal entry point** (general workloads & zero-kernel-build access) |
+| **Compatibility Focus** | **Application / workload layer**: aligns tightly with Linux VFS and local filesystem semantics for frameworks and container runtimes | **Client OS layer**: decoupled from kernel ABI and headers; drop-in deployment across distros and kernel versions |
+| **Filesystem Masquerading & Special Workloads** | Supports `--report-fstype ext4\|xfs\|btrfs` (`statfs` type & `f_fsid`), `O_TMPFILE`, `RENAME_WHITEOUT`/`RENAME_EXCHANGE`, `trusted.overlay.*` negative cache, and 64-bit `export_ops` handles; runs **Docker `overlay2` / `overlayfs`** and `dpkg`/`apt` unpacking | Standard POSIX file/directory I/O; does not provide kernel-level `ext4` masquerading or deep `overlayfs` upper/lower integration; not recommended for Docker `overlay2` |
+| **Data Plane & Transport** | Native VFS → kernel page cache → binary DTF1 over TCP (`dtfs-server` / `dtfs_srv.ko`), zero FUSE userspace copies on the hot path | VFS → `/dev/fuse` → userspace `dtfs-fuse` (`libfuse3`) → gRPC metadata + HTTP data, with kernel/userspace transition overhead |
+| **Performance & Acceleration** | **Peak performance**: kernel page-cache writeback, batched RPCs (`READ_BATCH` / `WRITE_BATCH` / `META_BATCH` / `LOOKUP_BATCH`), local-disk read cache, `MOUNT_PREFETCH`, and lazy `user.sha256` xattr for Bazel cold starts | **Steady low-to-medium throughput**: three cache profiles (`compatible`, `isolated-cache`, `isolated-writeback`) covering everyday read/write workloads |
+| **Client OS & Kernel Dependencies** | Coupled to kernel ABI: requires Linux 6.8+, matching `linux-headers` and compiler, and host privilege (`insmod`) to load `.ko` modules | Minimal OS dependency: standard `libfuse3` runtime and userspace binary only—**no kernel rebuild, no `linux-headers`, no module loading** |
+| **Operations & Delivery** | Built and maintained per host kernel (`kbuild` / `vermagic`); ideal for managed cluster fleets | Single userspace binary; crashes cannot affect the host kernel; ideal for fast rollout across diverse environments |
+| **Typical Use Cases** | High-concurrency CI/CD runners (e.g., GitLab Runner); large Monorepo / Bazel workspaces; Docker `overlay2` / container image builds; high-performance Kubernetes CSI volumes | Low-load file access, config/artifact reads, and daily sharing; heterogeneous client OSes, older/custom kernels, or nodes where loading `.ko` modules is prohibited; quick onboarding, dev/test, and fallback when kernel modules are unavailable |
+
+### Selection Guidelines
+
+1. **Choose the Kernel Client (`dtfs.ko`) when**:
+   - Host kernels are controlled (Linux 6.8+ with module loading permitted);
+   - Workloads require **Docker `overlay2` / `overlayfs`** or `--report-fstype ext4` for upstream filesystem-type checks;
+   - Production or CI workloads demand peak IOPS, low latency, high metadata throughput, or lazy `user.sha256` Bazel cold-start acceleration.
+2. **Choose the FUSE Client (`dtfs-fuse`) when**:
+   - Client OSes or kernel versions are heterogeneous, or the environment restricts compiling/loading kernel modules;
+   - Workloads are low-to-medium general POSIX I/O where zero kernel coupling and simple deployment matter most;
+   - You need a standard userspace fallback whenever `dtfs.ko` is unavailable.
 
 ---
 

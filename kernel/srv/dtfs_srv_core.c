@@ -2332,12 +2332,14 @@ int dts_claim(struct dts_mount *mount, u64 root_ino, u32 flags,
  * under a claim epoch the server has already replaced -- its ino/dir names
  * belong to the previous generation and must not reach this namespace). */
 int dts_journal_frame_begin(u64 mount_id, u64 frame_epoch, u64 base_seq,
-			    u32 count, u32 *out_errno)
+			    u32 count, u32 *out_errno, u32 *skip_out)
 {
 	struct dts_mount *mount, *found = NULL;
 	u32 i;
 	int ret = 0;
 
+	if (skip_out)
+		*skip_out = 0;
 	if (base_seq > U64_MAX - (u64)count)
 		return -EINVAL;
 	mutex_lock(&dtfs_srv.mount_lock);
@@ -2374,10 +2376,37 @@ int dts_journal_frame_begin(u64 mount_id, u64 frame_epoch, u64 base_seq,
 			ret = 1;
 			goto out;
 		}
+		if (base_seq < found->journal_next_seq) {
+			/* Partial overlap after a lost reply where the client
+			 * retried with newly appended suffix records: skip the
+			 * already-applied prefix instead of fencing -EPROTO. */
+			u32 skip = (u32)(found->journal_next_seq - base_seq);
+
+			memset(out_errno, 0, (size_t)count * sizeof(*out_errno));
+			for (i = 0; i < DTS_JOURNAL_RING; i++) {
+				struct dts_journal_frame_rec *slot =
+					&found->journal_ring[i];
+				u64 end = slot->base_seq + slot->count;
+				u64 lo, hi, s;
+
+				if (!slot->count || end <= base_seq ||
+				    slot->base_seq >= found->journal_next_seq)
+					continue;
+				lo = max(slot->base_seq, base_seq);
+				hi = min(end, found->journal_next_seq);
+				for (s = lo; s < hi; s++)
+					out_errno[s - base_seq] =
+						slot->errno[s - slot->base_seq];
+			}
+			if (skip_out)
+				*skip_out = skip;
+			atomic64_inc(&dtfs_srv.stats.journal_replays);
+			atomic64_inc(&dtfs_srv.stats.journal_v2_frames);
+			ret = 0;
+			goto out;
+		}
 		if (base_seq != found->journal_next_seq) {
-			/* Gap or partial overlap: the client sends strict
-			 * prefixes of one stream, so this is unrecoverable
-			 * (the stream must be retired, not reconciled). */
+			/* Forward gap: unrecoverable stream divergence. */
 			ret = -EPROTO;
 			goto out;
 		}
@@ -3886,4 +3915,4 @@ module_exit(dtfs_srv_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("DTFS kernel FS core and DTF1 data plane");
-MODULE_VERSION("0.1.4");
+MODULE_VERSION("0.1.5");

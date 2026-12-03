@@ -376,6 +376,115 @@ fn validate_mount_contract_driver(
     }
 }
 
+/// Validate non-contract StorageClass parameters (`bind_profile`, `bind_base`,
+/// `local_meta`, `rpc_slots`, `cache_bytes`, rate limits) and return the
+/// validated attributes to propagate onto dynamically provisioned PVs.
+pub(crate) fn extra_volume_attributes(
+    parameters: &BTreeMap<String, String>,
+    driver: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut attrs = BTreeMap::new();
+    if parameters.contains_key("statfs_usage") {
+        return Err(
+            "statfs_usage is not supported by the dtfs CLI (driver=kernel already scopes \
+             statfs to each PVC root_ino; driver=bind inherits statfs_usage from the host DTFS mount)"
+                .into(),
+        );
+    }
+    if parameters.contains_key("bind_profile") && parameters.contains_key("bind_base") {
+        return Err("bind_profile and bind_base are mutually exclusive".into());
+    }
+    if let Some(profile) = parameters.get("bind_profile") {
+        if !crate::csidata::is_valid_bind_profile_name(profile) {
+            return Err(format!(
+                "invalid bind_profile {profile:?}; expected [A-Za-z0-9_-]{{1,64}}"
+            ));
+        }
+        if driver != "bind" {
+            return Err("bind_profile requires driver=bind".into());
+        }
+        attrs.insert("bind_profile".into(), profile.clone());
+    }
+    if let Some(base) = parameters.get("bind_base") {
+        if canonical_absolute_path(base).as_deref() != Some(base.as_str()) {
+            return Err("bind_base must be a canonical absolute non-root path".into());
+        }
+        if driver != "bind" {
+            return Err("bind_base requires driver=bind".into());
+        }
+        attrs.insert("bind_base".into(), base.clone());
+    }
+    if let Some(local_meta) = parameters.get("local_meta") {
+        if !matches!(local_meta.as_str(), "true" | "false") {
+            return Err(format!(
+                "local_meta must be true or false, not {local_meta:?}"
+            ));
+        }
+        if driver != "kernel" {
+            return Err("local_meta is a native kernel parameter".into());
+        }
+        attrs.insert("local_meta".into(), local_meta.clone());
+    }
+    if let Some(slots) = parameters.get("rpc_slots") {
+        let parsed = slots
+            .parse::<u64>()
+            .map_err(|_| format!("invalid rpc_slots {slots:?}"))?;
+        if !(1..=64).contains(&parsed) {
+            return Err("rpc_slots must be 1..64".into());
+        }
+        if driver != "kernel" {
+            return Err("rpc_slots is a native kernel parameter".into());
+        }
+        attrs.insert("rpc_slots".into(), slots.clone());
+    }
+    if let Some(cache) = parameters.get("cache_bytes") {
+        let parsed = cache
+            .parse::<u64>()
+            .map_err(|_| format!("invalid cache_bytes {cache:?}"))?;
+        if driver == "bind" {
+            return Err("cache_bytes is not supported with driver=bind".into());
+        }
+        if driver == "kernel" && !(4096..=1 << 40).contains(&parsed) {
+            return Err("kernel cache_bytes must be 4KiB..1TiB".into());
+        }
+        attrs.insert("cache_bytes".into(), cache.clone());
+    }
+    for key in ["read_bps", "write_bps", "link_capacity_bps"] {
+        if let Some(value) = parameters.get(key) {
+            value
+                .parse::<u64>()
+                .map_err(|_| format!("invalid {key} {value:?}"))?;
+            if driver == "bind" {
+                return Err(format!("{key} is not supported with driver=bind"));
+            }
+            attrs.insert(key.into(), value.clone());
+        }
+    }
+    for key in ["read_percent", "write_percent"] {
+        if let Some(value) = parameters.get(key) {
+            let percent = value
+                .parse::<u64>()
+                .map_err(|_| format!("invalid {key} {value:?}"))?;
+            if percent > 100 {
+                return Err(format!("{key} exceeds 100"));
+            }
+            if driver == "bind" {
+                return Err(format!("{key} is not supported with driver=bind"));
+            }
+            if parameters
+                .get("link_capacity_bps")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0)
+                == 0
+            {
+                return Err("percentage limits require explicit measured link_capacity_bps".into());
+            }
+            attrs.insert(key.into(), value.clone());
+        }
+    }
+    Ok(attrs)
+}
+
 pub fn validate_config(config: &Config) -> Result<(), String> {
     if !is_dns1123_label(&config.namespace) {
         return Err(format!("invalid namespace: {}", config.namespace));
@@ -428,6 +537,10 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
         for (k, v) in &p.env {
             if k.is_empty() || v.contains('\0') {
                 return Err(format!("process {} has invalid env", p.name));
+            }
+            if k == "DTFS_CSI_BIND_PROFILES" && !v.is_empty() {
+                crate::csidata::parse_bind_profiles(v)
+                    .map_err(|e| format!("process {} DTFS_CSI_BIND_PROFILES: {e}", p.name))?;
             }
         }
     }
@@ -520,6 +633,7 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
         &BTreeMap::new(),
         rendered_driver,
     )?;
+    extra_volume_attributes(&config.storage_class.parameters, rendered_driver)?;
     if !is_dns1123_subdomain(&config.snapshot_class.name) {
         return Err(format!(
             "invalid snapshot_class.name: {}",
@@ -2826,5 +2940,63 @@ mod tests {
         assert!(dir.join("controller.json").exists());
         validate_rendered(&dir).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extra_storage_class_parameters_and_bind_profiles_validate_fail_closed() {
+        // Kernel tuning parameters validate and render cleanly.
+        let mut config = fixture_csidata_config();
+        config.storage_class.parameters = BTreeMap::from([
+            ("local_meta".into(), "true".into()),
+            ("rpc_slots".into(), "32".into()),
+            ("cache_bytes".into(), "268435456".into()),
+        ]);
+        assert!(parse_config_str(&serde_json::to_string(&config).unwrap()).is_ok());
+        // Valid bind_profile on driver=bind + valid DTFS_CSI_BIND_PROFILES env.
+        let mut bind_cfg = fixture_csidata_config();
+        bind_cfg.csidata.server_mode = "fs".into();
+        bind_cfg.csidata.driver = "bind".into();
+        bind_cfg.storage_class.parameters =
+            BTreeMap::from([("bind_profile".into(), "bos".into())]);
+        bind_cfg.node_processes[0].env.insert(
+            "DTFS_CSI_BIND_PROFILES".into(),
+            "ephemeral=/srv/dtfs/.csidata,bos=/srv/dtfs-bos/.csidata".into(),
+        );
+        assert!(parse_config_str(&serde_json::to_string(&bind_cfg).unwrap()).is_ok());
+
+        // Malformed DTFS_CSI_BIND_PROFILES fails config validation.
+        let mut bad_env = bind_cfg.clone();
+        bad_env.node_processes[0]
+            .env
+            .insert("DTFS_CSI_BIND_PROFILES".into(), "bos=/srv/../etc".into());
+        assert!(parse_config_str(&serde_json::to_string(&bad_env).unwrap()).is_err());
+
+        // Incompatible or unsupported StorageClass parameters fail closed.
+        for (driver, params, needle) in [
+            ("kernel", BTreeMap::from([("statfs_usage".into(), "path".into())]), "statfs_usage"),
+            ("kernel", BTreeMap::from([("bind_profile".into(), "bos".into())]), "requires driver=bind"),
+            ("kernel", BTreeMap::from([("local_meta".into(), "maybe".into())]), "local_meta"),
+            ("kernel", BTreeMap::from([("rpc_slots".into(), "65".into())]), "rpc_slots"),
+            ("kernel", BTreeMap::from([("cache_bytes".into(), "1".into())]), "4KiB..1TiB"),
+            ("bind", BTreeMap::from([("local_meta".into(), "true".into())]), "native kernel"),
+            ("bind", BTreeMap::from([("rpc_slots".into(), "8".into())]), "native kernel"),
+            ("bind", BTreeMap::from([("cache_bytes".into(), "67108864".into())]), "driver=bind"),
+            (
+                "bind",
+                BTreeMap::from([
+                    ("bind_profile".into(), "bos".into()),
+                    ("bind_base".into(), "/srv/dtfs-bos/.csidata".into()),
+                ]),
+                "mutually exclusive",
+            ),
+            (
+                "bind",
+                BTreeMap::from([("bind_profile".into(), "../bad".into())]),
+                "invalid bind_profile",
+            ),
+        ] {
+            let err = extra_volume_attributes(&params, driver).unwrap_err();
+            assert!(err.contains(needle), "{driver} {params:?}: {err}");
+        }
     }
 }

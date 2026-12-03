@@ -259,6 +259,11 @@ struct dtfs_caps_reply {
  * DTFS_WRITE_FRAME_MAX; every other frame stays at 1 MiB. */
 #define DTFS_CAP_WRITE_FRAME_4M (1U << 16)
 #define DTFS_WRITE_FRAME_MAX (4U * 1024U * 1024U)
+/* Mirror of dtf1_proto.h (0.1.5): WRITE(10)/WRITE_BATCH(32) mtime policy. */
+#define DTFS_CAP_WRITE_MTIME (1U << 17)
+#define DTFS_WRITE_FLAG_KEEP_MTIME (1U << 30)
+#define DTFS_WRITE_FLAG_SET_MTIME (1U << 31)
+#define DTFS_WRITE_FLAG_MTIME_MASK (DTFS_WRITE_FLAG_KEEP_MTIME | DTFS_WRITE_FLAG_SET_MTIME)
 /* Mount/module default for writeback_frame_bytes: the legacy 1 MiB frame.
  * 4 MiB frames cost slots x 4 MiB of transport buffers (32 x 4 MiB = 128 MiB
  * of a 512 MiB mount cache), so the larger geometry is opt-in where the
@@ -873,6 +878,11 @@ struct dtfs_sb {
  /* local-first metadata: ino lease + journal */
  struct mutex ino_lease_lock;
  atomic64_t ino_next, ino_end;
+ /* 0.1.5 stability: monotonic high-water ino + claim epoch of active lease so
+  * an unclean server restart whose checkpoint rewound tree.next_ino never
+  * re-issues inode numbers still resident in this client's icache. */
+ atomic64_t ino_high_water;
+ u64 ino_lease_epoch;
  spinlock_t journal_lock;
  struct list_head journal_queue;
  atomic64_t journal_enq, journal_applied, journal_bytes;
@@ -882,6 +892,22 @@ struct dtfs_sb {
  bool journal_initialized;
  atomic_t journal_conn_fails;
  int journal_last_err;
+ /* 0.1.5: pin in-flight journal v2 batch width across retries so a lost reply
+  * never grows past journal_next_seq, and track latest J_SETATTR seq for cold
+  * lookup consistency. */
+ u64 journal_inflight_seq;
+ unsigned int journal_inflight_count;
+ atomic64_t journal_setattr_seq;
+ /* 0.1.5: per-mount drain state so one stalled/EMFILE sibling mount never
+  * poisons unrelated healthy mounts on the same host. */
+ atomic64_t drain_sample_jiffies;
+ atomic64_t drain_last_drained;
+ atomic64_t drain_last_dirty;
+ atomic64_t drain_last_progress;
+ atomic64_t drain_progress_streak;
+ atomic64_t drain_rate_bps;
+ atomic64_t drain_stall_events, drain_recover_events;
+ atomic_t drain_state;
  atomic64_t dir_cookie;
 /* Speed-mode local setattr apply changes in memory only; every change is also
  * queued here and written through to the server in order.  Without the
@@ -969,6 +995,7 @@ struct dtfs_sb {
   * coalesced.  Without it every op stays on its single-op path. */
  bool meta_batch_ok;
  u64 claim_epoch;
+ unsigned long claim_epoch_jiffies;
  u32 claim_lease_secs, claim_granted;
  bool caps_done;
  u32 caps_granted, caps_data_proto;
@@ -1247,7 +1274,7 @@ struct dtfs_sb {
  atomic64_t ev_close_deferred, ev_close_deferred_forced;
  atomic64_t ev_journal_frames, ev_journal_items, ev_journal_waits, ev_journal_gate;
  atomic64_t ev_meta_gate_fastfail;
- atomic64_t ev_ino_leases, ev_journal_drop, ev_journal_epoch_drop;
+ atomic64_t ev_ino_leases, ev_ino_collisions, ev_journal_drop, ev_journal_epoch_drop;
  /* G11/H28: frames retired by the server's frame-generation fence (frame
   * -ESTALE: the claim epoch moved between batch build and send) and records
   * rejected with a per-record conflict (-ESTALE: name reuse / replaced ino /
@@ -1451,6 +1478,12 @@ struct dtfs_inode {
   * most one prefetch.  Cleared never; dies with the inode. */
  bool dir_prefetched;
  /* ---- local-first metadata state ---- */
+ /* 0.1.5: per-inode mtime authority & total-order generation so delayed
+  * writeback and local write_end/utimensat never reorder or clobber mtime. */
+ spinlock_t mtime_lock;
+ u64 mtime_gen;
+ bool mtime_dirty;
+ u64 attr_seq;
  /* Journal sequence of this inode's CREATE record; data RPCs referencing a
   * client-created ino wait until that record has been applied server-side. */
  u64 create_seq;
@@ -1473,6 +1506,7 @@ struct dtfs_inode {
   * within the compat TTL (another writer may change the directory), an
   * exclusive mount keeps it until an explicit invalidation. */
  unsigned long dir_snap_jiffies;
+ u64 dir_snap_epoch;
  /* A11-C4 readdir cursor: the last entry dir_emit() consumed and the
   * ctx->pos it was consumed at.  Valid only while dir_gen is unchanged;
   * every snapshot add/remove bumps dir_gen, so a freed node can never be

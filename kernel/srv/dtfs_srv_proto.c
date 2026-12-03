@@ -1732,9 +1732,23 @@ static int dts_read_item(struct dts_conn *conn, u64 ino, u64 fh, u64 offset,
 	return ret;
 }
 
+static int dts_write_mtime_validate(u32 flags, u64 mtime_ns)
+{
+	u32 mflags = flags & DTFS_WRITE_FLAG_MTIME_MASK;
+
+	if (!mflags)
+		return 0;
+	if (mflags == DTFS_WRITE_FLAG_KEEP_MTIME)
+		return 0;
+	if (mflags == DTFS_WRITE_FLAG_SET_MTIME && mtime_ns)
+		return 0;
+	return -EINVAL;
+}
+
 /* One write item: shared by WRITE and WRITE_BATCH. */
 static int dts_write_item(struct dts_conn *conn, u64 ino, u64 fh, u64 offset,
-			  const u8 *data, u32 len, u32 *written)
+			  const u8 *data, u32 len, u32 mtime_flags,
+			  u64 mtime_ns, u32 *written)
 {
 	struct dts_inode *inode;
 	u32 open_flags;
@@ -1760,7 +1774,8 @@ static int dts_write_item(struct dts_conn *conn, u64 ino, u64 fh, u64 offset,
 		return -EINVAL;
 	}
 	mutex_lock(&inode->lock);
-	ret = dts_file_write(inode, offset, data, len);
+	ret = dts_file_write_mtime(inode, offset, data, len, mtime_flags,
+				   mtime_ns);
 	/* PRD digest-xattr (D01-C5): drop before the ack, under the inode
 	 * lock that serializes it with a concurrent SETXATTR of the digest.
 	 * Dropped even when the write reports EBUSY (fail-closed: a partial
@@ -1816,12 +1831,18 @@ static int dts_op_write(struct dts_conn *conn, const struct dtfs_request *req,
 			const u8 *payload, u8 *small, struct dts_reply *rp)
 {
 	u32 len = be32_to_cpu(req->payload_len);
+	u32 mflags = be32_to_cpu(req->flags);
+	u64 mtime_ns = be64_to_cpu(req->size);
 	u32 written = 0;
 	__be64 value;
 	int ret;
 
+	ret = dts_write_mtime_validate(mflags, mtime_ns);
+	if (ret)
+		return ret;
 	ret = dts_write_item(conn, be64_to_cpu(req->ino), be64_to_cpu(req->fh),
-			     be64_to_cpu(req->offset), payload, len, &written);
+			     be64_to_cpu(req->offset), payload, len,
+			     mflags, mtime_ns, &written);
 	if (ret)
 		return ret;
 	value = cpu_to_be64(written);
@@ -1916,8 +1937,14 @@ static int dts_op_write_batch(struct dts_conn *conn, const struct dtfs_request *
 			      const u8 *payload, u8 *small, struct dts_reply *rp)
 {
 	u32 plen = be32_to_cpu(req->payload_len);
+	u32 mflags = be32_to_cpu(req->flags);
+	u64 mtime_ns = be64_to_cpu(req->size);
 	u32 count, at = DTFS_BATCH_HEADER_BYTES, i;
 	u64 bytes = 0;
+	int mret = dts_write_mtime_validate(mflags, mtime_ns);
+
+	if (mret)
+		return mret;
 	/* W2 (T33): the per-item bound must follow the connection's negotiated
 	 * write-frame ceiling.  The frame-level gate accepts WRITE_BATCH
 	 * payloads up to DTFS_WRITE_FRAME_MAX on a connection that granted
@@ -1950,7 +1977,7 @@ static int dts_op_write_batch(struct dts_conn *conn, const struct dtfs_request *
 		    at + size > plen)
 			return -EINVAL;
 		err = dts_write_item(conn, ino, fh, offset, payload + at, size,
-				     &written);
+				     mflags, mtime_ns, &written);
 		put_unaligned_be32(err ? -err : 0, small + i * DTFS_BATCH_REPLY_BYTES);
 		put_unaligned_be32(written,
 				   small + i * DTFS_BATCH_REPLY_BYTES + sizeof(__be32));
@@ -2694,7 +2721,11 @@ static int dts_op_caps(struct dts_conn *conn, const struct dtfs_request *req,
 		      /* W2: this build's receive path accepts 4 MiB write
 		       * frames; a client only sends them when this bit is
 		       * granted (a caps_clear test arm removes it). */
-		      DTFS_CAP_WRITE_FRAME_4M;
+		      DTFS_CAP_WRITE_FRAME_4M |
+		      /* 0.1.5: WRITE/WRITE_BATCH header flags carry mtime
+		       * preservation/override so delayed writeback never
+		       * clobbers client utimensat/write timestamps. */
+		      DTFS_CAP_WRITE_MTIME;
 
 	if (be32_to_cpu(req->payload_len) != sizeof(caps))
 		return -EINVAL;
@@ -3414,10 +3445,10 @@ static int dts_op_journal(struct dts_conn *conn, const struct dtfs_request *req,
 {
 	u32 plen = be32_to_cpu(req->payload_len);
 	u32 frame_flags = be32_to_cpu(req->flags);
-	u32 count, at, i, applied = 0;
+	u32 count, at, i, applied = 0, skip = 0;
 	u32 errvec[DTFS_JOURNAL_BIG_ITEMS];
 	u8 *copy;
-	bool v2 = false, busy = false;
+	bool v2 = false;
 	u64 frame_epoch = 0, base_seq = 0;
 	int ret = 0;
 
@@ -3431,6 +3462,7 @@ static int dts_op_journal(struct dts_conn *conn, const struct dtfs_request *req,
 				    count, plen);
 		return -EINVAL;
 	}
+	memset(errvec, 0, sizeof(errvec));
 	/* DTFS_CAP_JOURNAL_BIG: frames above DTFS_JOURNAL_MAX_ITEMS are only
 	 * built by clients that saw the grant; the server accepts them
 	 * unconditionally and the client's downgrade path covers a granting
@@ -3449,7 +3481,7 @@ static int dts_op_journal(struct dts_conn *conn, const struct dtfs_request *req,
 		if (!frame_epoch || !base_seq)
 			return -EINVAL;
 		ret = dts_journal_frame_begin(conn->mount_id, frame_epoch,
-					      base_seq, count, errvec);
+					      base_seq, count, errvec, &skip);
 		if (ret < 0) {
 			atomic64_inc(&dtfs_srv.stats.journal_fenced);
 			pr_warn_ratelimited("dtfs_srv: journal frame fenced mount=%llu epoch=%llu base=%llu rc=%d\n",
@@ -3476,9 +3508,7 @@ static int dts_op_journal(struct dts_conn *conn, const struct dtfs_request *req,
 	if (!copy)
 		return -ENOMEM;
 	memcpy(copy, payload, plen);
-	/* Records after a -EBUSY stop never run: their reply slots stay zero
-	 * (the client stops reading at the -EBUSY entry). */
-	memset(errvec, 0, sizeof(errvec));
+	applied = skip;
 	at = DTFS_JOURNAL_HDR_BYTES;
 	for (i = 0; i < count; i++) {
 		u32 type = 0, blen = 0, errc = 0;
@@ -3497,6 +3527,12 @@ static int dts_op_journal(struct dts_conn *conn, const struct dtfs_request *req,
 					    i, at, blen, plen);
 			ret = -EINVAL;
 			break;
+		}
+		if (i < skip) {
+			/* Already applied in an earlier attempt whose reply was
+			 * lost; keep errvec[i] from dts_journal_frame_begin. */
+			at += blen;
+			continue;
 		}
 		{
 			int jrc = dts_journal_one(type, copy + at, blen, v2,
@@ -3522,7 +3558,6 @@ static int dts_op_journal(struct dts_conn *conn, const struct dtfs_request *req,
 			 * must not memoize -EBUSY (it would be replayed
 			 * forever after the budget frees). */
 			applied = i;
-			busy = true;
 			break;
 		}
 		if (v2 && errc == (u32)-ESTALE)
@@ -3533,18 +3568,17 @@ static int dts_op_journal(struct dts_conn *conn, const struct dtfs_request *req,
 	kvfree(copy);
 	if (ret)
 		return ret;
-	/* Advance the dedup watermark only for the records that applied; a
-	 * malformed frame is dropped by the client (its stream position moves
-	 * on) and the next v2 frame fences as a gap. */
-	if (v2 && (!busy || applied))
-		dts_journal_frame_done(conn->mount_id, frame_epoch, base_seq,
-				       errvec, applied);
+	/* Advance the dedup watermark only for the records newly applied. */
+	if (v2 && applied > skip)
+		dts_journal_frame_done(conn->mount_id, frame_epoch,
+				       base_seq + skip, errvec + skip,
+				       applied - skip);
 	put_unaligned_be32(count, conn->buffer);
 	for (i = 0; i < count; i++)
 		put_unaligned_be32(errvec[i],
 				   conn->buffer + DTFS_JOURNAL_HDR_BYTES + i * 4);
 	atomic64_inc(&dtfs_srv.stats.journal_batches);
-	atomic64_add(busy ? applied : count, &dtfs_srv.stats.journal_items);
+	atomic64_add(applied > skip ? applied - skip : 0, &dtfs_srv.stats.journal_items);
 	rp->data = conn->buffer;
 	rp->len = DTFS_JOURNAL_HDR_BYTES + count * 4;
 	return 0;

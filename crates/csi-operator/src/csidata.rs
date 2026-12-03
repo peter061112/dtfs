@@ -6,6 +6,7 @@
 #![allow(dead_code)] // entry points land here before the inline provisioner wires them.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 pub const ID8_LEN: usize = 8;
 pub const ID8_ALPHABET: &[u8; 62] =
@@ -116,9 +117,109 @@ pub fn default_storage_class_parameters() -> BTreeMap<String, String> {
     ])
 }
 
+/// Bind profile names are `[A-Za-z0-9_-]{1,64}` (no path separators or whitespace).
+pub fn is_valid_bind_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Canonical absolute non-root path: no empty or `.` segments, no `..`, no
+/// trailing slash, no NUL bytes.
+pub fn canonical_absolute_path(path: &str) -> Option<String> {
+    if !path.starts_with('/') || path.len() > 4096 || path.contains('\0') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return None;
+        }
+        parts.push(part);
+    }
+    let cleaned = format!("/{}", parts.join("/"));
+    (cleaned != "/").then_some(cleaned)
+}
+
+/// Parse administrator-owned `DTFS_CSI_BIND_PROFILES` (`name=/abs/path/.csidata,...`).
+/// Rejects malformed entries, invalid names, non-canonical/traversal paths and duplicates.
+pub fn parse_bind_profiles(raw: &str) -> Result<BTreeMap<String, PathBuf>, String> {
+    let mut profiles = BTreeMap::new();
+    if raw.trim().is_empty() {
+        return Ok(profiles);
+    }
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return Err("DTFS_CSI_BIND_PROFILES contains an empty entry".into());
+        }
+        let (name, path) = entry
+            .split_once('=')
+            .ok_or_else(|| "DTFS_CSI_BIND_PROFILES entries must be name=/abs/path".to_string())?;
+        let name = name.trim();
+        let path = path.trim();
+        if !is_valid_bind_profile_name(name) {
+            return Err(format!(
+                "invalid bind profile name {name:?}; expected [A-Za-z0-9_-]{{1,64}}"
+            ));
+        }
+        if canonical_absolute_path(path).as_deref() != Some(path) {
+            return Err(format!(
+                "bind profile {name:?} path must be a canonical absolute non-root path: {path:?}"
+            ));
+        }
+        if profiles
+            .insert(name.to_owned(), PathBuf::from(path))
+            .is_some()
+        {
+            return Err(format!(
+                "duplicate bind profile name {name:?} in DTFS_CSI_BIND_PROFILES"
+            ));
+        }
+    }
+    Ok(profiles)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bind_profiles_parse_valid_and_reject_malformed() {
+        let parsed =
+            parse_bind_profiles("ephemeral=/srv/dtfs/.csidata, bos=/srv/dtfs-bos/.csidata")
+                .unwrap();
+        assert_eq!(
+            parsed.get("ephemeral"),
+            Some(&PathBuf::from("/srv/dtfs/.csidata"))
+        );
+        assert_eq!(
+            parsed.get("bos"),
+            Some(&PathBuf::from("/srv/dtfs-bos/.csidata"))
+        );
+        assert!(parse_bind_profiles("").unwrap().is_empty());
+        assert!(parse_bind_profiles("   ").unwrap().is_empty());
+        for bad in [
+            "bos",
+            "bos=",
+            "=path",
+            "bad/name=/srv/dtfs/.csidata",
+            "bad.name=/srv/dtfs/.csidata",
+            "bos=relative/path",
+            "bos=/",
+            "bos=/srv/../etc",
+            "bos=/srv/dtfs/.csidata/",
+            "bos=/srv/dtfs/.csidata,",
+            "bos=/srv/dtfs/.csidata,bos=/srv/dtfs-bos/.csidata",
+        ] {
+            assert!(parse_bind_profiles(bad).is_err(), "{bad:?}");
+        }
+    }
 
     fn bytes_from(values: &[u8]) -> impl FnMut() -> u8 + '_ {
         let mut i = 0;

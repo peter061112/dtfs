@@ -193,6 +193,12 @@ struct GcConfig {
     grace_seconds: u64,
     #[serde(default)]
     shadow_first_cycle: bool,
+    /// Opt-in Phase 2 backend data GC (`chunks/`, `group-packs/`) plus local
+    /// cache orphan sweep, bounded by `data_batch` and protected by `grace_seconds`.
+    #[serde(default)]
+    sweep_data: bool,
+    #[serde(default = "gc_data_batch")]
+    data_batch: usize,
 }
 /// Segmented-checkpoint inode-range width. 65,536 (not the core/PRD fixture
 /// default of 262,144) keeps one dense segment inside the smallest shipped
@@ -219,6 +225,9 @@ fn gc_retain_roots() -> usize {
 fn gc_grace_seconds() -> u64 {
     0
 }
+fn gc_data_batch() -> usize {
+    4096
+}
 fn default_true() -> bool {
     true
 }
@@ -231,6 +240,8 @@ impl Default for GcConfig {
             retain_roots: gc_retain_roots(),
             grace_seconds: gc_grace_seconds(),
             shadow_first_cycle: false,
+            sweep_data: false,
+            data_batch: gc_data_batch(),
         }
     }
 }
@@ -553,6 +564,9 @@ struct FsMetrics {
     zombie_graced_opens: u64,
     zombie_reaped: u64,
     handles_live: u64,
+    inodes_live: u64,
+    inodes_limit: u64,
+    logical_bytes: u64,
     /// D11-B admission v2 gauges and counters.
     pending_bytes: u64,
     dirty_age_ms: u64,
@@ -1977,33 +1991,61 @@ fn dry_run_quiet(planned: usize, deleted: usize) -> bool {
     planned == 0 && deleted == 0
 }
 
-/// Single-flight checkpoint publication. A caller either publishes (advertised
-/// through `state.publish` before the first metadata object is written) or
-/// coalesces on the publish Condvar and re-checks its target; the mutex is
-/// never held across capture or persist, so legacy durable snapshot ops and
-/// the metadata GC no longer queue behind a multi-second checkpoint pass.
-/// One metadata GC pass. H9: the publish gate is held across list -> live ->
-/// sweep so no publication can move `metadata/current` between the listing
-/// and the deletion; in-flight publish objects (segments uploaded outside the
-/// gate) are snapshotted after the listing and treated as live, closing the
-/// failed-publish retry window.
-pub(crate) fn metadata_gc_once(
-    state: &State,
-    backend: &dyn Backend,
-    gc: &GcConfig,
-) -> Result<()> {
-    {
+/// RAII guard for the single-flight `state.publish` gate so early `?` returns
+/// or panics never strand checkpoint publication.
+struct PublishGateGuard<'a> {
+    state: &'a State,
+}
+
+impl<'a> PublishGateGuard<'a> {
+    fn acquire(state: &'a State, count_gc_skip: bool) -> Result<Self> {
         let mut inflight = lock(&state.publish)?;
         while *inflight {
-            state.gc_skipped_inflight.fetch_add(1, Ordering::Relaxed);
+            if count_gc_skip {
+                state.gc_skipped_inflight.fetch_add(1, Ordering::Relaxed);
+            }
             inflight = state
                 .publish_done
                 .wait(inflight)
                 .map_err(|_| Error::new(libc::EIO, "publish gate poisoned"))?;
         }
         *inflight = true;
+        Ok(Self { state })
     }
-    let outcome = (|| -> Result<()> {
+}
+
+impl Drop for PublishGateGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut inflight) = self.state.publish.lock() {
+            *inflight = false;
+            self.state.publish_done.notify_all();
+        }
+    }
+}
+
+/// Single-flight checkpoint publication. A caller either publishes (advertised
+/// through `state.publish` before the first metadata object is written) or
+/// coalesces on the publish Condvar and re-checks its target; the mutex is
+/// never held across capture or persist, so legacy durable snapshot ops and
+/// the metadata GC no longer queue behind a multi-second checkpoint pass.
+///
+/// One GC cycle:
+/// 1. Metadata GC (H9): holds `state.publish` across `metadata/` list -> live
+///    -> sweep so no publication can move `metadata/current` between listing
+///    and deletion; in-flight segment uploads outside the gate are protected
+///    by `state.gc_inflight`.
+/// 2. Data GC (`chunks/` + `group-packs/`): runs completely OUTSIDE
+///    `state.publish` in two phases — lock-free listing + pre-filter, followed
+///    by a brief `state.fs.read()` live-set re-check + per-key
+///    `Chunks::reserve_data_gc_deletes` reservation + lock-free batch delete —
+///    so multi-million-object BOS scans never stall checkpoint publication.
+pub(crate) fn metadata_gc_once(
+    state: &State,
+    backend: &dyn Backend,
+    gc: &GcConfig,
+) -> Result<()> {
+    let effective_dry_run = {
+        let _publish_gate = PublishGateGuard::acquire(state, true)?;
         let listed = dtfs_core::gc::list_metadata_meta(backend)?;
         // Snapshot AFTER the listing: a segment that appears in the listing
         // was registered by its publisher before the PUT.
@@ -2025,7 +2067,8 @@ pub(crate) fn metadata_gc_once(
         )?;
         live.extend(protected);
         live.extend(in_mem_keys);
-        let shadow_now = gc.shadow_first_cycle && !state.gc_shadow_done.swap(true, Ordering::Relaxed);
+        let shadow_now =
+            gc.shadow_first_cycle && !state.gc_shadow_done.swap(true, Ordering::Relaxed);
         let effective_dry_run = gc.dry_run || shadow_now;
         let grace_ns = gc.grace_seconds.saturating_mul(1_000_000_000);
         let now_ns = dtfs_core::now_ns();
@@ -2040,9 +2083,15 @@ pub(crate) fn metadata_gc_once(
         )?;
         state.gc_runs.fetch_add(1, Ordering::Relaxed);
         state.gc_last_run_ns.store(now_ns, Ordering::Relaxed);
-        state.gc_candidates_last.store(report.planned as u64, Ordering::Relaxed);
-        state.gc_live_last.store(report.live as u64, Ordering::Relaxed);
-        state.gc_deleted_total.fetch_add(report.deleted as u64, Ordering::Relaxed);
+        state
+            .gc_candidates_last
+            .store(report.planned as u64, Ordering::Relaxed);
+        state
+            .gc_live_last
+            .store(report.live as u64, Ordering::Relaxed);
+        state
+            .gc_deleted_total
+            .fetch_add(report.deleted as u64, Ordering::Relaxed);
         let remaining_objects = report.listed.saturating_sub(report.deleted) as u64;
         state
             .metadata_objects_last
@@ -2062,11 +2111,106 @@ pub(crate) fn metadata_gc_once(
                 report.deferred
             );
         }
-        Ok(())
-    })();
-    *lock(&state.publish)? = false;
-    state.publish_done.notify_all();
-    outcome
+        effective_dry_run
+    };
+    if gc.sweep_data {
+        data_gc_once(state, backend, gc, effective_dry_run)?;
+    }
+    Ok(())
+}
+
+/// Two-phase lock-free data-object GC (`chunks/` and `group-packs/`).
+///
+/// Never acquires `state.publish`, so scanning millions of BOS objects cannot
+/// block checkpoint publication. Safety against concurrent writes, dedup skips,
+/// and in-flight uploads is enforced by:
+/// 1. Capturing `sweep_now_ns` BEFORE listing (objects created during the scan
+///    fall inside `grace_seconds`).
+/// 2. Re-checking candidate keys under a brief `state.fs.read()` and atomically
+///    reserving them via `Chunks::reserve_data_gc_deletes` (which skips keys in
+///    `inflight_puts`, records keys in `inflight_deletes` so concurrent PUTs of
+///    the same digest wait until deletion finishes, and clears stale orphan
+///    `preupload` flags).
+/// 3. Executing `backend.delete_batch` after releasing `state.fs.read()`.
+pub(crate) fn data_gc_once(
+    state: &State,
+    backend: &dyn Backend,
+    gc: &GcConfig,
+    effective_dry_run: bool,
+) -> Result<()> {
+    let grace_ns = gc.grace_seconds.saturating_mul(1_000_000_000);
+    let batch = gc.data_batch.max(1);
+    let list_started = Instant::now();
+    let sweep_now_ns = dtfs_core::now_ns();
+    let mut data_listed = Vec::new();
+    for prefix in ["chunks/", "group-packs/"] {
+        let mut items = backend.list_prefix_meta(prefix)?;
+        items.retain(|item| item.key.starts_with(prefix));
+        data_listed.extend(items);
+    }
+    data_listed.sort_by(|a, b| a.key.cmp(&b.key));
+    data_listed.dedup_by(|a, b| a.key == b.key);
+    let list_ms = list_started.elapsed().as_millis();
+
+    let (live_data, chunks) = {
+        let fs = state.fs.read()?;
+        (fs.live_backend_data_keys()?, fs.chunks.clone())
+    };
+    let plan =
+        dtfs_core::gc::plan_meta_sweep(&data_listed, &live_data, sweep_now_ns, grace_ns, batch)?;
+
+    let (deleted, deferred) = if effective_dry_run || plan.to_delete.is_empty() {
+        (0usize, plan.planned + plan.grace_deferred)
+    } else {
+        let candidate_count = plan.to_delete.len();
+        let delete_guard = {
+            let fs = state.fs.read()?;
+            let live_recheck = fs.live_backend_data_keys()?;
+            let verified: Vec<String> = plan
+                .to_delete
+                .into_iter()
+                .filter(|key| !live_recheck.contains(key))
+                .collect();
+            chunks.reserve_data_gc_deletes(verified)?
+        };
+        let revived_deferred = candidate_count.saturating_sub(delete_guard.keys().len());
+        let mut deleted = 0usize;
+        let mut err_deferred = 0usize;
+        const DELETE_SUB_BATCH: usize = 1024;
+        for chunk in delete_guard.keys().chunks(DELETE_SUB_BATCH.min(batch)) {
+            match backend.delete_batch(chunk) {
+                Ok(()) => deleted += chunk.len(),
+                Err(_) => err_deferred += chunk.len(),
+            }
+        }
+        drop(delete_guard);
+        (
+            deleted,
+            plan.grace_deferred + plan.batch_deferred + revived_deferred + err_deferred,
+        )
+    };
+
+    let local_reclaimed = if !effective_dry_run {
+        let fs = state.fs.read()?;
+        fs.gc().unwrap_or(0)
+    } else {
+        0
+    };
+    if !dry_run_quiet(plan.planned, deleted) || local_reclaimed > 0 {
+        eprintln!(
+            "dtfs data-gc dry_run={} live={} listed={} listed_bytes={} planned={} deleted={} deferred={} cache_reclaimed={} list_ms={}",
+            effective_dry_run,
+            plan.live,
+            plan.listed,
+            plan.listed_bytes,
+            plan.planned,
+            deleted,
+            deferred,
+            local_reclaimed,
+            list_ms
+        );
+    }
+    Ok(())
 }
 
 /// A failed checkpoint publication has already paid an O(tree) capture plus a
@@ -2392,10 +2536,12 @@ impl<'a> CheckpointWindowGuard<'a> {
         }
     }
 
-    /// Normal close under the caller's fs lock; disarms the fallback.
-    fn finish(mut self, fs: &mut Fs, success: bool) {
-        fs.finish_checkpoint(self.generation, success);
+    /// Normal close under the caller's fs lock; disarms the fallback and
+    /// returns any large replaced durable-chunk set to drop outside the lock.
+    fn finish(mut self, fs: &mut Fs, success: bool) -> Option<Box<dyn std::any::Any + Send>> {
+        let deferred = fs.finish_checkpoint_defer_drop(self.generation, success);
         self.armed = false;
+        deferred
     }
 }
 
@@ -2467,31 +2613,22 @@ fn publish_cycle(state: &State, target: Option<u64>) -> Result<()> {
         .fetch_add(timings.segments_reused, Ordering::Relaxed);
     // Serialized publication window: root/manifest PUT, pointer PUT, finish.
     let publish_started = Instant::now();
-    {
-        let mut inflight = lock(&state.publish)?;
-        while *inflight {
-            inflight = state
-                .publish_done
-                .wait(inflight)
-                .map_err(|_| Error::new(libc::EIO, "publish gate poisoned"))?;
-        }
-        *inflight = true;
-    }
+    let publish_gate = PublishGateGuard::acquire(state, false)?;
     let result = match pending {
         Some(pending) => task.publish(pending, &mut timings),
         None => Ok(()),
     };
     let generation = task.generation();
-    {
+    let _deferred_drop = {
         let mut fs = state.fs.lock()?;
-        window.finish(&mut fs, result.is_ok());
-    }
+        window.finish(&mut fs, result.is_ok())
+    };
+    drop(_deferred_drop);
     let publish_window_ms = publish_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     state
         .checkpoint_publish_window_ms_max
         .fetch_max(publish_window_ms, Ordering::Relaxed);
-    *lock(&state.publish)? = false;
-    state.publish_done.notify_all();
+    drop(publish_gate);
     if let Ok(mut set) = state.gc_inflight.lock() {
         set.clear();
     }
@@ -3579,6 +3716,9 @@ fn handle(state: &State, r: &mut Request, stream: &mut TcpStream, keep_alive: bo
                 zombie_graced_opens: fs.zombie_graced_opens(),
                 zombie_reaped: fs.zombie_reaped(),
                 handles_live: fs.handles_live(),
+                inodes_live: fs.tree().inodes.len() as u64,
+                inodes_limit: fs.limits.max_inodes as u64,
+                logical_bytes: fs.logical_used(),
                 pending_bytes: fs.pending_bytes(),
                 dirty_age_ms: fs.dirty_age_ms().unwrap_or(0),
                 dirty_warn_ms: fs.dirty_warn_ms(),
@@ -3755,6 +3895,19 @@ fn handle(state: &State, r: &mut Request, stream: &mut TcpStream, keep_alive: bo
                 "dtfs_snapshot_local_only_total {}",
                 state.snapshot_local_only_total.load(Ordering::Relaxed)
             );
+            let _ = writeln!(text, "dtfs_inodes_live {}", snapshot.inodes_live);
+            let _ = writeln!(text, "dtfs_inodes_limit {}", snapshot.inodes_limit);
+            let _ = writeln!(text, "dtfs_logical_bytes {}", snapshot.logical_bytes);
+            if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
+                if let Some(rss_pages) = statm
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+                    let _ = writeln!(text, "dtfs_process_rss_bytes {}", rss_pages.saturating_mul(page_size));
+                }
+            }
             let bw = dtfs_core::bw::HostBwLimiter::global().snapshot();
             let _ = writeln!(text, "dtfs_host_bw_max_percent {}", bw.max_bw_percent);
             let _ = writeln!(text, "dtfs_host_bw_link_mbps {}", bw.link_mbps);
@@ -5807,6 +5960,8 @@ mod http_tests {
             retain_roots: 24,
             grace_seconds: 0,
             shadow_first_cycle: false,
+            sweep_data: false,
+            data_batch: 512,
         };
         metadata_gc_once(&state, backend.as_ref(), &gc).unwrap();
         let protected = dtfs_core::gc::list_metadata(backend.as_ref()).unwrap().len();
@@ -5833,6 +5988,326 @@ mod http_tests {
         assert!(cold.recover().unwrap());
         let ino = cold.resolve("/a", &root).unwrap();
         assert_eq!(cold.read(ino, 0, 5, &root, false).unwrap(), b"data!");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn data_gc_does_not_block_checkpoint_publish_during_slow_list() {
+        use std::sync::mpsc;
+
+        struct SlowListBackend {
+            inner: Arc<FileBackend>,
+            list_entered: Mutex<Option<mpsc::Sender<()>>>,
+            release_list: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+
+        impl Backend for SlowListBackend {
+            fn get(&self, key: &str, max: usize) -> Result<Vec<u8>> {
+                self.inner.get(key, max)
+            }
+            fn get_range(&self, key: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+                self.inner.get_range(key, offset, len)
+            }
+            fn put(&self, key: &str, value: &[u8]) -> Result<()> {
+                self.inner.put(key, value)
+            }
+            fn name(&self) -> &str {
+                "slow-list-test"
+            }
+            fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+                self.inner.list_prefix(prefix)
+            }
+            fn list_prefix_meta(&self, prefix: &str) -> Result<Vec<dtfs_core::storage::ListedObject>> {
+                if prefix == "chunks/" {
+                    if let Some(tx) = self.list_entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_list.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(10));
+                    }
+                }
+                self.inner.list_prefix_meta(prefix)
+            }
+            fn delete_batch(&self, keys: &[String]) -> Result<()> {
+                self.inner.delete_batch(keys)
+            }
+            fn get_versioned(
+                &self,
+                key: &str,
+                max: usize,
+            ) -> Result<(Vec<u8>, Option<dtfs_core::storage::ObjectVersion>)> {
+                self.inner.get_versioned(key, max)
+            }
+            fn put_conditional(
+                &self,
+                key: &str,
+                value: Vec<u8>,
+                precondition: dtfs_core::storage::PutPrecondition<'_>,
+            ) -> Result<dtfs_core::storage::ConditionalPut> {
+                self.inner.put_conditional(key, value, precondition)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "dtfs-datagc-nonblock-{}-{}",
+            std::process::id(),
+            dtfs_core::now_ns()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let limits = Limits {
+            checkpoint_segmented: true,
+            checkpoint_segment_inodes: 16,
+            ..Limits::default()
+        };
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let inner = Arc::new(FileBackend::new(dir.join("objects")).unwrap());
+        let backend: Arc<dyn Backend> = Arc::new(SlowListBackend {
+            inner: inner.clone(),
+            list_entered: Mutex::new(Some(entered_tx)),
+            release_list: Mutex::new(Some(release_rx)),
+        });
+        let chunks = Arc::new(
+            Chunks::new(
+                dir.join("cache"),
+                backend.clone(),
+                limits.hot_bytes,
+                limits.disk_bytes,
+            )
+            .unwrap(),
+        );
+        let mut fs = Fs::new(chunks, limits.clone()).unwrap();
+        let root = Identity::root();
+        let orphan_data = b"orphan-chunk-data-to-sweep";
+        let orphan_hash = dtfs_core::storage::digest(orphan_data);
+        let ino_old = fs.create("/old", Kind::File, 0o600, &root, None).unwrap().ino;
+        fs.write(ino_old, 0, orphan_data, &root, None).unwrap();
+        fs.sync().unwrap();
+        fs.unlink("/old", false, &root).unwrap();
+        fs.sync().unwrap();
+        assert!(inner.exists(&format!("chunks/{orphan_hash}")).unwrap());
+
+        let state = Arc::new(test_support::state(fs, &limits));
+        let gc = GcConfig {
+            interval_seconds: 1,
+            dry_run: false,
+            batch: 512,
+            retain_roots: 2,
+            grace_seconds: 0,
+            shadow_first_cycle: false,
+            sweep_data: true,
+            data_batch: 512,
+        };
+        let gc_state = state.clone();
+        let gc_backend = backend.clone();
+        let gc_thread = std::thread::spawn(move || metadata_gc_once(&gc_state, gc_backend.as_ref(), &gc));
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("data-gc must enter chunks/ listing");
+
+        // While data-gc is blocked inside slow chunks/ listing, a full
+        // checkpoint publish MUST proceed immediately without blocking on
+        // state.publish!
+        let fresh_data = b"written-during-data-gc-list";
+        {
+            let mut fs = state.fs.lock().unwrap();
+            let ino_new = fs.create("/fresh", Kind::File, 0o600, &root, None).unwrap().ino;
+            fs.write(ino_new, 0, fresh_data, &root, None).unwrap();
+        }
+        flush_state(&state).expect("checkpoint must not block behind data-gc listing");
+
+        release_tx.send(()).unwrap();
+        gc_thread.join().unwrap().unwrap();
+
+        assert!(
+            !inner.exists(&format!("chunks/{orphan_hash}")).unwrap(),
+            "unreachable orphan chunk must be swept"
+        );
+        let cold_chunks = Arc::new(
+            Chunks::new(
+                dir.join("cold"),
+                inner,
+                limits.hot_bytes,
+                limits.disk_bytes,
+            )
+            .unwrap(),
+        );
+        let mut cold = Fs::new(cold_chunks, limits).unwrap();
+        assert!(cold.recover().unwrap());
+        let ino = cold.resolve("/fresh", &root).unwrap();
+        assert_eq!(
+            cold.read(ino, 0, fresh_data.len(), &root, false).unwrap(),
+            fresh_data
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn data_gc_concurrent_rewrite_waits_for_inflight_delete_and_survives_recovery() {
+        use std::sync::mpsc;
+
+        struct DeleteGateBackend {
+            inner: Arc<FileBackend>,
+            target_key: String,
+            delete_entered: Mutex<Option<mpsc::Sender<()>>>,
+            release_delete: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+
+        impl Backend for DeleteGateBackend {
+            fn get(&self, key: &str, max: usize) -> Result<Vec<u8>> {
+                self.inner.get(key, max)
+            }
+            fn get_range(&self, key: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+                self.inner.get_range(key, offset, len)
+            }
+            fn put(&self, key: &str, value: &[u8]) -> Result<()> {
+                self.inner.put(key, value)
+            }
+            fn name(&self) -> &str {
+                "delete-gate-test"
+            }
+            fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+                self.inner.list_prefix(prefix)
+            }
+            fn list_prefix_meta(&self, prefix: &str) -> Result<Vec<dtfs_core::storage::ListedObject>> {
+                self.inner.list_prefix_meta(prefix)
+            }
+            fn delete_batch(&self, keys: &[String]) -> Result<()> {
+                if keys.iter().any(|k| k == &self.target_key) {
+                    if let Some(tx) = self.delete_entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_delete.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(10));
+                    }
+                }
+                self.inner.delete_batch(keys)
+            }
+            fn get_versioned(
+                &self,
+                key: &str,
+                max: usize,
+            ) -> Result<(Vec<u8>, Option<dtfs_core::storage::ObjectVersion>)> {
+                self.inner.get_versioned(key, max)
+            }
+            fn put_conditional(
+                &self,
+                key: &str,
+                value: Vec<u8>,
+                precondition: dtfs_core::storage::PutPrecondition<'_>,
+            ) -> Result<dtfs_core::storage::ConditionalPut> {
+                self.inner.put_conditional(key, value, precondition)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "dtfs-datagc-rewrite-race-{}-{}",
+            std::process::id(),
+            dtfs_core::now_ns()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let limits = Limits {
+            checkpoint_segmented: true,
+            checkpoint_segment_inodes: 16,
+            ..Limits::default()
+        };
+        let payload = vec![0xA5u8; dtfs_core::model::CHUNK];
+        let hash = dtfs_core::storage::digest(&payload);
+        let target_key = format!("chunks/{hash}");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let inner = Arc::new(FileBackend::new(dir.join("objects")).unwrap());
+        let backend: Arc<dyn Backend> = Arc::new(DeleteGateBackend {
+            inner: inner.clone(),
+            target_key: target_key.clone(),
+            delete_entered: Mutex::new(Some(entered_tx)),
+            release_delete: Mutex::new(Some(release_rx)),
+        });
+        let chunks = Arc::new(
+            Chunks::new(
+                dir.join("cache"),
+                backend.clone(),
+                limits.hot_bytes,
+                limits.disk_bytes,
+            )
+            .unwrap(),
+        );
+        let mut fs = Fs::new(chunks, limits.clone()).unwrap();
+        let root = Identity::root();
+        let ino_old = fs.create("/old", Kind::File, 0o600, &root, None).unwrap().ino;
+        fs.write(ino_old, 0, &payload, &root, None).unwrap();
+        fs.sync().unwrap();
+        fs.unlink("/old", false, &root).unwrap();
+        fs.sync().unwrap();
+        assert!(inner.exists(&target_key).unwrap());
+
+        let state = Arc::new(test_support::state(fs, &limits));
+        let gc = GcConfig {
+            interval_seconds: 1,
+            dry_run: false,
+            batch: 512,
+            retain_roots: 2,
+            grace_seconds: 0,
+            shadow_first_cycle: false,
+            sweep_data: true,
+            data_batch: 512,
+        };
+        let gc_state = state.clone();
+        let gc_backend = backend.clone();
+        let gc_thread = std::thread::spawn(move || metadata_gc_once(&gc_state, gc_backend.as_ref(), &gc));
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("data-gc must enter delete_batch for orphan chunk");
+
+        // Concurrently re-write the EXACT same content hash while delete_batch
+        // is mid-flight. begin_data_put must serialize behind inflight_deletes
+        // so the fresh upload lands strictly AFTER delete_batch finishes.
+        let writer_state = state.clone();
+        let writer_payload = payload.clone();
+        let (reborn_tx, reborn_rx) = mpsc::channel();
+        let writer_thread = std::thread::spawn(move || {
+            let root = Identity::root();
+            {
+                let mut fs = writer_state.fs.lock().unwrap();
+                let ino = fs.create("/reborn", Kind::File, 0o600, &root, None).unwrap().ino;
+                fs.write(ino, 0, &writer_payload, &root, None).unwrap();
+            }
+            let res = flush_state(&writer_state);
+            let _ = reborn_tx.send(());
+            res
+        });
+
+        assert!(
+            reborn_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "re-upload of identical hash must wait while delete_batch is in flight"
+        );
+
+        release_tx.send(()).unwrap();
+        gc_thread.join().unwrap().unwrap();
+        writer_thread.join().unwrap().unwrap();
+
+        assert!(
+            inner.exists(&target_key).unwrap(),
+            "reborn chunk must survive after delete_batch + re-upload"
+        );
+        let cold_chunks = Arc::new(
+            Chunks::new(
+                dir.join("cold"),
+                inner,
+                limits.hot_bytes,
+                limits.disk_bytes,
+            )
+            .unwrap(),
+        );
+        let mut cold = Fs::new(cold_chunks, limits).unwrap();
+        assert!(cold.recover().unwrap());
+        let ino = cold.resolve("/reborn", &root).unwrap();
+        assert_eq!(
+            cold.read(ino, 0, payload.len(), &root, false).unwrap(),
+            payload
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 

@@ -100,6 +100,9 @@ pub struct Provisioner {
     bytes: Box<dyn ByteSource>,
     mode: ServerMode,
     fs_base: PathBuf,
+    /// Optional named host bind profiles from `DTFS_CSI_BIND_PROFILES`
+    /// (`name=/abs/path/.csidata,...`).
+    bind_profiles: BTreeMap<String, PathBuf>,
     default_driver: String,
     /// Age before an orphan candidate recorded after an uncertain PV create
     /// may be removed once a recheck confirms the PV is absent.
@@ -111,6 +114,10 @@ pub struct Provisioner {
     mountinfo_path: PathBuf,
     /// A3-30 mirror throttle.
     snapshot_mirror_last: Option<Instant>,
+    /// Test-only owner override so non-root unit tests can exercise real POSIX
+    /// multi-profile directory creation and deletion; production always enforces 0:0.
+    #[cfg(test)]
+    fs_owner: (u32, u32),
 }
 
 impl Provisioner {
@@ -131,18 +138,27 @@ impl Provisioner {
             bytes,
             mode: ServerMode::Rpc,
             fs_base: PathBuf::new(),
+            bind_profiles: BTreeMap::new(),
             default_driver: "kernel".into(),
             orphan_grace: Duration::from_secs(300),
             event_throttle: Duration::from_secs(300),
             event_state: BTreeMap::new(),
             mountinfo_path: PathBuf::from("/proc/self/mountinfo"),
             snapshot_mirror_last: None,
+            #[cfg(test)]
+            fs_owner: (0, 0),
         }
     }
 
     /// H8 test hook: point the mountinfo gate at a fixture file.
     pub fn with_mountinfo_path(mut self, path: PathBuf) -> Self {
         self.mountinfo_path = path;
+        self
+    }
+
+    /// Configure named host bind profiles (`DTFS_CSI_BIND_PROFILES`).
+    pub fn with_bind_profiles(mut self, profiles: BTreeMap<String, PathBuf>) -> Self {
+        self.bind_profiles = profiles;
         self
     }
 
@@ -168,6 +184,52 @@ impl Provisioner {
         self.orphan_grace = orphan_grace;
         self.event_throttle = event_throttle;
         self
+    }
+
+    #[cfg(test)]
+    pub fn with_test_fs_owner(mut self, uid: u32, gid: u32) -> Self {
+        self.fs_owner = (uid, gid);
+        self
+    }
+
+    #[cfg(test)]
+    fn expected_fs_owner(&self) -> (u32, u32) {
+        self.fs_owner
+    }
+
+    #[cfg(not(test))]
+    fn expected_fs_owner(&self) -> (u32, u32) {
+        (0, 0)
+    }
+
+    fn uses_fs_for(&self, profile_base: Option<&Path>) -> bool {
+        profile_base.is_some() || self.mode == ServerMode::Fs
+    }
+
+    fn effective_fs_base<'a>(&'a self, profile_base: Option<&'a Path>) -> &'a Path {
+        profile_base.unwrap_or(&self.fs_base)
+    }
+
+    fn resolve_bind_profile_base(&self, profile: &str) -> Result<PathBuf, String> {
+        if !csidata::is_valid_bind_profile_name(profile) {
+            return Err(format!(
+                "invalid bind_profile {profile:?}; expected [A-Za-z0-9_-]{{1,64}}"
+            ));
+        }
+        let base = self.bind_profiles.get(profile).cloned().ok_or_else(|| {
+            format!(
+                "unknown bind_profile {profile:?}; not configured in DTFS_CSI_BIND_PROFILES"
+            )
+        })?;
+        let mountinfo = std::fs::read_to_string(&self.mountinfo_path)
+            .map_err(|error| format!("read {}: {error}", self.mountinfo_path.display()))?;
+        if !mountinfo_covers_dtfs(&mountinfo, &base) {
+            return Err(format!(
+                "bind_profile {profile:?} base {} is not covered by a dtfs mount",
+                base.display()
+            ));
+        }
+        Ok(base)
     }
 
     /// Poll loop: reconcile immediately, then every `interval` until shutdown.
@@ -540,6 +602,35 @@ impl Provisioner {
             .pointer("/metadata/uid")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        // Resolve the data-plane driver, mount contract, kernel/bind
+        // parameters and optional bind_profile before any backend side effect:
+        // an invalid parameter combination or unknown/unmounted bind_profile
+        // must fail the PVC with an actionable event, not touch a backend first.
+        let driver = self.pv_driver(sc)?;
+        let contract = Self::pv_mount_contract(sc, pvc, &driver)?;
+        let extra = Self::pv_extra_attributes(sc, &driver)?;
+        let bind_profile = extra.get("bind_profile").cloned();
+        let effective_bind_profile = match bind_profile.as_deref() {
+            Some(profile) => Some(profile),
+            None if driver == "bind"
+                && self.mode == ServerMode::Rpc
+                && self.bind_profiles.contains_key("default") =>
+            {
+                Some("default")
+            }
+            None => None,
+        };
+        let profile_base = match effective_bind_profile {
+            Some(profile) => {
+                if !matches!(snap, SnapRequest::None) {
+                    return Err(
+                        "snap-from is not supported with bind_profile (host-mounted profile base has no snapshot clone RPC)".into(),
+                    );
+                }
+                Some(self.resolve_bind_profile_base(profile)?)
+            }
+            None => None,
+        };
         // A3-28: the PVC annotation is user-controlled while the backend
         // clone runs with the node's admin token (uid 0 bypasses server ACLs).
         // Accept an annotation-sourced snapshot only when the snapshot
@@ -561,12 +652,7 @@ impl Provisioner {
             }
             SnapRequest::StorageClass(name) => Some(name.clone()),
         };
-        self.ensure_reserved_root().await?;
-        // Resolve the data-plane driver and the A01 mount contract before any
-        // backend side effect: an invalid parameter combination must fail the
-        // PVC with an actionable event, not claim a directory first.
-        let driver = self.pv_driver(sc)?;
-        let contract = Self::pv_mount_contract(sc, pvc, &driver)?;
+        self.ensure_reserved_root(profile_base.as_deref()).await?;
 
         for _ in 0..csidata::ID8_ATTEMPTS {
             let id8 = self.next_id8()?;
@@ -590,9 +676,9 @@ impl Provisioner {
             }
 
             // A3-32: durable claim record before the backend is touched.
-            self.record_claim(&pv_name, &dir);
+            self.record_claim_with_profile(&pv_name, &dir, effective_bind_profile);
             let claimed = match &snap_name {
-                Some(_) if self.mode == ServerMode::Fs => Err(DtfsError {
+                Some(_) if self.uses_fs_for(profile_base.as_deref()) => Err(DtfsError {
                     code: 38,
                     message: "snap-from is not supported by the kernel fs backend".into(),
                 }),
@@ -604,16 +690,16 @@ impl Provisioner {
                     )
                     .await
                     .map(|_| ()),
-                None => self.backend_mkdir(&dir).await,
+                None => self.backend_mkdir(&dir, profile_base.as_deref()).await,
             };
             match claimed {
                 Ok(_) => {}
                 Err(error) if error.code == EEXIST => {
-                    self.clear_claim(&dir);
+                    self.clear_claim_with_profile(&dir, effective_bind_profile);
                     continue;
                 }
                 Err(error) => {
-                    self.remove_dir(&dir).await;
+                    self.remove_dir(&dir, profile_base.as_deref()).await;
                     return Err(format!("claim {dir}: {error}"));
                 }
             }
@@ -621,57 +707,58 @@ impl Provisioner {
             // altered by ACLs/umask. Only a cloned tree is normalized —
             // an existing 0700 mismatch on a fresh mkdir is a squat and is
             // refused instead.
-            if let Err(error) = self.enforce_private(&dir, snap_name.is_some()).await {
-                self.remove_dir(&dir).await;
+            if let Err(error) = self
+                .enforce_private(&dir, snap_name.is_some(), profile_base.as_deref())
+                .await
+            {
+                self.remove_dir(&dir, profile_base.as_deref()).await;
                 return Err(error);
             }
 
             // Capacity: rpc mode enforces the PVC request through the server
-            // quota (unparseable requests abort); the kernel fs backend has no
-            // quota operation, so every request is advisory and only emits an
-            // Event, even when the quantity cannot be parsed.
+            // quota (unparseable requests abort); the kernel fs backend (and
+            // host-mounted bind_profile volumes) has no quota operation, so
+            // every request is advisory and only emits an Event, even when the
+            // quantity cannot be parsed.
             let capacity = pvc
                 .pointer("/spec/resources/requests/storage")
                 .and_then(Value::as_str)
                 .unwrap_or("0");
-            match self.mode {
-                ServerMode::Fs => {
-                    let detail = match parse_quantity(capacity) {
-                        Ok(bytes) => {
-                            format!("does not enforce the {capacity} request ({bytes} bytes)")
-                        }
-                        Err(error) => {
-                            format!("cannot enforce the capacity request {capacity:?} ({error})")
-                        }
-                    };
-                    self.event(
-                        pvc,
-                        "CapacityNotEnforced",
-                        "Warning",
-                        &format!(
-                            "kernel fs backend {detail}; capacity is advisory in kernel v1 \
-                             and the PV reports the store's statfs size instead"
-                        ),
-                    )
-                    .await;
-                }
-                ServerMode::Rpc => {
-                    let quota = match parse_quantity(capacity) {
-                        Ok(bytes) => bytes,
-                        Err(error) => {
-                            self.remove_dir(&dir).await;
-                            return Err(format!("PVC storage request {capacity:?}: {error}"));
-                        }
-                    };
-                    if quota > 0 {
-                        if let Err(error) = self
-                            .dtfs
-                            .rpc("quota_set", json!({"path": dir.clone(), "bytes": quota}))
-                            .await
-                        {
-                            self.remove_dir(&dir).await;
-                            return Err(format!("quota_set {dir}: {error}"));
-                        }
+            if self.uses_fs_for(profile_base.as_deref()) {
+                let detail = match parse_quantity(capacity) {
+                    Ok(bytes) => {
+                        format!("does not enforce the {capacity} request ({bytes} bytes)")
+                    }
+                    Err(error) => {
+                        format!("cannot enforce the capacity request {capacity:?} ({error})")
+                    }
+                };
+                self.event(
+                    pvc,
+                    "CapacityNotEnforced",
+                    "Warning",
+                    &format!(
+                        "kernel fs backend {detail}; capacity is advisory in kernel v1 \
+                         and the PV reports the store's statfs size instead"
+                    ),
+                )
+                .await;
+            } else {
+                let quota = match parse_quantity(capacity) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        self.remove_dir(&dir, profile_base.as_deref()).await;
+                        return Err(format!("PVC storage request {capacity:?}: {error}"));
+                    }
+                };
+                if quota > 0 {
+                    if let Err(error) = self
+                        .dtfs
+                        .rpc("quota_set", json!({"path": dir.clone(), "bytes": quota}))
+                        .await
+                    {
+                        self.remove_dir(&dir, profile_base.as_deref()).await;
+                        return Err(format!("quota_set {dir}: {error}"));
                     }
                 }
             }
@@ -681,13 +768,13 @@ impl Provisioner {
             let fresh = match self.kube.get(&k8s::pvc_path(&namespace, &name)).await {
                 Ok(Some(fresh)) => fresh,
                 Ok(None) => {
-                    self.remove_dir(&dir).await;
+                    self.remove_dir(&dir, profile_base.as_deref()).await;
                     return Err(format!(
                         "PVC {namespace}/{name} disappeared before PV create"
                     ));
                 }
                 Err(error) => {
-                    self.record_orphan(&pv_name, &dir);
+                    self.record_orphan_with_profile(&pv_name, &dir, effective_bind_profile);
                     return Err(format!(
                         "re-read PVC {namespace}/{name}: {error}; directory {dir} retained for orphan sweep"
                     ));
@@ -698,7 +785,7 @@ impl Provisioner {
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             if listed_uid.is_some() && fresh_uid != listed_uid {
-                self.remove_dir(&dir).await;
+                self.remove_dir(&dir, profile_base.as_deref()).await;
                 return Err(format!(
                     "PVC {namespace}/{name} identity changed before PV create"
                 ));
@@ -708,7 +795,7 @@ impl Provisioner {
                 .and_then(Value::as_str)
                 .is_some_and(|bound| !bound.is_empty())
             {
-                self.remove_dir(&dir).await;
+                self.remove_dir(&dir, profile_base.as_deref()).await;
                 return Err(format!(
                     "PVC {namespace}/{name} became bound before PV create"
                 ));
@@ -718,13 +805,12 @@ impl Provisioner {
                 .and_then(|annotations| annotations.get(SELECTED_NODE_ANNOTATION))
                 .and_then(Value::as_str);
             if selected != Some(self.node.as_str()) {
-                self.remove_dir(&dir).await;
+                self.remove_dir(&dir, profile_base.as_deref()).await;
                 return Err(format!(
                     "PVC {namespace}/{name} is no longer selected for this node"
                 ));
             }
 
-            let bind_base = sc.pointer("/parameters/bind_base").and_then(Value::as_str);
             let pv = self.build_pv(
                 &fresh,
                 sc,
@@ -733,12 +819,13 @@ impl Provisioner {
                 &dir,
                 snap_name.as_deref(),
                 &driver,
-                bind_base,
+                profile_base.as_deref(),
+                &extra,
                 &contract,
             );
             match self.kube.create("/api/v1/persistentvolumes", &pv).await {
                 Ok(created) => {
-                    self.clear_claim(&dir);
+                    self.clear_claim_with_profile(&dir, effective_bind_profile);
                     return Ok(created);
                 }
                 Err(error) => {
@@ -754,7 +841,7 @@ impl Provisioner {
                                 fresh_uid.as_deref(),
                             ) =>
                         {
-                            self.clear_claim(&dir);
+                            self.clear_claim_with_profile(&dir, effective_bind_profile);
                             return Ok(existing);
                         }
                         Ok(Some(existing)) => {
@@ -767,18 +854,22 @@ impl Provisioner {
                                 .and_then(Value::as_str)
                                 == Some(handle.as_str());
                             if !same_handle {
-                                self.remove_dir(&dir).await;
+                                self.remove_dir(&dir, profile_base.as_deref()).await;
                             }
                             continue;
                         }
                         Ok(None) => {
-                            self.remove_dir(&dir).await;
+                            self.remove_dir(&dir, profile_base.as_deref()).await;
                             return Err(format!(
                                 "create PV {pv_name}: {error} (recheck confirmed absence)"
                             ));
                         }
                         Err(recheck) => {
-                            self.record_orphan(&pv_name, &dir);
+                            self.record_orphan_with_profile(
+                                &pv_name,
+                                &dir,
+                                effective_bind_profile,
+                            );
                             return Err(format!(
                                 "create PV {pv_name}: {error}; recheck failed: {recheck}; \
                                  directory {dir} retained for orphan sweep"
@@ -791,17 +882,25 @@ impl Provisioner {
         Err("csidata id space exhausted".into())
     }
 
-    async fn ensure_reserved_root(&self) -> Result<(), String> {
-        match self.backend_mkdir(csidata::CSIDATA_ROOT).await {
+    async fn ensure_reserved_root(&self, profile_base: Option<&Path>) -> Result<(), String> {
+        match self
+            .backend_mkdir(csidata::CSIDATA_ROOT, profile_base)
+            .await
+        {
             Ok(_) => {}
             Err(error) if error.code == EEXIST => {}
             Err(error) => return Err(format!("create {}: {error}", csidata::CSIDATA_ROOT)),
         }
         let stat = self
-            .backend_stat(csidata::CSIDATA_ROOT)
+            .backend_stat(csidata::CSIDATA_ROOT, profile_base)
             .await
             .map_err(|e| format!("stat {}: {e}", csidata::CSIDATA_ROOT))?;
-        if private_stat(&stat) {
+        let (uid, gid) = if self.uses_fs_for(profile_base) {
+            self.expected_fs_owner()
+        } else {
+            (0, 0)
+        };
+        if private_stat_for(&stat, uid, gid) {
             Ok(())
         } else {
             Err(format!(
@@ -811,12 +910,22 @@ impl Provisioner {
         }
     }
 
-    async fn enforce_private(&self, path: &str, allow_normalize: bool) -> Result<(), String> {
+    async fn enforce_private(
+        &self,
+        path: &str,
+        allow_normalize: bool,
+        profile_base: Option<&Path>,
+    ) -> Result<(), String> {
+        let (uid, gid) = if self.uses_fs_for(profile_base) {
+            self.expected_fs_owner()
+        } else {
+            (0, 0)
+        };
         let stat = self
-            .backend_stat(path)
+            .backend_stat(path, profile_base)
             .await
             .map_err(|e| format!("stat {path}: {e}"))?;
-        if private_stat(&stat) {
+        if private_stat_for(&stat, uid, gid) {
             return Ok(());
         }
         if !allow_normalize {
@@ -824,14 +933,14 @@ impl Provisioner {
                 "reserved directory {path} is not a root-owned 0700 directory"
             ));
         }
-        self.backend_setattr(path)
+        self.backend_setattr(path, profile_base)
             .await
             .map_err(|e| format!("normalize {path}: {e}"))?;
         let stat = self
-            .backend_stat(path)
+            .backend_stat(path, profile_base)
             .await
             .map_err(|e| format!("stat {path}: {e}"))?;
-        if private_stat(&stat) {
+        if private_stat_for(&stat, uid, gid) {
             Ok(())
         } else {
             Err(format!(
@@ -840,94 +949,106 @@ impl Provisioner {
         }
     }
 
-    async fn remove_dir(&self, dir: &str) {
-        match self.backend_remove_tree(dir).await {
+    async fn remove_dir(&self, dir: &str, profile_base: Option<&Path>) {
+        match self.backend_remove_tree(dir, profile_base).await {
             Ok(_) => {}
             Err(error) if error.code == ENOENT => {}
             Err(error) => eprintln!("dtfs-provisioner: cleanup of {dir} failed: {error}"),
         }
     }
 
-    /// Map a DTFS namespace path (`/.csidata` or `/.csidata/<id8>`) to the
+    /// Map a DTFS namespace path (`/.csidata` or `/.csidata/<id8>`) to a
     /// hostPath base. Anything else, traversal, or a non-id8 basename is
     /// refused before any filesystem syscall.
-    fn fs_path(&self, path: &str) -> Result<PathBuf, String> {
-        if self.fs_base.as_os_str().is_empty() {
+    fn fs_path_for(base: &Path, path: &str) -> Result<PathBuf, String> {
+        if base.as_os_str().is_empty() {
             return Err("fs backend base is not configured".into());
         }
         if path == csidata::CSIDATA_ROOT {
-            return Ok(self.fs_base.clone());
+            return Ok(base.to_path_buf());
         }
         let id8 = path
             .strip_prefix("/.csidata/")
             .filter(|value| csidata::is_id8(value))
             .ok_or_else(|| format!("path {path:?} is outside the reserved root"))?;
-        Ok(self.fs_base.join(id8))
+        Ok(base.join(id8))
     }
 
-    async fn backend_mkdir(&self, path: &str) -> Result<(), DtfsError> {
-        match self.mode {
-            ServerMode::Rpc => self
-                .dtfs
+    #[allow(dead_code)]
+    fn fs_path(&self, path: &str) -> Result<PathBuf, String> {
+        Self::fs_path_for(&self.fs_base, path)
+    }
+
+    async fn backend_mkdir(
+        &self,
+        path: &str,
+        profile_base: Option<&Path>,
+    ) -> Result<(), DtfsError> {
+        if self.uses_fs_for(profile_base) {
+            let target = Self::fs_path_for(self.effective_fs_base(profile_base), path)
+                .map_err(|message| DtfsError { code: 22, message })?;
+            let (uid, gid) = self.expected_fs_owner();
+            fs_mkdir_private_owned(&target, uid, gid)
+        } else {
+            self.dtfs
                 .rpc(
                     "mkdir",
                     json!({"path": path, "mode": 0o700, "uid": 0, "gid": 0}),
                 )
                 .await
-                .map(|_| ()),
-            ServerMode::Fs => {
-                let target = self
-                    .fs_path(path)
-                    .map_err(|message| DtfsError { code: 22, message })?;
-                fs_mkdir_private(&target)
-            }
+                .map(|_| ())
         }
     }
 
-    async fn backend_stat(&self, path: &str) -> Result<Value, DtfsError> {
-        match self.mode {
-            ServerMode::Rpc => self.dtfs.rpc("stat", json!({"path": path})).await,
-            ServerMode::Fs => {
-                let target = self
-                    .fs_path(path)
-                    .map_err(|message| DtfsError { code: 22, message })?;
-                fs_stat_path(&target)
-            }
+    async fn backend_stat(
+        &self,
+        path: &str,
+        profile_base: Option<&Path>,
+    ) -> Result<Value, DtfsError> {
+        if self.uses_fs_for(profile_base) {
+            let target = Self::fs_path_for(self.effective_fs_base(profile_base), path)
+                .map_err(|message| DtfsError { code: 22, message })?;
+            fs_stat_path(&target)
+        } else {
+            self.dtfs.rpc("stat", json!({"path": path})).await
         }
     }
 
-    async fn backend_setattr(&self, path: &str) -> Result<(), DtfsError> {
-        match self.mode {
-            ServerMode::Rpc => self
-                .dtfs
+    async fn backend_setattr(
+        &self,
+        path: &str,
+        profile_base: Option<&Path>,
+    ) -> Result<(), DtfsError> {
+        if self.uses_fs_for(profile_base) {
+            let target = Self::fs_path_for(self.effective_fs_base(profile_base), path)
+                .map_err(|message| DtfsError { code: 22, message })?;
+            let (uid, gid) = self.expected_fs_owner();
+            fs_chmod_chown_owned(&target, uid, gid)
+        } else {
+            self.dtfs
                 .rpc(
                     "setattr",
                     json!({"path": path, "mode": 0o700, "uid": 0, "gid": 0}),
                 )
                 .await
-                .map(|_| ()),
-            ServerMode::Fs => {
-                let target = self
-                    .fs_path(path)
-                    .map_err(|message| DtfsError { code: 22, message })?;
-                fs_chmod_chown(&target)
-            }
+                .map(|_| ())
         }
     }
 
-    async fn backend_remove_tree(&self, path: &str) -> Result<(), DtfsError> {
-        match self.mode {
-            ServerMode::Rpc => self
-                .dtfs
+    async fn backend_remove_tree(
+        &self,
+        path: &str,
+        profile_base: Option<&Path>,
+    ) -> Result<(), DtfsError> {
+        if self.uses_fs_for(profile_base) {
+            let target = Self::fs_path_for(self.effective_fs_base(profile_base), path)
+                .map_err(|message| DtfsError { code: 22, message })?;
+            fs_remove_tree(&target)
+        } else {
+            self.dtfs
                 .rpc_long("remove_tree", json!({"path": path}))
                 .await
-                .map(|_| ()),
-            ServerMode::Fs => {
-                let target = self
-                    .fs_path(path)
-                    .map_err(|message| DtfsError { code: 22, message })?;
-                fs_remove_tree(&target)
-            }
+                .map(|_| ())
         }
     }
 
@@ -960,13 +1081,13 @@ impl Provisioner {
         Ok(driver)
     }
 
-    /// Total bytes of the backing filesystem under the fs base, as a
-    /// Kubernetes quantity.  The fs backend has no quota operation: the PV
-    /// reports what the DTFS store can actually hold instead of echoing the
-    /// advisory PVC request (kernel v1 capacity contract, 2026-11-16).
-    fn fs_capacity_quantity(&self) -> Option<String> {
+    /// Total bytes of the backing filesystem under `base`, as a Kubernetes
+    /// quantity. The fs backend has no quota operation: the PV reports what
+    /// the DTFS store can actually hold instead of echoing the advisory PVC
+    /// request (kernel v1 capacity contract, 2026-11-16).
+    fn fs_capacity_quantity_for(base: &Path) -> Option<String> {
         use std::os::unix::ffi::OsStrExt;
-        let c_path = std::ffi::CString::new(self.fs_base.as_os_str().as_bytes()).ok()?;
+        let c_path = std::ffi::CString::new(base.as_os_str().as_bytes()).ok()?;
         let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
         if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } != 0 {
             return None;
@@ -980,17 +1101,8 @@ impl Provisioner {
         (bytes > 0).then(|| bytes.to_string())
     }
 
-    /// A01 mount-contract attributes (QA-001 A01) for one claim: StorageClass
-    /// parameters with per-PVC `dtfs.io/` annotation overrides (the same
-    /// precedence `snap-from` uses), validated for the selected driver and
-    /// canonicalized to the plain attribute names the CSI driver accepts.
-    fn pv_mount_contract(
-        sc: &Value,
-        pvc: &Value,
-        driver: &str,
-    ) -> Result<BTreeMap<String, String>, String> {
-        let parameters: BTreeMap<String, String> = sc
-            .pointer("/parameters")
+    fn sc_parameters(sc: &Value) -> BTreeMap<String, String> {
+        sc.pointer("/parameters")
             .and_then(Value::as_object)
             .map(|object| {
                 object
@@ -1000,7 +1112,25 @@ impl Provisioner {
                     })
                     .collect()
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    fn pv_extra_attributes(sc: &Value, driver: &str) -> Result<BTreeMap<String, String>, String> {
+        let parameters = Self::sc_parameters(sc);
+        render::extra_volume_attributes(&parameters, driver)
+            .map_err(|error| format!("storage class parameters: {error}"))
+    }
+
+    /// A01 mount-contract attributes (QA-001 A01) for one claim: StorageClass
+    /// parameters with per-PVC `dtfs.io/` annotation overrides (the same
+    /// precedence `snap-from` uses), validated for the selected driver and
+    /// canonicalized to the plain attribute names the CSI driver accepts.
+    fn pv_mount_contract(
+        sc: &Value,
+        pvc: &Value,
+        driver: &str,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let parameters = Self::sc_parameters(sc);
         let mut overrides = BTreeMap::new();
         for (annotation, field) in [
             ("dtfs.io/fsync", "fsync"),
@@ -1029,7 +1159,8 @@ impl Provisioner {
         dir: &str,
         snap: Option<&str>,
         driver: &str,
-        bind_base: Option<&str>,
+        profile_base: Option<&Path>,
+        extra: &BTreeMap<String, String>,
         contract: &BTreeMap<String, String>,
     ) -> Value {
         let namespace = pvc
@@ -1044,16 +1175,17 @@ impl Provisioner {
             .pointer("/spec/resources/requests/storage")
             .and_then(Value::as_str)
             .unwrap_or("1Gi");
-        // fs mode: report the store's real size (statfs on the base), never
-        // the advisory request; rpc mode keeps the request as the enforced
-        // per-volume quota.
-        let (capacity, enforced) = match self.mode {
-            ServerMode::Fs => (
-                self.fs_capacity_quantity()
+        // fs mode (and host-mounted bind_profile volumes): report the store's
+        // real size (statfs on the base), never the advisory request; rpc mode
+        // keeps the request as the enforced per-volume quota.
+        let (capacity, enforced) = if self.uses_fs_for(profile_base) {
+            (
+                Self::fs_capacity_quantity_for(self.effective_fs_base(profile_base))
                     .unwrap_or_else(|| capacity_request.to_owned()),
                 "false",
-            ),
-            ServerMode::Rpc => (capacity_request.to_owned(), "true"),
+            )
+        } else {
+            (capacity_request.to_owned(), "true")
         };
         let access_modes = pvc
             .pointer("/spec/accessModes")
@@ -1084,8 +1216,10 @@ impl Provisioner {
         if let Some(snapshot) = snap {
             attributes["snap-from"] = json!(snapshot);
         }
-        if let Some(base) = bind_base {
-            attributes["bind_base"] = json!(base);
+        // Validated kernel/bind parameters (bind_profile, bind_base,
+        // local_meta, rpc_slots, cache_bytes, rate limits) propagate onto PV.
+        for (key, value) in extra {
+            attributes[key.as_str()] = json!(value);
         }
         let mut claim_ref = json!({
             "apiVersion": "v1",
@@ -1231,6 +1365,34 @@ impl Provisioner {
             .await;
             return Ok(false);
         };
+        let pv_driver = pv
+            .pointer("/spec/csi/volumeAttributes/driver")
+            .and_then(Value::as_str);
+        let bind_profile = pv
+            .pointer("/spec/csi/volumeAttributes/bind_profile")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                (pv_driver == Some("bind")
+                    && self.mode == ServerMode::Rpc
+                    && self.bind_profiles.contains_key("default"))
+                .then_some("default")
+            });
+        let profile_base = match bind_profile {
+            Some(profile) => match self.resolve_bind_profile_base(profile) {
+                Ok(base) => Some(base),
+                Err(reason) => {
+                    self.event_for_pv(
+                        pv,
+                        "CleanupBlocked",
+                        "Warning",
+                        &format!("refusing remove_tree: {reason}; verify bind_profile and retry"),
+                    )
+                    .await;
+                    return Ok(false);
+                }
+            },
+            None => None,
+        };
         if volume_attachments.iter().any(|attachment| {
             attachment
                 .pointer("/spec/source/persistentVolumeName")
@@ -1257,7 +1419,7 @@ impl Provisioner {
         }
         // H8 second gate: an independent mountinfo signal. An unreadable
         // mountinfo is treated as "possibly mounted" (fail closed).
-        match self.mountinfo_references(id8) {
+        match self.mountinfo_references(id8, profile_base.as_deref()) {
             Ok(false) => {}
             Ok(true) => {
                 self.event_for_pv(
@@ -1283,7 +1445,7 @@ impl Provisioner {
             }
         }
         let dir = format!("{}/{}", csidata::CSIDATA_ROOT, id8);
-        match self.backend_remove_tree(&dir).await {
+        match self.backend_remove_tree(&dir, profile_base.as_deref()).await {
             Ok(_) => {}
             Err(error) if error.code == ENOENT => {}
             Err(error) => return Err(format!("remove {dir}: {error}")),
@@ -1355,13 +1517,14 @@ impl Provisioner {
         }
     }
 
-    /// H8 second gate: any mountinfo mention of `/.csidata/<id8>` means the
-    /// subtree may still be mounted (stage or bind), independent of the
-    /// registry. An unreadable mountinfo is an error (fail closed).
-    fn mountinfo_references(&self, id8: &str) -> Result<bool, String> {
+    /// H8 second gate: any mountinfo mention of `/.csidata/<id8>` (or
+    /// `<profile_base>/<id8>`) means the subtree may still be mounted (stage
+    /// or bind), independent of the registry. An unreadable mountinfo is an
+    /// error (fail closed).
+    fn mountinfo_references(&self, id8: &str, profile_base: Option<&Path>) -> Result<bool, String> {
         let text = std::fs::read_to_string(&self.mountinfo_path)
             .map_err(|error| format!("read {}: {error}", self.mountinfo_path.display()))?;
-        Ok(mountinfo_mentions_id8(&text, id8))
+        Ok(mountinfo_mentions_volume(&text, id8, profile_base))
     }
 
     /// A3-28: a user-supplied snap-from value must correspond to a snapshot
@@ -1420,47 +1583,73 @@ impl Provisioner {
 
     /// Record a directory whose PV create outcome is unknown: the PV recheck
     /// itself failed, so the directory cannot be removed or adopted safely now.
+    #[allow(dead_code)]
     fn record_orphan(&self, pv_name: &str, dir: &str) {
+        self.record_orphan_with_profile(pv_name, dir, None);
+    }
+
+    fn record_orphan_with_profile(&self, pv_name: &str, dir: &str, bind_profile: Option<&str>) {
         let mut orphans = self.load_orphans();
-        if orphans
-            .iter()
-            .any(|orphan| orphan["dir"].as_str() == Some(dir))
-        {
+        if orphans.iter().any(|orphan| {
+            orphan["dir"].as_str() == Some(dir)
+                && orphan.get("bind_profile").and_then(Value::as_str) == bind_profile
+        }) {
             return;
         }
-        orphans.push(json!({
+        let mut entry = json!({
             "pv_name": pv_name,
             "dir": dir,
             "recorded_ns": now_ns(),
-        }));
+        });
+        if let Some(profile) = bind_profile {
+            entry["bind_profile"] = json!(profile);
+        }
+        orphans.push(entry);
         self.store_orphans(&orphans);
     }
 
     /// A3-32: record the backend claim BEFORE touching the backend, so a
     /// process death between mkdir/clone and the PV create still leaves a
     /// sweepable record (the random id8 is otherwise forgotten forever).
+    #[allow(dead_code)]
     fn record_claim(&self, pv_name: &str, dir: &str) {
+        self.record_claim_with_profile(pv_name, dir, None);
+    }
+
+    fn record_claim_with_profile(&self, pv_name: &str, dir: &str, bind_profile: Option<&str>) {
         let mut orphans = self.load_orphans();
-        if orphans
-            .iter()
-            .any(|orphan| orphan["dir"].as_str() == Some(dir))
-        {
+        if orphans.iter().any(|orphan| {
+            orphan["dir"].as_str() == Some(dir)
+                && orphan.get("bind_profile").and_then(Value::as_str) == bind_profile
+        }) {
             return;
         }
-        orphans.push(json!({
+        let mut entry = json!({
             "pv_name": pv_name,
             "dir": dir,
             "state": "claimed",
             "recorded_ns": now_ns(),
-        }));
+        });
+        if let Some(profile) = bind_profile {
+            entry["bind_profile"] = json!(profile);
+        }
+        orphans.push(entry);
         self.store_orphans(&orphans);
     }
 
     /// Drop the claim once the PV exists (or the directory belongs elsewhere).
+    #[allow(dead_code)]
     fn clear_claim(&self, dir: &str) {
+        self.clear_claim_with_profile(dir, None);
+    }
+
+    fn clear_claim_with_profile(&self, dir: &str, bind_profile: Option<&str>) {
         let mut orphans = self.load_orphans();
         let before = orphans.len();
-        orphans.retain(|orphan| orphan["dir"].as_str() != Some(dir));
+        orphans.retain(|orphan| {
+            !(orphan["dir"].as_str() == Some(dir)
+                && orphan.get("bind_profile").and_then(Value::as_str) == bind_profile)
+        });
         if orphans.len() != before {
             self.store_orphans(&orphans);
         }
@@ -1485,10 +1674,26 @@ impl Provisioner {
             else {
                 continue;
             };
+            let profile_base = match orphan.get("bind_profile").and_then(Value::as_str) {
+                Some(profile) => match self.resolve_bind_profile_base(profile) {
+                    Ok(base) => Some(base),
+                    Err(reason) => {
+                        eprintln!(
+                            "dtfs-provisioner: orphan cleanup of {dir} deferred ({reason})"
+                        );
+                        keep.push(orphan);
+                        continue;
+                    }
+                },
+                None => None,
+            };
             match self.kube.get(&k8s::pv_path(pv_name)).await {
                 // The PV exists: the directory belongs to it.
                 Ok(Some(_)) => {}
-                Ok(None) => match self.backend_remove_tree(dir).await {
+                Ok(None) => match self
+                    .backend_remove_tree(dir, profile_base.as_deref())
+                    .await
+                {
                     Ok(_) => {}
                     Err(error) if error.code == ENOENT => {}
                     Err(error) => {
@@ -1591,11 +1796,11 @@ impl Provisioner {
     }
 }
 
-fn private_stat(stat: &Value) -> bool {
+fn private_stat_for(stat: &Value, expected_uid: u32, expected_gid: u32) -> bool {
     stat["kind"].as_str() == Some("dir")
         && stat["mode"].as_u64().unwrap_or(0) & 0o777 == 0o700
-        && stat["uid"].as_u64() == Some(0)
-        && stat["gid"].as_u64() == Some(0)
+        && stat["uid"].as_u64() == Some(u64::from(expected_uid))
+        && stat["gid"].as_u64() == Some(u64::from(expected_gid))
 }
 
 fn claim_key(pv: &Value) -> Option<(String, String)> {
@@ -1793,7 +1998,7 @@ fn fs_error(error: std::io::Error) -> DtfsError {
     }
 }
 
-fn fs_mkdir_private(path: &Path) -> Result<(), DtfsError> {
+fn fs_mkdir_private_owned(path: &Path, uid: u32, gid: u32) -> Result<(), DtfsError> {
     use std::os::unix::fs::PermissionsExt;
     match std::fs::create_dir(path) {
         Ok(()) => {}
@@ -1806,13 +2011,13 @@ fn fs_mkdir_private(path: &Path) -> Result<(), DtfsError> {
         Err(error) => return Err(fs_error(error)),
     }
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(fs_error)?;
-    std::os::unix::fs::chown(path, Some(0), Some(0)).map_err(fs_error)
+    std::os::unix::fs::chown(path, Some(uid), Some(gid)).map_err(fs_error)
 }
 
-fn fs_chmod_chown(path: &Path) -> Result<(), DtfsError> {
+fn fs_chmod_chown_owned(path: &Path, uid: u32, gid: u32) -> Result<(), DtfsError> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(fs_error)?;
-    std::os::unix::fs::chown(path, Some(0), Some(0)).map_err(fs_error)
+    std::os::unix::fs::chown(path, Some(uid), Some(gid)).map_err(fs_error)
 }
 
 fn fs_stat_path(path: &Path) -> Result<Value, DtfsError> {
@@ -1836,10 +2041,8 @@ fn fs_stat_path(path: &Path) -> Result<Value, DtfsError> {
     }))
 }
 
-/// H8: does any mountinfo line reference `/.csidata/<id8>`?
-fn mountinfo_mentions_id8(mountinfo: &str, id8: &str) -> bool {
-    let needle = format!("{}/{id8}", csidata::CSIDATA_ROOT);
-    mountinfo.match_indices(&needle).any(|(index, _)| {
+fn mountinfo_contains_segment(mountinfo: &str, needle: &str) -> bool {
+    mountinfo.match_indices(needle).any(|(index, _)| {
         // The id8 must end at a path boundary: `/.csidata/AbCd1234/sub`
         // references the volume, `/.csidata/AbCd12345` is a different name.
         !mountinfo[index + needle.len()..]
@@ -1847,6 +2050,27 @@ fn mountinfo_mentions_id8(mountinfo: &str, id8: &str) -> bool {
             .next()
             .is_some_and(|c| c.is_ascii_alphanumeric())
     })
+}
+
+/// H8: does any mountinfo line reference `/.csidata/<id8>`?
+fn mountinfo_mentions_id8(mountinfo: &str, id8: &str) -> bool {
+    let needle = format!("{}/{id8}", csidata::CSIDATA_ROOT);
+    mountinfo_contains_segment(mountinfo, &needle)
+}
+
+/// H8: check both `/.csidata/<id8>` and an optional `<profile_base>/<id8>`.
+fn mountinfo_mentions_volume(mountinfo: &str, id8: &str, profile_base: Option<&Path>) -> bool {
+    if mountinfo_mentions_id8(mountinfo, id8) {
+        return true;
+    }
+    if let Some(base) = profile_base {
+        let base_str = base.to_string_lossy();
+        let needle = format!("{}/{id8}", base_str.trim_end_matches('/'));
+        if mountinfo_contains_segment(mountinfo, &needle) {
+            return true;
+        }
+    }
+    false
 }
 
 fn fs_remove_tree(path: &Path) -> Result<(), DtfsError> {
@@ -4055,5 +4279,378 @@ mod tests {
             "36 25 0:32 / /srv/dtfs rw - ext4 /dev/vda1 rw\n",
             Path::new("/srv/dtfs/.csidata")
         ));
+    }
+
+    fn current_uid_gid() -> (u32, u32) {
+        // SAFETY: geteuid/getegid take no arguments and have no memory effects.
+        unsafe { (libc::geteuid(), libc::getegid()) }
+    }
+
+    fn make_profile_base(root: &Path, name: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let mount = root.join(name);
+        let base = mount.join(".csidata");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (mount, base)
+    }
+
+    #[tokio::test]
+    async fn single_rpc_daemonset_provisions_both_kernel_and_multi_profile_bind_pvcs() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = state_dir("dual-mode");
+        let (eph_mount, eph_base) = make_profile_base(&root, "dtfs-eph");
+        let (bos_mount, bos_base) = make_profile_base(&root, "dtfs-bos");
+        let mountinfo = root.join("mountinfo");
+        std::fs::write(
+            &mountinfo,
+            format!(
+                "36 25 0:32 / {} rw,relatime - dtfs dtfs rw\n\
+                 37 25 0:33 / {} rw,relatime - dtfs dtfs rw\n",
+                eph_mount.display(),
+                bos_mount.display()
+            ),
+        )
+        .unwrap();
+
+        let kube = FakeKube::new();
+        // SC 1: dynamic per-PVC kernel mount with optional kernel tuning params.
+        let mut sc_kernel = storage_class(true);
+        sc_kernel["metadata"]["name"] = json!("dtfs-bos-kernel");
+        sc_kernel["parameters"]["driver"] = json!("kernel");
+        sc_kernel["parameters"]["local_meta"] = json!("true");
+        sc_kernel["parameters"]["rpc_slots"] = json!("32");
+        sc_kernel["parameters"]["cache_bytes"] = json!("268435456");
+        sc_kernel["parameters"]["fsync"] = json!("memory");
+        sc_kernel["parameters"]["exclusive"] = json!("true");
+        kube.push_sc(sc_kernel);
+
+        // SC 2: shared host mount bind profile `bos`.
+        let mut sc_bos = storage_class(true);
+        sc_bos["metadata"]["name"] = json!("dtfs-bos-bind");
+        sc_bos["parameters"]["driver"] = json!("bind");
+        sc_bos["parameters"]["bind_profile"] = json!("bos");
+        kube.push_sc(sc_bos);
+
+        // SC 3: shared host mount bind profile `ephemeral`.
+        let mut sc_eph = storage_class(true);
+        sc_eph["metadata"]["name"] = json!("dtfs-eph-bind");
+        sc_eph["parameters"]["driver"] = json!("bind");
+        sc_eph["parameters"]["bind_profile"] = json!("ephemeral");
+        kube.push_sc(sc_eph);
+
+        let mut pvc_kernel = pvc("team", "kern-vol", "node-a");
+        pvc_kernel["spec"]["storageClassName"] = json!("dtfs-bos-kernel");
+        pvc_kernel["metadata"]["uid"] = json!("uid-k");
+        kube.push_pvc(pvc_kernel);
+
+        let mut pvc_bos = pvc("team", "bos-vol", "node-a");
+        pvc_bos["spec"]["storageClassName"] = json!("dtfs-bos-bind");
+        pvc_bos["metadata"]["uid"] = json!("uid-b");
+        kube.push_pvc(pvc_bos);
+
+        let mut pvc_eph = pvc("team", "eph-vol", "node-a");
+        pvc_eph["spec"]["storageClassName"] = json!("dtfs-eph-bind");
+        pvc_eph["metadata"]["uid"] = json!("uid-e");
+        kube.push_pvc(pvc_eph);
+
+        let dtfs = FakeDtfs::new();
+        let profiles = BTreeMap::from([
+            ("ephemeral".to_string(), eph_base.clone()),
+            ("bos".to_string(), bos_base.clone()),
+        ]);
+        let (uid, gid) = current_uid_gid();
+        let mut p = provisioner(
+            kube.clone(),
+            dtfs.clone(),
+            [id_bytes(0), id_bytes(1), id_bytes(2)].concat(),
+            state_dir("dual-mode-state"),
+        )
+        .with_bind_profiles(profiles)
+        .with_mountinfo_path(mountinfo)
+        .with_test_fs_owner(uid, gid);
+
+        let report = p.reconcile_once().await.unwrap();
+        assert_eq!(report.provisioned.len(), 3, "{:?}", report.errors);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+        let created = kube.created_pvs.lock().unwrap().clone();
+        assert_eq!(created.len(), 3);
+
+        // Kernel PV: created via HTTP RPC and carries all kernel mount params.
+        let pv_k = created
+            .iter()
+            .find(|pv| pv["spec"]["storageClassName"] == "dtfs-bos-kernel")
+            .unwrap();
+        let attr_k = &pv_k["spec"]["csi"]["volumeAttributes"];
+        assert_eq!(attr_k["driver"], "kernel");
+        assert_eq!(attr_k["local_meta"], "true");
+        assert_eq!(attr_k["rpc_slots"], "32");
+        assert_eq!(attr_k["cache_bytes"], "268435456");
+        assert_eq!(attr_k["fsync"], "memory");
+        assert_eq!(attr_k["exclusive"], "true");
+        assert!(attr_k.get("bind_profile").is_none());
+        assert!(dtfs
+            .dirs
+            .lock()
+            .unwrap()
+            .contains(&format!("/.csidata/{}", id8(0))));
+
+        // BOS bind PV: directory created under bos_base (0700), PV carries bind_profile=bos.
+        let pv_b = created
+            .iter()
+            .find(|pv| pv["spec"]["storageClassName"] == "dtfs-bos-bind")
+            .unwrap();
+        let attr_b = &pv_b["spec"]["csi"]["volumeAttributes"];
+        assert_eq!(attr_b["driver"], "bind");
+        assert_eq!(attr_b["bind_profile"], "bos");
+        assert!(attr_b.get("bind_base").is_none());
+        let bos_dir = bos_base.join(id8(1));
+        assert!(bos_dir.is_dir());
+        assert_eq!(
+            std::fs::symlink_metadata(&bos_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert!(!eph_base.join(id8(1)).exists());
+        assert!(!dtfs
+            .dirs
+            .lock()
+            .unwrap()
+            .contains(&format!("/.csidata/{}", id8(1))));
+
+        // Ephemeral bind PV: directory created under eph_base (0700), PV carries bind_profile=ephemeral.
+        let pv_e = created
+            .iter()
+            .find(|pv| pv["spec"]["storageClassName"] == "dtfs-eph-bind")
+            .unwrap();
+        let attr_e = &pv_e["spec"]["csi"]["volumeAttributes"];
+        assert_eq!(attr_e["driver"], "bind");
+        assert_eq!(attr_e["bind_profile"], "ephemeral");
+        let eph_dir = eph_base.join(id8(2));
+        assert!(eph_dir.is_dir());
+        assert!(!bos_base.join(id8(2)).exists());
+
+        // Delete the two bind PVCs -> PVs released -> each deletes from its own profile base.
+        kube.pvcs.lock().unwrap().retain(|claim| {
+            claim["metadata"]["name"] == "kern-vol"
+        });
+        let report = p.reconcile_once().await.unwrap();
+        assert_eq!(report.deleted.len(), 2, "{:?}", report.errors);
+        assert!(!bos_dir.exists(), "bos profile dir must be removed on PV delete");
+        assert!(!eph_dir.exists(), "ephemeral profile dir must be removed on PV delete");
+        assert!(
+            dtfs.dirs
+                .lock()
+                .unwrap()
+                .contains(&format!("/.csidata/{}", id8(0))),
+            "live kernel PV directory must remain untouched"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn bind_profile_provisioning_and_deletion_fail_closed() {
+        let root = state_dir("profile-failclosed");
+        let (bos_mount, bos_base) = make_profile_base(&root, "dtfs-bos");
+        let empty_mountinfo = root.join("empty-mountinfo");
+        std::fs::write(&empty_mountinfo, "36 25 0:32 / /tmp rw - ext4 /dev/vda1 rw\n").unwrap();
+
+        let profiles = BTreeMap::from([("bos".to_string(), bos_base.clone())]);
+        let (uid, gid) = current_uid_gid();
+
+        // Case 1: unknown bind_profile -> fails closed before touching backend.
+        let kube = FakeKube::new();
+        let mut sc = storage_class(true);
+        sc["parameters"]["driver"] = json!("bind");
+        sc["parameters"]["bind_profile"] = json!("nonexistent");
+        kube.push_sc(sc);
+        kube.push_pvc(pvc("team", "bad-prof", "node-a"));
+        let dtfs = FakeDtfs::new();
+        let mut p = provisioner(
+            kube.clone(),
+            dtfs.clone(),
+            id_bytes(0),
+            state_dir("pf-unknown"),
+        )
+        .with_bind_profiles(profiles.clone())
+        .with_mountinfo_path(empty_mountinfo.clone())
+        .with_test_fs_owner(uid, gid);
+        let report = p.reconcile_once().await.unwrap();
+        assert!(report.provisioned.is_empty());
+        assert!(report
+            .errors
+            .iter()
+            .any(|e| e.contains("unknown bind_profile")));
+        assert!(dtfs.calls().is_empty());
+
+        // Case 2: known bind_profile not covered by a live dtfs mount -> fails closed.
+        let kube = FakeKube::new();
+        let mut sc = storage_class(true);
+        sc["parameters"]["driver"] = json!("bind");
+        sc["parameters"]["bind_profile"] = json!("bos");
+        kube.push_sc(sc);
+        kube.push_pvc(pvc("team", "unmounted-prof", "node-a"));
+        let mut p = provisioner(
+            kube.clone(),
+            FakeDtfs::new(),
+            id_bytes(1),
+            state_dir("pf-unmounted"),
+        )
+        .with_bind_profiles(profiles.clone())
+        .with_mountinfo_path(empty_mountinfo.clone())
+        .with_test_fs_owner(uid, gid);
+        let report = p.reconcile_once().await.unwrap();
+        assert!(report.provisioned.is_empty());
+        assert!(report
+            .errors
+            .iter()
+            .any(|e| e.contains("not covered by a dtfs mount")));
+        assert!(!bos_base.join(id8(1)).exists());
+
+        // Case 3: statfs_usage rejected fail-closed on driver=kernel.
+        let kube = FakeKube::new();
+        let mut sc = storage_class(true);
+        sc["parameters"]["driver"] = json!("kernel");
+        sc["parameters"]["statfs_usage"] = json!("path");
+        kube.push_sc(sc);
+        kube.push_pvc(pvc("team", "bad-statfs", "node-a"));
+        let mut p = provisioner(
+            kube.clone(),
+            FakeDtfs::new(),
+            id_bytes(2),
+            state_dir("pf-statfs"),
+        );
+        let report = p.reconcile_once().await.unwrap();
+        assert!(report.provisioned.is_empty());
+        assert!(report.errors.iter().any(|e| e.contains("statfs_usage")));
+
+        // Case 4: deletion of a PV whose bind_profile is not covered by dtfs mount is blocked.
+        let target_id8 = "BosBlk01";
+        let target_dir = bos_base.join(target_id8);
+        std::fs::create_dir(&target_dir).unwrap();
+        let kube = FakeKube::new();
+        let mut pv = deleting_pv("dtfsbosblk01", &format!("csidata:{target_id8}"), "node-a");
+        pv["spec"]["csi"]["volumeAttributes"] = json!({
+            "driver": "bind",
+            "csidata": "true",
+            "bind_profile": "bos",
+            "subdir": format!("/.csidata/{target_id8}"),
+        });
+        kube.push_pv(pv);
+        let mut p = provisioner(
+            kube.clone(),
+            FakeDtfs::new(),
+            Vec::new(),
+            state_dir("pf-del-blocked"),
+        )
+        .with_bind_profiles(profiles.clone())
+        .with_mountinfo_path(empty_mountinfo)
+        .with_test_fs_owner(uid, gid);
+        let report = p.reconcile_once().await.unwrap();
+        assert!(report.deleted.is_empty());
+        assert!(target_dir.exists(), "blocked deletion must not delete directory");
+        assert!(kube
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event["reason"] == "CleanupBlocked"));
+
+        // Case 5: orphan sweep with bind_profile removes only from that profile base.
+        let live_mountinfo = root.join("live-mountinfo");
+        std::fs::write(
+            &live_mountinfo,
+            format!("37 25 0:33 / {} rw - dtfs dtfs rw\n", bos_mount.display()),
+        )
+        .unwrap();
+        let orphan_state = state_dir("pf-orphan");
+        std::fs::write(
+            orphan_state.join("csidata-orphans.json"),
+            serde_json::to_vec(&json!({"orphans": [{
+                "pv_name": "dtfsbosorphan1",
+                "dir": format!("/.csidata/{target_id8}"),
+                "bind_profile": "bos",
+                "state": "claimed",
+                "recorded_ns": 1u64,
+            }]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut p = provisioner(FakeKube::new(), FakeDtfs::new(), Vec::new(), orphan_state)
+            .with_bind_profiles(profiles)
+            .with_mountinfo_path(live_mountinfo)
+            .with_timings(Duration::ZERO, Duration::ZERO)
+            .with_test_fs_owner(uid, gid);
+        p.reconcile_once().await.unwrap();
+        assert!(!target_dir.exists(), "profile orphan must be swept from bos_base");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn rpc_mode_routes_legacy_unprofiled_bind_sc_to_default_profile() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "dtfs-default-bind-profile-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let default_mount = root.join("srv-dtfs");
+        let default_base = default_mount.join(".csidata");
+        std::fs::create_dir_all(&default_base).unwrap();
+        std::fs::set_permissions(&default_base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mountinfo = root.join("mountinfo");
+        std::fs::write(
+            &mountinfo,
+            format!("36 25 0:32 / {} rw - dtfs dtfs rw\n", default_mount.display()),
+        )
+        .unwrap();
+        let mut profiles = BTreeMap::new();
+        profiles.insert("default".into(), default_base.clone());
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+
+        let kube = FakeKube::new();
+        let mut legacy_sc = storage_class(true);
+        legacy_sc["metadata"]["name"] = json!("dtfs-csidata");
+        legacy_sc["parameters"] = json!({"csidata": "true", "driver": "bind", "snap-from": ""});
+        kube.push_sc(legacy_sc);
+        kube.push_pvc(pvc("team", "legacy-bind", "node-a"));
+
+        let dtfs = FakeDtfs::new();
+        let st = state_dir("rpc-default-bind");
+        std::fs::write(st.join("registry.json"), b"{\"mounts\":{}}").unwrap();
+        let mut p = provisioner(kube.clone(), dtfs.clone(), id_bytes(1), st)
+            .with_bind_profiles(profiles)
+            .with_mountinfo_path(mountinfo)
+            .with_test_fs_owner(uid, gid);
+
+        let report = p.reconcile_once().await.unwrap();
+        assert_eq!(report.provisioned.len(), 1, "errors: {:?}", report.errors);
+        assert!(
+            dtfs.calls().is_empty(),
+            "legacy driver=bind with default profile must not hit remote RPC backend"
+        );
+        let pv = kube.pvs.lock().unwrap()[0].clone();
+        let id8 = pv["spec"]["csi"]["volumeHandle"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("csidata:")
+            .unwrap()
+            .to_owned();
+        assert!(default_base.join(&id8).is_dir());
+        assert!(pv.pointer("/spec/csi/volumeAttributes/bind_profile").is_none());
+
+        // Delete the PVC -> PV released -> cleanup removes dir from default_base without RPC.
+        kube.pvcs.lock().unwrap().clear();
+        kube.pvs.lock().unwrap()[0]["status"] = json!({"phase": "Released"});
+        let report = p.reconcile_once().await.unwrap();
+        assert_eq!(report.deleted.len(), 1, "errors: {:?}", report.errors);
+        assert!(!default_base.join(&id8).exists());
+        assert!(dtfs.calls().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

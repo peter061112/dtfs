@@ -327,6 +327,20 @@ struct dtfs_snap_clone_request {
  * is the drain-rate lever. */
 #define DTFS_CAP_WRITE_FRAME_4M (1U << 16)
 #define DTFS_WRITE_FRAME_MAX (4U * 1024U * 1024U)
+/* 2026-11-27 0.1.5: WRITE(10)/WRITE_BATCH(32) request header flags may carry
+ * mtime policy so delayed writeback never clobbers client `utimensat` or
+ * write-time timestamps:
+ *   - 0 (default / legacy): stamp server `now_ns()` on mtime & ctime.
+ *   - DTFS_WRITE_FLAG_KEEP_MTIME (bit 30): keep server mtime_ns/ctime_ns
+ *     unchanged (still increments generation and drops digest xattr).
+ *   - DTFS_WRITE_FLAG_SET_MTIME  (bit 31): set server mtime_ns = req->size
+ *     (and ctime_ns = max(ctime_ns, req->size)); req->size must be nonzero.
+ * High bits 30..31 are used so legacy O_* open flags that old callers leave in
+ * req->flags never collide with write mtime policy bits. */
+#define DTFS_CAP_WRITE_MTIME (1U << 17)
+#define DTFS_WRITE_FLAG_KEEP_MTIME (1U << 30)
+#define DTFS_WRITE_FLAG_SET_MTIME (1U << 31)
+#define DTFS_WRITE_FLAG_MTIME_MASK (DTFS_WRITE_FLAG_KEEP_MTIME | DTFS_WRITE_FLAG_SET_MTIME)
 
 /* DTFS_USAGE(43) request flags. */
 #define DTFS_USAGE_REFRESH (1U << 0)	/* enqueue a background recompute */

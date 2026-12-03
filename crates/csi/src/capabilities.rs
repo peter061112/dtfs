@@ -44,8 +44,9 @@ pub const PLUGIN_SERVICE_CAPABILITIES: &[i32] = &[1];
 pub const CONTROLLER_RPC_CAPABILITIES: &[i32] = &[1, 3, 4, 5, 6, 7, 9];
 
 /// `NodeServiceCapability.RPC.Type` values advertised by
-/// NodeGetCapabilities: STAGE_UNSTAGE_VOLUME, GET_VOLUME_STATS.
-pub const NODE_RPC_CAPABILITIES: &[i32] = &[1, 2];
+/// NodeGetCapabilities: STAGE_UNSTAGE_VOLUME, GET_VOLUME_STATS,
+/// VOLUME_MOUNT_GROUP.
+pub const NODE_RPC_CAPABILITIES: &[i32] = &[1, 2, 6];
 
 /// B11-C4 fail-closed rule, echoed in the manifest so the gate can quote it.
 pub const READY_TO_USE_RULE: &str = "VolumeSnapshot.ready_to_use is true only after the backend \
@@ -235,8 +236,8 @@ pub const RPC_LEDGER: &[RpcCapability] = &[
         "Node",
         "NodeStageVolume",
         Verdict::Supported,
-        &[1],
-        "stages the DTFS FUSE process or guarded native kernel mount and verifies it appears in mountinfo (node capability STAGE_UNSTAGE_VOLUME)",
+        &[1, 6],
+        "stages the DTFS FUSE process or guarded native kernel mount, verifies mountinfo, and applies volume_mount_group in O(1) on root (STAGE_UNSTAGE_VOLUME + VOLUME_MOUNT_GROUP)",
     ),
     row(
         "Node",
@@ -249,8 +250,8 @@ pub const RPC_LEDGER: &[RpcCapability] = &[
         "Node",
         "NodePublishVolume",
         Verdict::Supported,
-        &[],
-        "mandatory Node RPC: bind-mounts the staged DTFS mount at the target, optionally read-only",
+        &[6],
+        "mandatory Node RPC: bind-mounts the staged DTFS mount at the target, optionally read-only, and enforces volume_mount_group (fsGroup) on root in O(1) (VOLUME_MOUNT_GROUP)",
     ),
     row(
         "Node",
@@ -611,7 +612,7 @@ mod tests {
                 .iter()
                 .map(|capability| capability["rpc"].as_i64().unwrap())
                 .collect::<Vec<_>>(),
-            vec![1, 2]
+            vec![1, 2, 6]
         );
         let rpcs = manifest["rpcs"].as_array().unwrap();
         assert_eq!(rpcs.len(), 25);

@@ -690,6 +690,22 @@ const CAP_SNAPSHOT: u32 = 1 << 11;
 /// `DTFS_CAP_JOURNAL_BIG` (bit 13, up to 128 items/frame).
 const CAP_JOURNAL_V2: u32 = 1 << 12;
 const CAP_JOURNAL_BIG: u32 = 1 << 13;
+/// `DTFS_CAP_WRITE_MTIME` (kernel/dtf1_proto.h bit 17): WRITE(10) /
+/// WRITE_BATCH(32) request header flags carry mtime preservation/override so
+/// delayed writeback never clobbers client `utimensat`/local timestamps.
+const CAP_WRITE_MTIME: u32 = 1 << 17;
+const WRITE_FLAG_KEEP_MTIME: u32 = 1 << 30;
+const WRITE_FLAG_SET_MTIME: u32 = 1 << 31;
+const WRITE_FLAG_MTIME_MASK: u32 = WRITE_FLAG_KEEP_MTIME | WRITE_FLAG_SET_MTIME;
+
+fn decode_write_mtime(flags: u32, size: u64) -> Result<dtfs_core::model::WriteMtime> {
+    match flags & WRITE_FLAG_MTIME_MASK {
+        0 => Ok(dtfs_core::model::WriteMtime::Now),
+        WRITE_FLAG_KEEP_MTIME => Ok(dtfs_core::model::WriteMtime::Preserve),
+        WRITE_FLAG_SET_MTIME if size != 0 => Ok(dtfs_core::model::WriteMtime::Set(size)),
+        _ => Err(Error::new(libc::EINVAL, "invalid write mtime flags")),
+    }
+}
 /// SNAPSHOT(45) actions (request header flags), frozen 2026-11-18 in
 /// kernel/dtf1_proto.h and prd/kernel-snapshot.md.
 const SNAP_CREATE: u32 = 1;
@@ -756,7 +772,8 @@ fn caps_reply(state: &State, body: &[u8]) -> Result<Vec<u8>> {
     if data_min > data_max {
         return Err(Error::new(libc::EINVAL, "caps data version range"));
     }
-    let mut server_caps = CAP_BATCH | CAP_READDIR_COOKIE | crate::dtf1_meta::CAP_META_BATCH;
+    let mut server_caps =
+        CAP_BATCH | CAP_READDIR_COOKIE | crate::dtf1_meta::CAP_META_BATCH | CAP_WRITE_MTIME;
     if lock(&state.claims)?.enforcement() != claim::Enforcement::Off {
         server_caps |= CAP_LOCAL_META | CAP_JOURNAL_V2 | CAP_JOURNAL_BIG;
     }
@@ -814,7 +831,10 @@ fn ino_lease_reply(state: &State, r: &Request, id: &Identity, mount: u64, deadli
     }
     let mut fs = fs_until(state, deadline)?;
     lock(&state.claims)?.enforce_strict(&*fs, id.uid, mount, &[fs.tree().root])?;
-    let (base, count) = fs.lease_inodes(4096)?;
+    // Backward-compatible min_base floor carried in `r.ino` (0 from legacy
+    // clients): prevents a crash-rewound `tree.next_ino` from colliding with
+    // inodes still resident in a reconnecting client's icache.
+    let (base, count) = fs.lease_inodes_from(4096, r.ino)?;
     let mut out = Vec::with_capacity(16);
     out.extend(base.to_be_bytes());
     out.extend(count.to_be_bytes());
@@ -1036,6 +1056,8 @@ fn journal_execute(
     let v2 = r.flags & JOURNAL_FLAG_HAS_SEQ != 0;
     let mut frame_epoch = 0u64;
     let mut base_seq = 0u64;
+    let mut skip_applied = 0usize;
+    let mut errvec = vec![0u32; count];
     if v2 {
         if r.flags & !JOURNAL_FLAG_HAS_SEQ != 0 {
             return Err(Error::new(libc::EINVAL, "journal frame flags"));
@@ -1060,7 +1082,6 @@ fn journal_execute(
         }
         if lease.journal_next_seq != 0 {
             if base_seq + count as u64 <= lease.journal_next_seq {
-                let mut errvec = vec![0u32; count];
                 if let Some((_, saved)) = lease
                     .journal_ring
                     .iter()
@@ -1070,7 +1091,24 @@ fn journal_execute(
                 }
                 return Ok(encode_journal_reply(count, &errvec));
             }
-            if base_seq != lease.journal_next_seq {
+            if base_seq < lease.journal_next_seq {
+                // Partial overlap after a lost reply where the client retried
+                // with newly queued suffix records appended: skip the already
+                // applied prefix `[base_seq, journal_next_seq)` instead of
+                // fencing with -EPROTO and permanently breaking the stream.
+                skip_applied = (lease.journal_next_seq - base_seq) as usize;
+                for (seq, saved) in &lease.journal_ring {
+                    let end = *seq + saved.len() as u64;
+                    if end <= base_seq || *seq >= lease.journal_next_seq {
+                        continue;
+                    }
+                    let lo = (*seq).max(base_seq);
+                    let hi = end.min(lease.journal_next_seq);
+                    for s in lo..hi {
+                        errvec[(s - base_seq) as usize] = saved[(s - *seq) as usize];
+                    }
+                }
+            } else if base_seq != lease.journal_next_seq {
                 return Err(Error::new(libc::EPROTO, "journal v2 sequence gap"));
             }
         }
@@ -1094,15 +1132,12 @@ fn journal_execute(
     }
 
     let mut fs = fs_until(state, deadline)?;
-    let mut errvec = vec![0u32; count];
-    let mut applied = 0usize;
-    let mut busy = false;
-    for (idx, (rec_type, rec_body)) in records.into_iter().enumerate() {
+    let mut applied = skip_applied;
+    for (idx, (rec_type, rec_body)) in records.into_iter().enumerate().skip(skip_applied) {
         if let Err(adm) = super::admit_write(state, &fs, "journal", r.ino) {
             let code = adm.code.clamp(1, 4095);
             errvec[idx] = (-code) as u32;
             if v2 && code == libc::EBUSY {
-                busy = true;
                 break;
             }
             applied = idx + 1;
@@ -1111,23 +1146,23 @@ fn journal_execute(
         let errc = apply_journal_record(&mut fs, rec_type, rec_body, v2)?;
         errvec[idx] = errc;
         if v2 && errc == (-libc::EBUSY) as u32 {
-            busy = true;
             break;
         }
         applied = idx + 1;
     }
     drop(fs);
 
-    if v2 && (!busy || applied > 0) {
+    if v2 && applied > skip_applied {
         let mut mounts = lock(&state.native_mounts)?;
         if let Some(lease) = mounts.get_mut(&(id.uid, mount)) {
             if lease.journal_epoch == frame_epoch {
                 if lease.journal_ring.len() >= JOURNAL_RING_MAX {
                     lease.journal_ring.pop_front();
                 }
+                let ring_base = base_seq + skip_applied as u64;
                 lease
                     .journal_ring
-                    .push_back((base_seq, errvec[..applied].to_vec()));
+                    .push_back((ring_base, errvec[skip_applied..applied].to_vec()));
                 lease.journal_next_seq = base_seq + applied as u64;
             }
         }
@@ -1300,7 +1335,10 @@ pub(super) fn execute_before(
             return fs.xattr_or_lazy_digest(r.ino, dtfs_core::model::DIGEST_XATTR, id);
         }
         31 => return dtf1_batch::read(state, body, id, deadline),
-        32 => return dtf1_batch::write(state, body, id, mount, deadline),
+        32 => {
+            let mtime = decode_write_mtime(r.flags, r.size)?;
+            return dtf1_batch::write(state, body, mtime, id, mount, deadline);
+        }
         33 => return claim_mount(state, mount, id, r),
         35 => return super::dtf1_meta::execute(state, body, id, mount, deadline),
         41 => return ino_lease_reply(state, r, id, mount, deadline),
@@ -1391,7 +1429,8 @@ pub(super) fn execute_before(
         // Same hot+spill pipeline as the HTTP raw write path; admission and
         // strict-claim gating live in the pipeline, and no chunk I/O runs under
         // the authority lock (audit 2026-11-11 FATAL-1/HIGH-1).
-        return dtf1_batch::write_single(state, r.ino, r.fh, r.offset, body, id, mount);
+        let mtime = decode_write_mtime(r.flags, r.size)?;
+        return dtf1_batch::write_single(state, r.ino, r.fh, r.offset, body, mtime, id, mount);
     }
     if r.op == 34 {
         return caps_reply(state, body);
@@ -4317,5 +4356,161 @@ mod lease_tests {
     fn connection_budget_scales_to_4096_and_clamps_for_small_servers() {
         assert_eq!(native_connection_budget_bytes(512 << 20, 4096), 256 << 20);
         assert_eq!(native_connection_budget_bytes(8 << 20, 4096), 8 << 20);
+    }
+
+    #[test]
+    fn write_mtime_keep_and_set_preserve_timestamps_and_drop_digest() {
+        let f = Fixture::new();
+        let id = Identity::root();
+        let mount = 915u64;
+        register_mount(&f.state, mount, &id).unwrap();
+
+        // Verify CAPS(34) grants CAP_WRITE_MTIME when requested.
+        let mut caps_body = vec![0u8; 16];
+        caps_body[..4].copy_from_slice(&(CAP_BATCH | CAP_WRITE_MTIME).to_be_bytes());
+        let caps_out = execute_before(&f.state, &request(34), &caps_body, &id, mount, batch_deadline()).unwrap();
+        let granted = u32::from_be_bytes(caps_out[..4].try_into().unwrap());
+        assert_ne!(granted & CAP_WRITE_MTIME, 0);
+
+        let (ino, fh) = {
+            let mut fs = f.state.fs.lock().unwrap();
+            let ino = fs.create("/A-server.jar", Kind::File, 0o644, &id, None).unwrap().ino;
+            let fh = fs.open(ino, libc::O_RDWR, &id).unwrap();
+            let target_mtime = 2_101_593_600_000_000_000u64; // 2036-08-06
+            fs.setattr(ino, None, None, None, None, Some(target_mtime), &id).unwrap();
+            fs.set_xattr(
+                ino,
+                dtfs_core::model::DIGEST_XATTR,
+                Some(b"deadbeef".to_vec()),
+                0,
+                &id,
+            )
+            .unwrap();
+            (ino, fh)
+        };
+        let gen_before = f.state.fs.read().unwrap().inode(ino).unwrap().generation;
+
+        // Delayed WRITE(10) with KEEP_MTIME must preserve 2036 mtime while
+        // bumping generation and invalidating DIGEST_XATTR.
+        let mut wr = request(10);
+        wr.ino = ino;
+        wr.fh = fh;
+        wr.offset = 0;
+        wr.flags = WRITE_FLAG_KEEP_MTIME;
+        execute_before(&f.state, &wr, b"jar-payload", &id, mount, batch_deadline()).unwrap();
+        {
+            let fs = f.state.fs.read().unwrap();
+            let node = fs.inode(ino).unwrap();
+            assert_eq!(node.stat.mtime_ns, 2_101_593_600_000_000_000u64);
+            assert!(node.generation > gen_before);
+            assert!(!node.xattrs.contains_key(dtfs_core::model::DIGEST_XATTR));
+        }
+
+        // WRITE(10) with SET_MTIME stamps the explicit client timestamp.
+        let explicit_ts = 1_700_000_123_456_789_000u64;
+        wr.offset = 11;
+        wr.flags = WRITE_FLAG_SET_MTIME;
+        wr.size = explicit_ts;
+        execute_before(&f.state, &wr, b"-more", &id, mount, batch_deadline()).unwrap();
+        assert_eq!(f.state.fs.read().unwrap().stat(ino).unwrap().mtime_ns, explicit_ts);
+
+        // WRITE_BATCH(32) with KEEP_MTIME also preserves mtime.
+        let mut wb_body = Vec::new();
+        wb_body.extend_from_slice(&1u32.to_be_bytes());
+        wb_body.extend_from_slice(&ino.to_be_bytes());
+        wb_body.extend_from_slice(&fh.to_be_bytes());
+        wb_body.extend_from_slice(&16u64.to_be_bytes());
+        wb_body.extend_from_slice(&4u32.to_be_bytes());
+        wb_body.extend_from_slice(b"tail");
+        let mut wb = request(32);
+        wb.flags = WRITE_FLAG_KEEP_MTIME;
+        execute_before(&f.state, &wb, &wb_body, &id, mount, batch_deadline()).unwrap();
+        assert_eq!(f.state.fs.read().unwrap().stat(ino).unwrap().mtime_ns, explicit_ts);
+
+        // Invalid flag combinations fail with EINVAL.
+        wr.flags = WRITE_FLAG_KEEP_MTIME | WRITE_FLAG_SET_MTIME;
+        assert_eq!(
+            execute_before(&f.state, &wr, b"x", &id, mount, batch_deadline()).unwrap_err().code,
+            libc::EINVAL
+        );
+        wr.flags = WRITE_FLAG_SET_MTIME;
+        wr.size = 0;
+        assert_eq!(
+            execute_before(&f.state, &wr, b"x", &id, mount, batch_deadline()).unwrap_err().code,
+            libc::EINVAL
+        );
+    }
+
+    #[test]
+    fn journal_v2_partial_overlap_replay_skips_applied_prefix() {
+        let f = Fixture::new();
+        let id = Identity::root();
+        let mount = 916u64;
+        register_mount(&f.state, mount, &id).unwrap();
+
+        let dir_ino = {
+            let mut fs = f.state.fs.lock().unwrap();
+            fs.create("/joverlap", Kind::Dir, 0o755, &id, None).unwrap().ino
+        };
+        let mut cr = request(33);
+        cr.ino = dir_ino;
+        cr.flags = claim::EXCLUSIVE;
+        let claim_out = execute_before(&f.state, &cr, &[], &id, mount, batch_deadline()).unwrap();
+        let epoch = u64::from_be_bytes(claim_out[0..8].try_into().unwrap());
+
+        let lease_out = execute_before(&f.state, &request(41), &[], &id, mount, batch_deadline()).unwrap();
+        let base_ino = u64::from_be_bytes(lease_out[0..8].try_into().unwrap());
+
+        let mk_create = |ino: u64, name: &[u8]| {
+            let mut rec = Vec::new();
+            rec.extend_from_slice(&dir_ino.to_be_bytes());
+            rec.extend_from_slice(&ino.to_be_bytes());
+            rec.extend_from_slice(&(libc::S_IFREG as u32 | 0o644).to_be_bytes());
+            rec.extend_from_slice(&0u32.to_be_bytes());
+            rec.extend_from_slice(&0u32.to_be_bytes());
+            rec.extend_from_slice(&0u32.to_be_bytes());
+            rec.extend_from_slice(&(name.len() as u32).to_be_bytes());
+            rec.extend_from_slice(name);
+            rec
+        };
+        let pack = |recs: &[Vec<u8>]| {
+            let mut body = Vec::new();
+            body.extend_from_slice(&(recs.len() as u32).to_be_bytes());
+            for r in recs {
+                body.extend_from_slice(&1u32.to_be_bytes());
+                body.extend_from_slice(&(r.len() as u32).to_be_bytes());
+                body.extend_from_slice(r);
+            }
+            body
+        };
+
+        let r1 = mk_create(base_ino, b"a.py");
+        let r2 = mk_create(base_ino + 1, b"b.py");
+        let r3 = mk_create(base_ino + 2, b"c.py");
+
+        // Attempt 1: server applies seq 1..3 (a.py, b.py), reply presumed lost.
+        let b1 = pack(&[r1.clone(), r2.clone()]);
+        let mut jr = request(42);
+        jr.fh = epoch;
+        jr.offset = 1;
+        jr.flags = JOURNAL_FLAG_HAS_SEQ;
+        jr.len = b1.len() as u32;
+        let out1 = execute_before(&f.state, &jr, &b1, &id, mount, batch_deadline()).unwrap();
+        assert_eq!(u32::from_be_bytes(out1[0..4].try_into().unwrap()), 2);
+
+        // Attempt 2: client retries from base_seq=1 with a 3rd record appended.
+        // Server must skip already-applied [1..3) and apply c.py instead of EPROTO.
+        let b2 = pack(&[r1, r2, r3]);
+        jr.len = b2.len() as u32;
+        let out2 = execute_before(&f.state, &jr, &b2, &id, mount, batch_deadline()).unwrap();
+        assert_eq!(u32::from_be_bytes(out2[0..4].try_into().unwrap()), 3);
+        assert_eq!(u32::from_be_bytes(out2[4..8].try_into().unwrap()), 0);
+        assert_eq!(u32::from_be_bytes(out2[8..12].try_into().unwrap()), 0);
+        assert_eq!(u32::from_be_bytes(out2[12..16].try_into().unwrap()), 0);
+
+        let fs = f.state.fs.read().unwrap();
+        assert_eq!(fs.resolve("/joverlap/a.py", &id).unwrap(), base_ino);
+        assert_eq!(fs.resolve("/joverlap/b.py", &id).unwrap(), base_ino + 1);
+        assert_eq!(fs.resolve("/joverlap/c.py", &id).unwrap(), base_ino + 2);
     }
 }

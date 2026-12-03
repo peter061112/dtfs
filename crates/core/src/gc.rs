@@ -242,22 +242,35 @@ pub fn sweep_metadata_listing(
     sweep_metadata_meta_listing(backend, items, live, 0, 0, batch, dry_run)
 }
 
-pub fn sweep_metadata_meta_listing(
-    backend: &dyn crate::storage::Backend,
-    listed: Vec<crate::storage::ListedObject>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetaSweepPlan {
+    pub live: usize,
+    pub listed: usize,
+    pub listed_bytes: u64,
+    pub planned: usize,
+    pub grace_deferred: usize,
+    pub batch_deferred: usize,
+    pub to_delete: Vec<String>,
+}
+
+/// Pure planning pass over a `ListedObject` listing against a live set and
+/// grace window. Split from execution so two-phase data-gc can filter outside
+/// locks, re-verify candidates against a fresh live set, and reserve keys
+/// before issuing `Backend::delete_batch`.
+pub fn plan_meta_sweep(
+    listed: &[crate::storage::ListedObject],
     live: &BTreeSet<String>,
     now_ns: u64,
     grace_ns: u64,
     batch: usize,
-    dry_run: bool,
-) -> Result<MetadataGcReport> {
+) -> Result<MetaSweepPlan> {
     if batch == 0 {
         return Err(Error::new(libc::EINVAL, "gc batch must be positive"));
     }
     let listed_bytes: u64 = listed.iter().map(|item| item.size).sum();
     let mut candidates: Vec<String> = Vec::new();
     let mut grace_deferred: usize = 0;
-    for item in &listed {
+    for item in listed {
         let key = item.key.as_str();
         if PROTECTED_KEYS.contains(&key) || live.contains(key) {
             continue;
@@ -269,22 +282,43 @@ pub fn sweep_metadata_meta_listing(
         candidates.push(item.key.clone());
     }
     let planned = candidates.len();
-    if dry_run || planned == 0 {
+    let to_delete: Vec<String> = candidates.into_iter().take(batch).collect();
+    let batch_deferred = planned.saturating_sub(to_delete.len());
+    Ok(MetaSweepPlan {
+        live: live.len(),
+        listed: listed.len(),
+        listed_bytes,
+        planned,
+        grace_deferred,
+        batch_deferred,
+        to_delete,
+    })
+}
+
+pub fn sweep_metadata_meta_listing(
+    backend: &dyn crate::storage::Backend,
+    listed: Vec<crate::storage::ListedObject>,
+    live: &BTreeSet<String>,
+    now_ns: u64,
+    grace_ns: u64,
+    batch: usize,
+    dry_run: bool,
+) -> Result<MetadataGcReport> {
+    let plan = plan_meta_sweep(&listed, live, now_ns, grace_ns, batch)?;
+    if dry_run || plan.planned == 0 {
         return Ok(MetadataGcReport {
-            live: live.len(),
-            listed: listed.len(),
-            listed_bytes,
-            planned,
+            live: plan.live,
+            listed: plan.listed,
+            listed_bytes: plan.listed_bytes,
+            planned: plan.planned,
             deleted: 0,
-            deferred: planned + grace_deferred,
+            deferred: plan.planned + plan.grace_deferred,
             dry_run,
         });
     }
-    let to_delete: Vec<String> = candidates.into_iter().take(batch).collect();
-    let batch_deferred = planned.saturating_sub(to_delete.len());
     let mut deleted = 0;
     let mut err_deferred = 0;
-    for chunk in to_delete.chunks(batch) {
+    for chunk in plan.to_delete.chunks(batch) {
         match backend.delete_batch(chunk) {
             Ok(()) => deleted += chunk.len(),
             Err(_) => {
@@ -293,12 +327,12 @@ pub fn sweep_metadata_meta_listing(
         }
     }
     Ok(MetadataGcReport {
-        live: live.len(),
-        listed: listed.len(),
-        listed_bytes,
-        planned,
+        live: plan.live,
+        listed: plan.listed,
+        listed_bytes: plan.listed_bytes,
+        planned: plan.planned,
         deleted,
-        deferred: grace_deferred + batch_deferred + err_deferred,
+        deferred: plan.grace_deferred + plan.batch_deferred + err_deferred,
         dry_run,
     })
 }

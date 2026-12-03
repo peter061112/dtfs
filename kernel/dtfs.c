@@ -606,6 +606,22 @@ static int dtfs_local_rename(struct inode *old_dir, struct dentry *old,
 static void dtfs_inode_free_local(struct dtfs_inode *di);
 static int dtfs_journal_append(struct dtfs_sb *sbi, u32 type, const void *body,
                                u32 blen, u64 *seq_out);
+static int dtfs_journal_append_mtime(struct dtfs_sb *sbi, struct inode *inode,
+                                     u64 snap_gen, bool nowait,
+                                     const void *body, u32 blen, u64 *seq_out);
+static void dtfs_mtime_flush(struct inode *inode, bool nowait);
+static inline bool dtfs_write_mtime_cap(struct dtfs_sb *sbi)
+{
+ return sbi && sbi->caps_done && (sbi->caps_granted & DTFS_CAP_WRITE_MTIME);
+}
+static inline void dtfs_journal_note_setattr(struct dtfs_sb *sbi, u64 seq)
+{
+ s64 cur = atomic64_read(&sbi->journal_setattr_seq);
+
+ while ((s64)seq > cur &&
+        atomic64_cmpxchg(&sbi->journal_setattr_seq, cur, (s64)seq) != cur)
+  cur = atomic64_read(&sbi->journal_setattr_seq);
+}
 static int dtfs_meta_gate(struct inode *inode);
 static int dtfs_meta_gate_until(struct inode *inode, unsigned long deadline);
 static void dtfs_journal_note_ok(struct dtfs_sb *sbi);
@@ -625,6 +641,7 @@ static bool dtfs_wb_handle_error(int ret);
 static void dtfs_rdp_schedule(struct dentry *parent);
 static bool dtfs_local_dir_fastpath(struct dtfs_sb *sbi);
 static void dtfs_register_live_fh(struct inode *inode, struct dtfs_file *df);
+static int dtfs_page_try_reserve(struct page *page);
 static int dtfs_charge_admit(struct dtfs_sb *sbi, u64 amount, bool inode_charge);
 static void dtfs_umount_drain_giveup(struct dtfs_sb *sbi, const char *site,
                                      unsigned long started);
@@ -1052,9 +1069,9 @@ static u64 dtfs_mount_dirty_pending_bytes(struct dtfs_sb *sbi)
  return dirty > inflight ? (u64)(dirty - inflight) : 0;
 }
 
-static bool dtfs_drain_stalled(void)
+static bool dtfs_drain_stalled(struct dtfs_sb *sbi)
 {
- return atomic_read(&dtfs_pool.drain_state) == DTFS_DRAIN_STALLED;
+ return sbi && atomic_read(&sbi->drain_state) == DTFS_DRAIN_STALLED;
 }
 
 static void dtfs_atomic64_clamp_sub(atomic64_t *counter, u64 bytes, bool note_clamp)
@@ -1184,12 +1201,12 @@ static int dtfs_dirty_admit(struct dtfs_sb *sbi)
   u64 delay_ns = 0;
   unsigned long slice_ms = 25;
 
-  if (dtfs_drain_stalled() || dtfs_stage_persist_stall(sbi)) {
+  if (dtfs_drain_stalled(sbi) || dtfs_stage_persist_stall(sbi)) {
    if (dirty >= hard || pool_dirty >= pool_hard) {
     /* Bounded fallback: a stalled drain (or a parked staging persist lane)
      * plus a dirty set covering the metadata floor cannot admit one more
      * buffered page.  Fail fast. */
-    if (dtfs_drain_stalled())
+    if (dtfs_drain_stalled(sbi))
      atomic64_inc(&dtfs_pool.admit_fast_busy);
     else
      atomic64_inc(&sbi->ev_write_stall_busy);
@@ -1201,6 +1218,8 @@ static int dtfs_dirty_admit(struct dtfs_sb *sbi)
   }
   if (dp < low && dirty < hard && pool_dirty < pool_hard) {
    /* Out of the band: no watermark wait, no quota. */
+   if (atomic_read(&sbi->drain_state) == DTFS_DRAIN_THROTTLED)
+    atomic_set(&sbi->drain_state, DTFS_DRAIN_HEALTHY);
    if (atomic_read(&dtfs_pool.drain_state) == DTFS_DRAIN_THROTTLED)
     atomic_set(&dtfs_pool.drain_state, DTFS_DRAIN_HEALTHY);
    break;
@@ -1215,6 +1234,8 @@ static int dtfs_dirty_admit(struct dtfs_sb *sbi)
    wb0 = ktime_get();
    throttled = true;
    atomic64_inc(&sbi->ev_dirty_throttle);
+   if (atomic_read(&sbi->drain_state) == DTFS_DRAIN_HEALTHY)
+    atomic_set(&sbi->drain_state, DTFS_DRAIN_THROTTLED);
    if (atomic_read(&dtfs_pool.drain_state) == DTFS_DRAIN_HEALTHY)
     atomic_set(&dtfs_pool.drain_state, DTFS_DRAIN_THROTTLED);
   }
@@ -1472,12 +1493,12 @@ static enum dtfs_rpc_prio dtfs_opcode_prio(unsigned int op)
  case DTFS_USAGE:
  case DTFS_FSYNC:
   return DTFS_PRIO_URGENT;
- case DTFS_READ:
- case DTFS_READ_BATCH:
  case DTFS_WRITE:
  case DTFS_WRITE_BATCH:
  case DTFS_MOUNT_PREFETCH:
   return DTFS_PRIO_BULK;
+ case DTFS_READ:
+ case DTFS_READ_BATCH:
  default:
   return DTFS_PRIO_CONTROL;
  }
@@ -2347,6 +2368,7 @@ static int dtfs_claim(struct dtfs_sb *sbi, struct dtfs_slot *slot)
  if (!sbi->claim_done) {
   sbi->claim_done = true;
   sbi->claim_epoch = epoch;
+  WRITE_ONCE(sbi->claim_epoch_jiffies, jiffies);
   sbi->claim_lease_secs = lease;
   sbi->claim_granted = granted;
  } else if (epoch != sbi->claim_epoch) {
@@ -2360,6 +2382,7 @@ static int dtfs_claim(struct dtfs_sb *sbi, struct dtfs_slot *slot)
     * page sweep against a dying superblock.  Teardown reaps the page cache
     * itself; only record the new grant. */
    WRITE_ONCE(sbi->claim_epoch, epoch);
+   WRITE_ONCE(sbi->claim_epoch_jiffies, jiffies);
    sbi->claim_lease_secs = lease;
    sbi->claim_granted = granted;
    mutex_unlock(&sbi->epoch_lock);
@@ -2391,6 +2414,7 @@ static int dtfs_claim(struct dtfs_sb *sbi, struct dtfs_slot *slot)
     * truncate_inode_pages, which must never run inside this connect/RPC
     * context (2026-11-18 soft-lockup wedge). */
    WRITE_ONCE(sbi->claim_epoch, epoch);
+   WRITE_ONCE(sbi->claim_epoch_jiffies, jiffies);
    sbi->claim_lease_secs = lease;
    sbi->claim_granted = granted;
    if (!READ_ONCE(sbi->stopping) && !READ_ONCE(sbi->umounting)) {
@@ -2423,6 +2447,9 @@ static int dtfs_caps(struct dtfs_sb *sbi, struct dtfs_slot *slot)
                               * frames; an old server never grants it and
                               * the digest store stays unversioned. */
                              DTFS_CAP_DIGEST_VER |
+                             /* 0.1.5: WRITE/WRITE_BATCH mtime policy flags so
+                              * delayed writeback never clobbers client mtime. */
+                             DTFS_CAP_WRITE_MTIME |
                              /* G11/H28: the local metadata journal now
                               * negotiates its capability explicitly; v2 is
                               * the send-time generation fence every journal
@@ -2636,10 +2663,9 @@ static struct dtfs_slot *dtfs_begin_op(struct super_block *sb, unsigned int op,
   slot = dtfs_slot_get_ext(sbi, prio, deadline, fallback_connected);
   if (IS_ERR(slot)) {
    ret = PTR_ERR(slot);
-   if (ret == -EAGAIN && fallback_connected &&
+   if (ret == -EAGAIN &&
        !READ_ONCE(sbi->stopping) && !READ_ONCE(sbi->umounting) &&
-       !fatal_signal_pending(current) && time_before(jiffies, deadline) &&
-       dtfs_has_live_slot(sbi)) {
+       !fatal_signal_pending(current) && time_before(jiffies, deadline)) {
     last_err = -EAGAIN;
     schedule_timeout_interruptible(1);
     continue;
@@ -2661,14 +2687,15 @@ static struct dtfs_slot *dtfs_begin_op(struct super_block *sb, unsigned int op,
    return slot;
   dtfs_slot_put(sbi, slot);
   last_err = ret;
-  /* If a lazy surplus slot's initial handshake was rejected by server
-   * conn_limit (-ECONNRESET/-EPIPE) or local cap (-ENOBUFS) while sibling
-   * slots on this mount are already connected, roll back the probe and
-   * multiplex onto an existing connected slot cleanly. */
-  if (!was_connected && is_surplus &&
+  /* If an unconnected slot's initial handshake was rejected by server
+   * conn_limit (-ECONNRESET/-EPIPE/-ETIMEDOUT) or local cap (-ENOBUFS) while
+   * sibling slots on this mount are already connected, abort surplus probing
+   * (if surplus) and multiplex onto an existing connected slot cleanly. */
+  if (!was_connected &&
       (ret == -ECONNRESET || ret == -EPIPE || ret == -ENOBUFS ||
-       ret == -EBUSY)) {
-   dtfs_slot_scale_abort_probe(sbi);
+       ret == -EBUSY || ret == -ETIMEDOUT)) {
+   if (is_surplus)
+    dtfs_slot_scale_abort_probe(sbi);
    if (!READ_ONCE(sbi->stopping) && !READ_ONCE(sbi->umounting) &&
        !fatal_signal_pending(current) && time_before(jiffies, deadline) &&
        dtfs_has_live_slot(sbi)) {
@@ -2680,7 +2707,7 @@ static struct dtfs_slot *dtfs_begin_op(struct super_block *sb, unsigned int op,
   return ERR_PTR(ret);
  }
 }
-static struct dtfs_slot *dtfs_begin_until(struct super_block *sb, unsigned long deadline)
+static __maybe_unused struct dtfs_slot *dtfs_begin_until(struct super_block *sb, unsigned long deadline)
 {
  return dtfs_begin_op(sb, DTFS_GETATTR, deadline);
 }
@@ -2843,7 +2870,7 @@ static int dtfs_writeback_sync(struct inode *inode, loff_t start, loff_t end)
   if (dtfs_journal_tripped_err(sbi))
    return ret;
   if (time_after_eq(jiffies, deadline) || signal_pending(current) ||
-      ((dtfs_drain_stalled() || dtfs_stage_persist_stall(sbi)) &&
+      ((dtfs_drain_stalled(sbi) || dtfs_stage_persist_stall(sbi)) &&
        time_after_eq(jiffies, stall_deadline))) {
    dtfs_pressure_report(sbi, DTFS_PRESSURE_FSYNC,
                         jiffies_to_msecs(jiffies - op_start), 0);
@@ -2937,14 +2964,14 @@ static int dtfs_rpc(struct super_block *sb, unsigned int op, u64 ino, u64 fh,
  bool may_retry = dtfs_rpc_transport_retry_safe(op);
  bool refusal_resend_ok = dtfs_rpc_server_refusal_resend_safe(sbi, op);
  bool refusal_resend_used = false;
- unsigned int attempt = 0;
+ unsigned int attempt = 0, max_attempts = max_t(unsigned int, 4U, sbi->slots_count + 2U);
  struct dtfs_slot *slot;
  size_t len = 0;
  int ret;
  if (payload_len > dtfs_frame_max(sbi, op))
   return -E2BIG;
  for (;;) {
-  bool replied;
+  bool replied = false;
 
   len = 0;
   slot = dtfs_begin_op(sb, op, deadline);
@@ -2976,10 +3003,10 @@ static int dtfs_rpc(struct super_block *sb, unsigned int op, u64 ino, u64 fh,
    continue;
   }
   /* A transport failure already dropped the socket; reconnect and resend
-   * while the request budget allows (bounded attempts keep a flapping peer
-   * from turning one RPC into a reconnect storm). */
-  if (!may_retry || !dtfs_transport_retryable(ret) || ++attempt >= 4 ||
-      time_after_eq(jiffies, deadline))
+   * while the request budget allows (bounded by slots_count + 2 so a pool of
+   * idle-closed sockets never exhausts retries before reconnecting). */
+  if (!may_retry || !(dtfs_transport_retryable(ret) || ret == -EAGAIN) ||
+      ++attempt >= max_attempts || time_after_eq(jiffies, deadline))
    break;
   atomic64_inc(&sbi->ev_reconnect_retries);
  }
@@ -3535,9 +3562,24 @@ static int dtfs_apply_stat(struct inode *inode, const struct dtfs_stat *stat)
   inode->i_blocks = dtfs_inode_alloc_blocks(inode, &blocks) ?
     blocks : DIV_ROUND_UP_ULL(size, 512);
  }
- inode_set_atime_to_ts(inode, ns_to_timespec64(be64_to_cpu(stat->atime_ns)));
- inode_set_mtime_to_ts(inode, ns_to_timespec64(be64_to_cpu(stat->mtime_ns)));
- inode_set_ctime_to_ts(inode, ns_to_timespec64(be64_to_cpu(stat->ctime_ns)));
+ {
+  struct dtfs_inode *di = DTFS_I(inode);
+  bool keep_mtime = !(inode->i_state & I_NEW) &&
+   (keep || READ_ONCE(di->mtime_dirty) ||
+    mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) ||
+    mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK) ||
+    (dtfs_journal_ok(sbi) &&
+     READ_ONCE(di->attr_seq) >
+     (u64)max_t(s64, atomic64_read(&sbi->journal_applied), 0)));
+
+  if (!keep)
+   inode_set_atime_to_ts(inode, ns_to_timespec64(be64_to_cpu(stat->atime_ns)));
+  if (!keep_mtime) {
+   inode_set_mtime_to_ts(inode, ns_to_timespec64(be64_to_cpu(stat->mtime_ns)));
+   if (!keep)
+    inode_set_ctime_to_ts(inode, ns_to_timespec64(be64_to_cpu(stat->ctime_ns)));
+  }
+ }
  if (S_ISCHR(inode->i_mode) || S_ISBLK(inode->i_mode))
   inode->i_rdev = new_decode_dev(be32_to_cpu(stat->rdev));
  return 0;
@@ -3566,16 +3608,36 @@ static int dtfs_refresh(struct inode *inode)
   inode->i_blocks=get_unaligned_be64(response+sizeof(*stat));
  return ret;
 }
-static struct inode *dtfs_iget(struct super_block *sb, const struct dtfs_stat *stat)
+static inline void dtfs_note_ino_seen(struct dtfs_sb *sbi, u64 ino)
+{
+ s64 want = (s64)(ino + 1);
+ s64 cur = atomic64_read(&sbi->ino_high_water);
+
+ while (want > cur) {
+  s64 prev = atomic64_cmpxchg(&sbi->ino_high_water, cur, want);
+
+  if (prev == cur)
+   break;
+  cur = prev;
+ }
+}
+static struct inode *dtfs_iget_common(struct super_block *sb,
+                                      const struct dtfs_stat *stat,
+                                      bool must_be_new)
 {
  struct inode *inode;
  int ret;
  u64 ino = be64_to_cpu(stat->ino);
  if (!ino)
   return ERR_PTR(-EPROTO);
+ dtfs_note_ino_seen(DTFS_SB(sb), ino);
  inode = iget_locked(sb, ino);
  if (!inode)
   return ERR_PTR(-ENOMEM);
+ if (must_be_new && !(inode->i_state & I_NEW)) {
+  iput(inode);
+  return ERR_PTR(-EAGAIN);
+ }
  if (inode->i_state & I_NEW)
   atomic64_inc(&DTFS_SB(sb)->ev_iget_new);
  ret = dtfs_apply_stat(inode, stat);
@@ -3607,6 +3669,14 @@ static struct inode *dtfs_iget(struct super_block *sb, const struct dtfs_stat *s
  }
  return inode;
 }
+static struct inode *dtfs_iget(struct super_block *sb, const struct dtfs_stat *stat)
+{
+ return dtfs_iget_common(sb, stat, false);
+}
+static struct inode *dtfs_iget_new(struct super_block *sb, const struct dtfs_stat *stat)
+{
+ return dtfs_iget_common(sb, stat, true);
+}
 static struct inode *dtfs_alloc_inode(struct super_block *sb)
 {
  struct dtfs_sb *sbi=DTFS_SB(sb);
@@ -3619,6 +3689,7 @@ static struct inode *dtfs_alloc_inode(struct super_block *sb)
  atomic64_inc(&sbi->budget->inodes_live);
  refcount_inc(&sbi->budget->refs);di->budget=sbi->budget;
  inode_init_once(&di->vfs);mutex_init(&di->wb_lock);atomic64_set(&di->acl_charge,0);
+ spin_lock_init(&di->mtime_lock);
  mutex_init(&di->ext_lock);
  xa_init(&di->ext_chunks);
  {
@@ -3691,6 +3762,7 @@ static void dtfs_evict_inode(struct inode *inode)
  if (evict_dirty || evict_wb)
   dtfs_mark_unload_unsafe(sbi, evict_dirty ? "evict_dirty" : "evict_writeback",
                           inode->i_ino);
+ dtfs_mtime_flush(inode, true);
  truncate_inode_pages_final(inode->i_mapping);
  /* G11 W5: staged entries hold an inode reference, so an evictable inode
   * has none; destroy the (empty) staging index here, in process context,
@@ -3781,9 +3853,24 @@ static int dtfs_dentry_revalidate(struct dentry *dentry, unsigned int flags)
  int ret;
  if(IS_ROOT(dentry))return 1;
  /* 独占 claim = 本挂载是唯一写入者：dcache 即权威，后续变更都经由本挂载
-  * 的 create/unlink/rename 更新 dentry，无需按名回源验证（speed mode）。 */
- if (DTFS_SB(dentry->d_sb)->claim_done && DTFS_SB(dentry->d_sb)->claim_exclusive)
-  return 1;
+  * 的 create/unlink/rename 更新 dentry，无需按名回源验证（speed mode）。
+  * After a server restart moves claim_epoch, fall through once per old-epoch
+  * dentry to verify it against the restarted server: missing pre-crash
+  * phantom entries are evicted (return 0), while verified clean unopened
+  * entries advance to the current epoch so subsequent lookups return to O(1). */
+ if (DTFS_SB(dentry->d_sb)->claim_done && DTFS_SB(dentry->d_sb)->claim_exclusive) {
+  struct dtfs_sb *rsbi = DTFS_SB(dentry->d_sb);
+  struct inode *rinode = d_inode_rcu(dentry);
+  u64 cur_epoch = READ_ONCE(rsbi->claim_epoch);
+
+  if (rinode) {
+   if (READ_ONCE(DTFS_I(rinode)->epoch) == cur_epoch)
+    return 1;
+  } else if (time_after_eq(READ_ONCE(dentry->d_time),
+                           READ_ONCE(rsbi->claim_epoch_jiffies))) {
+   return 1;
+  }
+ }
  /* An unhashed dentry has no directory entry to validate: overlayfs keeps
   * the O_TMPFILE dentry of a copy-up as its real upper and revalidates it by
   * name through us.  A name lookup there would return ENOENT, and overlayfs
@@ -3829,6 +3916,22 @@ static int dtfs_dentry_revalidate(struct dentry *dentry, unsigned int flags)
  if(!ret || be64_to_cpu(stat.ino)!=inode->i_ino){ret=0;goto out;}
  if(!mapping_tagged(inode->i_mapping,PAGECACHE_TAG_DIRTY)){
   ret=dtfs_apply_stat(inode,&stat);if(ret)goto out;
+ }
+ {
+  struct dtfs_sb *rsbi = DTFS_SB(dentry->d_sb);
+  struct dtfs_inode *rdi = DTFS_I(inode);
+  u64 cur_epoch = READ_ONCE(rsbi->claim_epoch);
+
+  /* Advance verified clean unopened inodes (and directories) to cur_epoch
+   * after a server restart; keep already-open or dirty/writeback file inodes
+   * pinned to their pre-restart epoch so H18/H20 fencing stays intact. */
+  if (READ_ONCE(rdi->epoch) != cur_epoch &&
+      (S_ISDIR(inode->i_mode) ||
+       (!atomic_read(&rdi->open_refs) &&
+        !inode->i_mapping->nrpages &&
+        !mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) &&
+        !mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK))))
+   WRITE_ONCE(rdi->epoch, cur_epoch);
  }
  WRITE_ONCE(dentry->d_time,jiffies);ret=1;
 out:
@@ -5008,21 +5111,12 @@ static int dtfs_rename(struct mnt_idmap *idmap, struct inode *old_dir, struct de
  memcpy(payload + 4 + old->d_name.len, new->d_name.name, new->d_name.len);
  /* Replacing a name unlinks the target inode server-side; if it still has
   * client references (overlayfs keeps the old real file reachable) it must
-  * stay openable by inode: pin it while it is still linked.  A negative
-  * target dentry hides the inode from this path entirely (no pin, no local
-  * nlink drop); count it so the server-side grace window is the known
-  * backstop for that case. */
- if (!(flags & RENAME_EXCHANGE)) {
-  if (d_inode(new) && d_inode(new) != d_inode(old) &&
-      d_inode(new)->i_nlink <= 1)
-   dtfs_pin_inode(d_inode(new));
-  else if (!d_inode(new)) {
-   atomic64_inc(&DTFS_SB(old_dir->i_sb)->ev_rename_target_absent);
-   pr_warn_ratelimited("dtfs: rename-over target dentry absent dir_ino=%lu name=%.*s flags=0x%x (no pin)\n",
-    old_dir->i_ino, (int)new->d_name.len,
-    (const char *)new->d_name.name, flags);
-  }
- }
+  * stay openable by inode: pin it while it is still linked.  A negative target
+  * dentry is simply a normal non-overwriting rename (no target exists); genuine
+  * snapshot-vs-dcache mismatches are counted inside dtfs_local_rename(). */
+ if (!(flags & RENAME_EXCHANGE) && d_inode(new) &&
+     d_inode(new) != d_inode(old) && d_inode(new)->i_nlink <= 1)
+  dtfs_pin_inode(d_inode(new));
  if (dtfs_journal_ok(DTFS_SB(old_dir->i_sb)))
   ret = dtfs_local_rename(old_dir, old, new_dir, new, flags);
  else
@@ -5424,8 +5518,11 @@ static int dtfs_fsync(struct file *file, loff_t start, loff_t end, int datasync)
   * cache and drain to the server asynchronously (dirty-age worker); only
   * cache-budget pressure waits on the server.  Power loss may drop recent
   * writes by design (user directive). */
- if (dtfs_cache_first(sbi))
+ if (dtfs_cache_first(sbi)) {
+  dtfs_mtime_flush(inode, false);
   return 0;
+ }
+ dtfs_mtime_flush(inode, false);
  /* G11 W2: the disk staging area must never weaken the durable barrier.
   * Upload the inode's staged bytes first (they predate every dirty page),
   * then the ordinary writeback; both must reach the server before the
@@ -5901,9 +5998,18 @@ static int dtfs_pc_write(struct inode *inode, const void *buf, loff_t off,
   u32 n = (u32)min_t(loff_t, PAGE_SIZE - page_off, off + len - pos);
   struct page *page = grab_cache_page_write_begin(mapping, idx);
   void *addr;
+  int rret;
 
   if (!page)
    return -ENOMEM;
+  if (!PagePrivate(page)) {
+   rret = dtfs_page_try_reserve(page);
+   if (rret < 0) {
+    unlock_page(page);
+    put_page(page);
+    return rret;
+   }
+  }
   addr = kmap_local_page(page);
   if (buf)
    memcpy((char *)addr + page_off, (const char *)buf + (pos - off), n);
@@ -6427,14 +6533,36 @@ static int dtfs_iterate(struct file *file, struct dir_context *ctx)
   mutex_unlock(&ldi->dir_snap_lock);
   return 0;
  }
- slot = dtfs_begin(inode->i_sb);
- if (IS_ERR(slot))
-  return PTR_ERR(slot);
- ret = dtfs_exchange(DTFS_SB(inode->i_sb), slot,
-                      ck ? DTFS_READDIR_COOKIE : DTFS_READDIR,
-                      inode->i_ino, 0, ctx->pos - 2, DTFS_MAX_PAYLOAD, 0, 0, &len);
- if (ret)
-  goto out;
+ {
+  struct dtfs_sb *sbi = DTFS_SB(inode->i_sb);
+  unsigned long deadline = jiffies + DTFS_TIMEOUT;
+  unsigned int attempt = 0, max_attempts = max_t(unsigned int, 4U, sbi->slots_count + 2U);
+
+  for (;;) {
+   slot = dtfs_begin_op(inode->i_sb, ck ? DTFS_READDIR_COOKIE : DTFS_READDIR, deadline);
+   if (IS_ERR(slot)) {
+    ret = PTR_ERR(slot);
+    if ((dtfs_transport_retryable(ret) || ret == -EAGAIN) &&
+        ++attempt < max_attempts && time_before(jiffies, deadline)) {
+     atomic64_inc(&sbi->ev_reconnect_retries);
+     continue;
+    }
+    return ret;
+   }
+   ret = dtfs_exchange(sbi, slot,
+                        ck ? DTFS_READDIR_COOKIE : DTFS_READDIR,
+                        inode->i_ino, 0, ctx->pos - 2, DTFS_MAX_PAYLOAD, 0, 0, &len);
+   if (!ret)
+    break;
+   dtfs_slot_put(sbi, slot);
+   if (dtfs_transport_retryable(ret) && ++attempt < max_attempts &&
+       time_before(jiffies, deadline)) {
+    atomic64_inc(&sbi->ev_reconnect_retries);
+    continue;
+   }
+   return ret;
+  }
+ }
  if (len < 4) {
   ret = -EPROTO;
   goto out;
@@ -6494,9 +6622,16 @@ out:
  * utimensat/setattr still reaches the server through dtfs_setattr. */
 static int dtfs_update_time(struct inode *inode,int flags)
 {
+ struct dtfs_inode *di = DTFS_I(inode);
  struct timespec64 now = current_time(inode);
  if(flags&S_ATIME)inode_set_atime_to_ts(inode,now);
- if(flags&S_MTIME)inode_set_mtime_to_ts(inode,now);
+ if(flags&S_MTIME){
+  spin_lock(&di->mtime_lock);
+  inode_set_mtime_to_ts(inode,now);
+  di->mtime_gen++;
+  di->mtime_dirty = true;
+  spin_unlock(&di->mtime_lock);
+ }
  if(flags&S_CTIME)inode_set_ctime_to_ts(inode,now);
  if(flags&S_VERSION)inode_inc_iversion(inode);
  return 0;
@@ -6930,10 +7065,13 @@ static void dtfs_attr_sync_fill(struct dtfs_attr_sync_req *req, struct inode *in
  * queue order is the send order.  A full queue or a failed allocation means
  * the server has stalled; the change stays local and is counted
  * (attr_sync_err) rather than blocking the caller or breaking the order. */
-static void dtfs_attr_sync_enqueue(struct dtfs_sb *sbi, struct inode *inode,
-                                   const struct iattr *attr)
+static void dtfs_attr_sync_enqueue_guarded(struct dtfs_sb *sbi,
+                                           struct inode *inode,
+                                           const struct iattr *attr,
+                                           bool check_gen, u64 snap_gen)
 {
  struct dtfs_attr_sync_req *req;
+ struct dtfs_inode *di = DTFS_I(inode);
  if (!sbi->attr_sync_initialized || READ_ONCE(sbi->stopping) ||
      READ_ONCE(sbi->attr_sync_stop))
   return;
@@ -6944,6 +7082,14 @@ static void dtfs_attr_sync_enqueue(struct dtfs_sb *sbi, struct inode *inode,
  }
  dtfs_attr_sync_fill(req, inode, attr);
  spin_lock(&sbi->attr_sync_lock);
+ if (check_gen && READ_ONCE(di->mtime_gen) != snap_gen) {
+  req->valid &= ~32U;
+  if (!req->valid) {
+   spin_unlock(&sbi->attr_sync_lock);
+   kfree(req);
+   return;
+  }
+ }
  if (atomic_read(&sbi->attr_sync_queued) >= DTFS_ATTR_SYNC_MAX) {
   spin_unlock(&sbi->attr_sync_lock);
   kfree(req);
@@ -6955,6 +7101,11 @@ static void dtfs_attr_sync_enqueue(struct dtfs_sb *sbi, struct inode *inode,
  spin_unlock(&sbi->attr_sync_lock);
  queue_delayed_work(system_unbound_wq, &sbi->attr_sync_work,
                     DTFS_ATTR_SYNC_DELAY);
+}
+static void dtfs_attr_sync_enqueue(struct dtfs_sb *sbi, struct inode *inode,
+                                   const struct iattr *attr)
+{
+ dtfs_attr_sync_enqueue_guarded(sbi, inode, attr, false, 0);
 }
 static int dtfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct iattr *attr)
 {
@@ -6985,6 +7136,22 @@ static int dtfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct i
       dtfs_journal_ok(DTFS_SB(inode->i_sb))) &&
      !(attr->ia_valid & ATTR_SIZE)) {
   struct dtfs_sb *sbi = DTFS_SB(inode->i_sb);
+  struct dtfs_inode *di = DTFS_I(inode);
+  u64 snap_gen = 0;
+
+  /* Backward-compat fallback for pre-0.1.5 servers lacking DTFS_CAP_WRITE_MTIME:
+   * drain any dirty/staged data before queueing an explicit mtime change so a
+   * later delayed WRITE cannot overwrite it with server now_ns(). */
+  if ((attr->ia_valid & ATTR_MTIME) && !dtfs_write_mtime_cap(sbi) &&
+      (mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) ||
+       mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK) ||
+       dtfs_stage_inode_active(inode))) {
+   int dret = dtfs_stage_sync_inode(inode, 0, LLONG_MAX, 0);
+   if (!dret)
+    dret = filemap_write_and_wait(inode->i_mapping);
+   if (dret)
+    return dret;
+  }
   if (attr->ia_valid & ATTR_MODE)
    inode->i_mode = (inode->i_mode & S_IFMT) | (attr->ia_mode & 07777);
   if (attr->ia_valid & ATTR_UID)
@@ -6993,8 +7160,13 @@ static int dtfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct i
    i_gid_write(inode, from_kgid(&init_user_ns, attr->ia_gid));
   if (attr->ia_valid & ATTR_ATIME)
    inode_set_atime_to_ts(inode, attr->ia_atime);
-  if (attr->ia_valid & ATTR_MTIME)
+  if (attr->ia_valid & ATTR_MTIME) {
+   spin_lock(&di->mtime_lock);
    inode_set_mtime_to_ts(inode, attr->ia_mtime);
+   snap_gen = ++di->mtime_gen;
+   di->mtime_dirty = false;
+   spin_unlock(&di->mtime_lock);
+  }
   inode_set_ctime_to_ts(inode, current_time(inode));
   atomic64_inc(&sbi->ev_setattr_local);
   if (dtfs_journal_ok(sbi)) {
@@ -7002,7 +7174,7 @@ static int dtfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct i
    struct dtfs_setattr jwire = {0};
    u8 jb[8 + sizeof(jwire) + 4];
    u32 jvalid = 0;
-   u64 jseq;
+   u64 jseq = 0;
    int jret;
 
    if (attr->ia_valid & ATTR_MODE) {
@@ -7029,11 +7201,20 @@ static int dtfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct i
    put_unaligned_be64(inode->i_ino, jb);
    memcpy(jb + 8, &jwire, sizeof(jwire));
    put_unaligned_be32(0, jb + 8 + sizeof(jwire));
-   jret = dtfs_journal_append(sbi, DTFS_J_SETATTR, jb, sizeof(jb), &jseq);
+   if (attr->ia_valid & ATTR_MTIME)
+    jret = dtfs_journal_append_mtime(sbi, inode, snap_gen, false,
+                                     jb, sizeof(jb), &jseq);
+   else
+    jret = dtfs_journal_append(sbi, DTFS_J_SETATTR, jb, sizeof(jb), &jseq);
    if (jret)
     return jret;
+   if (jseq) {
+    WRITE_ONCE(di->attr_seq, jseq);
+    dtfs_journal_note_setattr(sbi, jseq);
+   }
   } else {
-   dtfs_attr_sync_enqueue(sbi, inode, attr);
+   dtfs_attr_sync_enqueue_guarded(sbi, inode, attr,
+                                  !!(attr->ia_valid & ATTR_MTIME), snap_gen);
   }
   return 0;
  }
@@ -7093,7 +7274,11 @@ static int dtfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct i
     jwire.atime_ns = cpu_to_be64(timespec64_to_ns(&attr->ia_atime));
    }
    if (attr->ia_valid & ATTR_MTIME) {
+    spin_lock(&DTFS_I(inode)->mtime_lock);
     inode_set_mtime_to_ts(inode, attr->ia_mtime);
+    DTFS_I(inode)->mtime_gen++;
+    DTFS_I(inode)->mtime_dirty = false;
+    spin_unlock(&DTFS_I(inode)->mtime_lock);
     jvalid |= 32;
     jwire.mtime_ns = cpu_to_be64(timespec64_to_ns(&attr->ia_mtime));
    }
@@ -7107,11 +7292,15 @@ static int dtfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct i
    jret = dtfs_journal_append(sbi, DTFS_J_SETATTR, jb, sizeof(jb), &jseq);
    if (jret)
     ret = jret;
-   else if (jseq > READ_ONCE(DTFS_I(inode)->create_seq))
-    /* Order against writeback: a WRITE frame for this inode must not
-     * reach the server before the truncate, or the applied shrink would
-     * erase data already flushed by the new writes. */
-    WRITE_ONCE(DTFS_I(inode)->create_seq, jseq);
+   else {
+    WRITE_ONCE(DTFS_I(inode)->attr_seq, jseq);
+    dtfs_journal_note_setattr(sbi, jseq);
+    if (jseq > READ_ONCE(DTFS_I(inode)->create_seq))
+     /* Order against writeback: a WRITE frame for this inode must not
+      * reach the server before the truncate, or the applied shrink would
+      * erase data already flushed by the new writes. */
+     WRITE_ONCE(DTFS_I(inode)->create_seq, jseq);
+   }
   }
   up_write(&inode->i_mapping->invalidate_lock);
   if (!ret)
@@ -7137,7 +7326,19 @@ static int dtfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct i
  wire.valid = cpu_to_be32(valid);
  if((valid&8) && (attr->ia_valid&ATTR_OPEN))rpc_flags|=2;
  down_write(&inode->i_mapping->invalidate_lock);
- ret = ((valid&8) && attr->ia_size==0)?0:filemap_write_and_wait(inode->i_mapping);
+ if ((valid & 8) && attr->ia_size == 0) {
+  ret = 0;
+ } else {
+  ret = dtfs_stage_sync_inode(inode, 0, LLONG_MAX, 0);
+  if (!ret)
+   ret = filemap_write_and_wait(inode->i_mapping);
+ }
+ if (!ret && (attr->ia_valid & ATTR_MTIME)) {
+  spin_lock(&DTFS_I(inode)->mtime_lock);
+  DTFS_I(inode)->mtime_gen++;
+  DTFS_I(inode)->mtime_dirty = false;
+  spin_unlock(&DTFS_I(inode)->mtime_lock);
+ }
  mutex_lock(&DTFS_I(inode)->wb_lock);
  if (!ret) {
   atomic64_inc(&DTFS_SB(inode->i_sb)->ev_setattr_rpc);
@@ -7754,6 +7955,10 @@ static void dtfs_read_store(struct dtfs_read_req *req, const void *data, size_t 
   if (inode && req->offset + length < i_size_read(inode)) {
    struct dtfs_sb *sbi = DTFS_SB(inode->i_sb);
    struct dtfs_inode *di = DTFS_I(inode);
+   bool lagging = di->dirty_listed ||
+    mapping_tagged(mapping, PAGECACHE_TAG_DIRTY) ||
+    mapping_tagged(mapping, PAGECACHE_TAG_WRITEBACK) ||
+    dtfs_stage_inode_active(inode);
    atomic64_inc(&sbi->ev_read_short_in_size);
    pr_warn_ratelimited("dtfs: SHORT READ comm=%s pid=%d ino=%lu off=%llu len=%zu size=%u i_size=%lld nlink=%u icount=%d listed=%d dirty=%d wb=%d fh=%llu\n",
                        current->comm, current->pid, inode->i_ino,
@@ -7763,6 +7968,13 @@ static void dtfs_read_store(struct dtfs_read_req *req, const void *data, size_t 
                        mapping_tagged(mapping, PAGECACHE_TAG_DIRTY) ? 1 : 0,
                        mapping_tagged(mapping, PAGECACHE_TAG_WRITEBACK) ? 1 : 0,
                        (unsigned long long)req->fh);
+   if (lagging) {
+    /* Never cache fabricated NUL bytes as PageUptodate while writeback or
+     * staging is still catching up; leave !PageUptodate and retry cleanly. */
+    req->length = 0;
+    req->result = -EAGAIN;
+    return;
+   }
   }
  }
  if (req->buffer) {
@@ -7887,6 +8099,7 @@ static int dtfs_read_chunk(struct dtfs_sb *sbi, struct dtfs_read_req **reqs,
  unsigned long deadline;
  size_t total = 0, len = 0, at, pos;
  unsigned int i, attempt = 0;
+ unsigned int max_attempts = max_t(unsigned int, 4U, sbi->slots_count + 2U);
  int ret;
  for (i = 0; i < count; i++)
   total += reqs[i]->size;
@@ -7898,6 +8111,11 @@ retry:
                       deadline);
  if (IS_ERR(slot)) {
   ret = PTR_ERR(slot);
+  if ((dtfs_transport_retryable(ret) || ret == -EAGAIN) &&
+      ++attempt < max_attempts && time_before(jiffies, deadline)) {
+   atomic64_inc(&sbi->ev_reconnect_retries);
+   goto retry;
+  }
   dtfs_read_plane_fault(sbi, ret);
   return ret;
  }
@@ -7918,7 +8136,7 @@ retry:
   /* B12: a transport failure drops the socket in dtfs_exchange(); the
    * reacquired slot reconnects, and a READ frame is idempotent, so resend
    * it transparently instead of failing the fault with ECONNRESET. */
-  if (ret && dtfs_transport_retryable(ret) && ++attempt < 4 &&
+  if (ret && dtfs_transport_retryable(ret) && ++attempt < max_attempts &&
       time_before(jiffies, deadline)) {
    atomic64_inc(&sbi->ev_reconnect_retries);
    goto retry;
@@ -7970,7 +8188,7 @@ retry:
   }
  }
  dtfs_slot_put(sbi, slot);
- if (ret && dtfs_transport_retryable(ret) && ++attempt < 4 &&
+ if (ret && dtfs_transport_retryable(ret) && ++attempt < max_attempts &&
      time_before(jiffies, deadline)) {
   atomic64_inc(&sbi->ev_reconnect_retries);
   goto retry;
@@ -8312,7 +8530,15 @@ static void dtfs_read_retry_handle(struct dtfs_sb *sbi,
 reread:
    slot = dtfs_begin_op(sbi->sb, DTFS_READ, rdeadline);
    if (IS_ERR(slot)) {
-    req->result = PTR_ERR(slot);
+    ret = PTR_ERR(slot);
+    if (!READ_ONCE(req->abandoned) &&
+        (dtfs_transport_retryable(ret) || ret == -EAGAIN) &&
+        ++rattempt < max_t(unsigned int, 4U, sbi->slots_count + 2U) &&
+        time_before(jiffies, rdeadline)) {
+     atomic64_inc(&sbi->ev_reconnect_retries);
+     goto reread;
+    }
+    req->result = ret;
     dtfs_read_plane_fault(sbi, req->result);
     atomic64_inc(&sbi->ev_read_handle_retry_err);
     break;
@@ -8324,10 +8550,12 @@ reread:
    if (!ret && len > req->size)
     ret = -EPROTO;
    if (!ret && !READ_ONCE(req->abandoned)) {
-    dtfs_read_store(req, slot->buffer, len);
     req->result = 0;
-    req->length = len;
-    atomic64_inc(&sbi->ev_read_handle_retries);
+    dtfs_read_store(req, slot->buffer, len);
+    if (!req->result) {
+     req->length = len;
+     atomic64_inc(&sbi->ev_read_handle_retries);
+    }
    } else if (ret) {
     req->result = ret;
    }
@@ -8351,7 +8579,8 @@ reread:
     * makes the resend safe; a reset before the server saw the frame costs
     * nothing, and a lost reply is harmless for a READ. */
    if (!READ_ONCE(req->abandoned) && dtfs_transport_retryable(ret) &&
-       ++rattempt < 4 && time_before(jiffies, rdeadline)) {
+       ++rattempt < max_t(unsigned int, 4U, sbi->slots_count + 2U) &&
+       time_before(jiffies, rdeadline)) {
     atomic64_inc(&sbi->ev_reconnect_retries);
     goto reread;
    }
@@ -8659,6 +8888,124 @@ static int dtfs_journal_append(struct dtfs_sb *sbi, u32 type, const void *body,
  return 0;
 }
 
+/* 0.1.5: total-ordered J_SETATTR append for mtime changes.  Under journal_lock,
+ * verifies di->mtime_gen == snap_gen before linking so an earlier write/utimes
+ * can never be ordered after a newer mtime update. */
+static int dtfs_journal_append_mtime(struct dtfs_sb *sbi, struct inode *inode,
+                                     u64 snap_gen, bool nowait,
+                                     const void *body, u32 blen, u64 *seq_out)
+{
+ struct dtfs_inode *di = DTFS_I(inode);
+ struct dtfs_journal_rec *rec;
+
+ *seq_out = 0;
+ rec = kvmalloc(sizeof(*rec) + blen, GFP_NOFS | __GFP_NOWARN);
+ if (!rec)
+  return -ENOMEM;
+ rec->type = DTFS_J_SETATTR;
+ rec->body_len = blen;
+ memcpy(rec->body, body, blen);
+ if (!nowait && !(current->flags & PF_MEMALLOC) &&
+     atomic64_read(&sbi->journal_bytes) > dtfs_journal_watermark()) {
+  atomic64_inc(&sbi->ev_journal_waits);
+  if (wait_event_interruptible(sbi->journal_space,
+                               atomic64_read(&sbi->journal_bytes) <=
+                               dtfs_journal_watermark() ||
+                               READ_ONCE(sbi->stopping))) {
+   kvfree(rec);
+   return -ERESTARTSYS;
+  }
+ }
+ spin_lock(&sbi->journal_lock);
+ if (READ_ONCE(sbi->stopping) || !sbi->journal_initialized) {
+  spin_unlock(&sbi->journal_lock);
+  kvfree(rec);
+  return -ESHUTDOWN;
+ }
+ if (READ_ONCE(di->mtime_gen) != snap_gen) {
+  /* A newer mtime update already bumped mtime_gen: strip valid bit 32
+   * (MTIME), or drop the record completely if it was mtime-only. */
+  if (blen >= 8 + sizeof(struct dtfs_setattr)) {
+   u32 v = get_unaligned_be32(rec->body + 8);
+   v &= ~32U;
+   if (!v) {
+    spin_unlock(&sbi->journal_lock);
+    kvfree(rec);
+    return 0;
+   }
+   put_unaligned_be32(v, rec->body + 8);
+  }
+ }
+ rec->seq = 0;
+ rec->epoch = READ_ONCE(sbi->claim_epoch);
+ list_add_tail(&rec->node, &sbi->journal_queue);
+ atomic64_inc(&sbi->journal_enq);
+ atomic64_add(8 + blen, &sbi->journal_bytes);
+ rec->seq = atomic64_read(&sbi->journal_enq);
+ spin_unlock(&sbi->journal_lock);
+ schedule_delayed_work(&sbi->journal_work,
+                       READ_ONCE(dtfs_journal_batch_ms) ?
+                       msecs_to_jiffies(min_t(uint,
+                        READ_ONCE(dtfs_journal_batch_ms), 50U)) : 0);
+ *seq_out = rec->seq;
+ return 0;
+}
+
+static void dtfs_mtime_flush(struct inode *inode, bool nowait)
+{
+ struct dtfs_sb *sbi = DTFS_SB(inode->i_sb);
+ struct dtfs_inode *di = DTFS_I(inode);
+ struct timespec64 snap_ts;
+ u64 snap_gen;
+
+ if (!dtfs_write_mtime_cap(sbi) ||
+     !(dtfs_journal_ok(sbi) || (dtfs_local_dir_fastpath(sbi) && sbi->fsync_memory)))
+  return;
+ if (!READ_ONCE(di->mtime_dirty))
+  return;
+ spin_lock(&di->mtime_lock);
+ if (!di->mtime_dirty) {
+  spin_unlock(&di->mtime_lock);
+  return;
+ }
+ snap_gen = di->mtime_gen;
+ snap_ts = inode_get_mtime(inode);
+ di->mtime_dirty = false;
+ spin_unlock(&di->mtime_lock);
+
+ if (dtfs_journal_ok(sbi)) {
+  struct dtfs_setattr jwire = {0};
+  u8 jb[8 + sizeof(jwire) + 4];
+  u64 jseq = 0;
+  int jret;
+
+  jwire.valid = cpu_to_be32(32);
+  jwire.mtime_ns = cpu_to_be64(timespec64_to_ns(&snap_ts));
+  put_unaligned_be64(inode->i_ino, jb);
+  memcpy(jb + 8, &jwire, sizeof(jwire));
+  put_unaligned_be32(0, jb + 8 + sizeof(jwire));
+  jret = dtfs_journal_append_mtime(sbi, inode, snap_gen, nowait,
+                                   jb, sizeof(jb), &jseq);
+  if (jret) {
+   spin_lock(&di->mtime_lock);
+   if (di->mtime_gen == snap_gen)
+    di->mtime_dirty = true;
+   spin_unlock(&di->mtime_lock);
+   return;
+  }
+  if (jseq) {
+   WRITE_ONCE(di->attr_seq, jseq);
+   dtfs_journal_note_setattr(sbi, jseq);
+  }
+ } else {
+  struct iattr ia = {
+   .ia_valid = ATTR_MTIME,
+   .ia_mtime = snap_ts,
+  };
+  dtfs_attr_sync_enqueue_guarded(sbi, inode, &ia, true, snap_gen);
+ }
+}
+
 static bool dtfs_journal_disconnect_err(int err)
 {
  return dtfs_transport_retryable(err) || err == -ESHUTDOWN;
@@ -8842,11 +9189,17 @@ static void dtfs_journal_work(struct work_struct *work)
   if (n == max_items ||
       total + DTFS_JOURNAL_REC_HDR + rec->body_len > DTFS_JOURNAL_MAX_BYTES)
    break;
+  if (n > 0 && sbi->journal_inflight_seq &&
+      batch[0]->seq == sbi->journal_inflight_seq &&
+      n >= sbi->journal_inflight_count)
+   break;
   batch[n++] = rec;
   total += DTFS_JOURNAL_REC_HDR + rec->body_len;
  }
  spin_unlock(&sbi->journal_lock);
  if (dropped) {
+  sbi->journal_inflight_seq = 0;
+  sbi->journal_inflight_count = 0;
   u64 applied;
 
   atomic64_sub(stale_bytes, &sbi->journal_bytes);
@@ -8877,11 +9230,23 @@ static void dtfs_journal_work(struct work_struct *work)
    * under a superseded claim before the records reach its namespace. */
   u64 frame_epoch = READ_ONCE(batch[0]->epoch);
   u64 base_seq = READ_ONCE(batch[0]->seq);
+  unsigned int jattempt = 0;
   bool v2;
 
+  /* Pin this in-flight batch width until it advances so a lost-reply retry
+   * never grows past the server's journal_next_seq watermark. */
+  sbi->journal_inflight_seq = base_seq;
+  sbi->journal_inflight_count = n;
+journal_retry:
   slot = dtfs_begin(sbi->sb);
   if (IS_ERR(slot)) {
-   dtfs_journal_note_fail(sbi, PTR_ERR(slot));
+   ret = PTR_ERR(slot);
+   if ((dtfs_transport_retryable(ret) || ret == -EAGAIN) && ++jattempt < 3 &&
+       !READ_ONCE(sbi->stopping) && !READ_ONCE(sbi->umounting)) {
+    atomic64_inc(&sbi->ev_reconnect_retries);
+    goto journal_retry;
+   }
+   dtfs_journal_note_fail(sbi, ret);
    schedule_delayed_work(&sbi->journal_work, msecs_to_jiffies(100));
    kvfree(heap);
    return;
@@ -8914,9 +9279,17 @@ static void dtfs_journal_work(struct work_struct *work)
            batch[i]->body_len);
     at += DTFS_JOURNAL_REC_HDR + batch[i]->body_len;
    }
+   slot->replied = false;
    ret = dtfs_exchange(sbi, slot, DTFS_JOURNAL, 0,
                        v2 ? frame_epoch : 0, v2 ? base_seq : 0, 0,
                        v2 ? DTFS_JOURNAL_FLAG_HAS_SEQ : 0, at, &len);
+  }
+  if (ret && !slot->replied && dtfs_transport_retryable(ret) &&
+      READ_ONCE(sbi->claim_epoch) == frame_epoch && ++jattempt < 3 &&
+      !READ_ONCE(sbi->stopping) && !READ_ONCE(sbi->umounting)) {
+   dtfs_slot_put(sbi, slot);
+   atomic64_inc(&sbi->ev_reconnect_retries);
+   goto journal_retry;
   }
   if (ret == -ESTALE || (v2 && (ret == -EPROTO || ret == -EACCES))) {
    /* Frame-generation fence: the server refused the whole frame because
@@ -9080,6 +9453,8 @@ release_done:
   }
  }
  if (done) {
+  sbi->journal_inflight_seq = 0;
+  sbi->journal_inflight_count = 0;
   dtfs_journal_note_ok(sbi);
   atomic64_set(&sbi->journal_applied, last_seq);
   if ((s64)last_seq >= atomic64_read(&sbi->journal_enq))
@@ -9101,15 +9476,36 @@ release_done:
 }
 
 /* ---- ino lease ---- */
+static void dtfs_ino_lease_invalidate(struct dtfs_sb *sbi, u64 collided_ino)
+{
+ mutex_lock(&sbi->ino_lease_lock);
+ dtfs_note_ino_seen(sbi, collided_ino);
+ atomic64_set(&sbi->ino_end, 0);
+ sbi->ino_lease_epoch = 0;
+ mutex_unlock(&sbi->ino_lease_lock);
+}
+
 static int dtfs_ino_alloc(struct dtfs_sb *sbi, u64 *ino)
 {
  struct dtfs_ino_lease lease;
  size_t len = 0;
  int ret = 0;
+ u64 cur_epoch = READ_ONCE(sbi->claim_epoch);
 
  mutex_lock(&sbi->ino_lease_lock);
- if (atomic64_read(&sbi->ino_next) >= atomic64_read(&sbi->ino_end)) {
-  ret = dtfs_rpc(sbi->sb, DTFS_INO_LEASE, 0, 0, 0, 0, 0, NULL, 0,
+ if (sbi->ino_lease_epoch != cur_epoch ||
+     atomic64_read(&sbi->ino_next) >= atomic64_read(&sbi->ino_end)) {
+  u64 min_base = max_t(u64,
+                       (u64)max_t(s64, atomic64_read(&sbi->ino_high_water), 0),
+                       (u64)max_t(s64, atomic64_read(&sbi->ino_end), 0));
+  u64 base;
+  u32 count;
+
+  /* Send our observed inode high-water floor in r.ino (backward-compatible
+   * with older servers that ignore r.ino): after an unclean server restart
+   * whose checkpoint rewound tree.next_ino, the server advances past every
+   * inode still resident in this client's icache. */
+  ret = dtfs_rpc(sbi->sb, DTFS_INO_LEASE, min_base, 0, 0, 0, 0, NULL, 0,
                  &lease, sizeof(lease), &len);
   if (!ret && len != sizeof(lease))
    ret = -EPROTO;
@@ -9119,12 +9515,17 @@ static int dtfs_ino_alloc(struct dtfs_sb *sbi, u64 *ino)
    mutex_unlock(&sbi->ino_lease_lock);
    return ret;
   }
-  atomic64_set(&sbi->ino_next, be64_to_cpu(lease.base));
-  atomic64_set(&sbi->ino_end,
-               be64_to_cpu(lease.base) + be32_to_cpu(lease.count));
+  base = be64_to_cpu(lease.base);
+  count = be32_to_cpu(lease.count);
+  sbi->ino_lease_epoch = READ_ONCE(sbi->claim_epoch);
+  atomic64_set(&sbi->ino_next, (s64)base);
+  atomic64_set(&sbi->ino_end, (s64)(base + count));
+  if (count)
+   dtfs_note_ino_seen(sbi, base + count - 1);
   atomic64_inc(&sbi->ev_ino_leases);
  }
- *ino = atomic64_fetch_add(1, &sbi->ino_next);
+ *ino = (u64)atomic64_fetch_add(1, &sbi->ino_next);
+ dtfs_note_ino_seen(sbi, *ino);
  mutex_unlock(&sbi->ino_lease_lock);
  return ret;
 }
@@ -9248,9 +9649,12 @@ static void dtfs_dir_remove_locked(struct dtfs_inode *di, struct dtfs_dir_ent *e
  * Expiry only forces a rebuild from the server; it never fabricates
  * negative results. */
 #define DTFS_COMPAT_DIR_SNAP_TTL_MS 2000U
-static bool dtfs_dir_snap_fresh(struct dtfs_inode *di, bool exclusive)
+static bool dtfs_dir_snap_fresh(struct dtfs_sb *sbi, struct dtfs_inode *di,
+                                bool exclusive)
 {
  if (!READ_ONCE(di->dir_snapped))
+  return false;
+ if (READ_ONCE(di->dir_snap_epoch) != READ_ONCE(sbi->claim_epoch))
   return false;
  if (exclusive)
   return true;
@@ -9265,15 +9669,15 @@ static int dtfs_dir_ensure_snapshot(struct inode *dir)
  bool exclusive = READ_ONCE(sbi->claim_exclusive);
  int ret;
 
- if (dtfs_dir_snap_fresh(di, exclusive))
+ if (dtfs_dir_snap_fresh(sbi, di, exclusive))
   return 0;
  mutex_lock(&di->dir_snap_lock);
- if (dtfs_dir_snap_fresh(di, exclusive)) {
+ if (dtfs_dir_snap_fresh(sbi, di, exclusive)) {
   mutex_unlock(&di->dir_snap_lock);
   return 0;
  }
- if (READ_ONCE(di->dir_snapped) && !exclusive) {
-  /* TTL expired: drop the stale view and rebuild below. */
+ if (!dtfs_dir_snap_fresh(sbi, di, exclusive)) {
+  /* Drop any expired, stale-epoch, or partial view before rebuilding. */
   struct dtfs_dir_ent *ent, *tmp;
 
   list_for_each_entry_safe(ent, tmp, &di->dir_entries, node)
@@ -9293,25 +9697,43 @@ static int dtfs_dir_ensure_snapshot(struct inode *dir)
  }
  {
   u64 cookie = 0;
+  unsigned int max_attempts = max_t(unsigned int, 4U, sbi->slots_count + 2U);
 
   for (;;) {
    struct dtfs_slot *slot;
+   unsigned long deadline = jiffies + DTFS_TIMEOUT;
+   unsigned int attempt = 0;
    size_t len = 0;
    u32 count, i, at;
 
-   slot = dtfs_begin(dir->i_sb);
-   if (IS_ERR(slot)) {
-    ret = PTR_ERR(slot);
-    break;
-   }
-   ret = dtfs_exchange(sbi, slot, DTFS_READDIR_COOKIE, dir->i_ino, 0,
-                       cookie, DTFS_MAX_PAYLOAD, 0, 0, &len);
-   if (ret || len < 4) {
-    if (!ret)
+   for (;;) {
+    slot = dtfs_begin_op(dir->i_sb, DTFS_READDIR_COOKIE, deadline);
+    if (IS_ERR(slot)) {
+     ret = PTR_ERR(slot);
+     if ((dtfs_transport_retryable(ret) || ret == -EAGAIN) &&
+         ++attempt < max_attempts && time_before(jiffies, deadline)) {
+      atomic64_inc(&sbi->ev_reconnect_retries);
+      continue;
+     }
+     break;
+    }
+    ret = dtfs_exchange(sbi, slot, DTFS_READDIR_COOKIE, dir->i_ino, 0,
+                        cookie, DTFS_MAX_PAYLOAD, 0, 0, &len);
+    if (!ret && len < 4)
      ret = -EPROTO;
+    if (!ret)
+     break;
     dtfs_slot_put(sbi, slot);
+    slot = NULL;
+    if (dtfs_transport_retryable(ret) && ++attempt < max_attempts &&
+        time_before(jiffies, deadline)) {
+     atomic64_inc(&sbi->ev_reconnect_retries);
+     continue;
+    }
     break;
    }
+   if (ret || !slot)
+    break;
    count = get_unaligned_be32(slot->buffer);
    at = 4;
    for (i = 0; i < count; i++) {
@@ -9345,8 +9767,10 @@ static int dtfs_dir_ensure_snapshot(struct inode *dir)
   }
  }
  if (!ret) {
-  WRITE_ONCE(di->dir_snapped, true);
+  WRITE_ONCE(di->dir_snap_epoch, READ_ONCE(sbi->claim_epoch));
   WRITE_ONCE(di->dir_snap_jiffies, jiffies);
+  smp_wmb();
+  WRITE_ONCE(di->dir_snapped, true);
   atomic64_inc(&sbi->ev_snapshots);
  }
  mutex_unlock(&di->dir_snap_lock);
@@ -9400,10 +9824,16 @@ static struct dentry *dtfs_lookup_local(struct inode *dir, struct dentry *dentry
     /* H3 gate injection: behave exactly like a failed refresh RPC. */
     fret = -(int)READ_ONCE(dtfs_param_test_lookup_local_err);
    } else {
+    struct dtfs_sb *lsbi = DTFS_SB(dir->i_sb);
+    /* Ensure any queued J_SETATTR (including flushed mtime) has landed
+     * server-side before instantiating a cold inode from DTFS_GETATTR. */
+    if (atomic64_read(&lsbi->journal_applied) <
+        atomic64_read(&lsbi->journal_setattr_seq))
+     dtfs_journal_sync(lsbi);
     fret = dtfs_rpc(dir->i_sb, DTFS_GETATTR, ino, 0, 0, 0, 1, NULL, 0,
                     response, sizeof(response), &flen);
     if (fret == -ENOENT) {
-     dtfs_journal_sync(DTFS_SB(dir->i_sb));
+     dtfs_journal_sync(lsbi);
      flen = 0;
      fret = dtfs_rpc(dir->i_sb, DTFS_GETATTR, ino, 0, 0, 0, 1, NULL, 0,
                      response, sizeof(response), &flen);
@@ -9455,7 +9885,7 @@ static int dtfs_local_new(struct inode *dir, struct dentry *dentry,
  u32 uid = from_kuid(&init_user_ns, current_fsuid());
  u32 gid = from_kgid(&init_user_ns, current_fsgid());
  u32 hdr, blen;
- u64 ino, seq;
+ u64 ino = 0, seq;
  int ret;
 
  ret = dtfs_dir_ensure_snapshot(dir);
@@ -9467,9 +9897,6 @@ static int dtfs_local_new(struct inode *dir, struct dentry *dentry,
   return -EEXIST;
  }
  mutex_unlock(&ddi->dir_snap_lock);
- ret = dtfs_ino_alloc(sbi, &ino);
- if (ret)
-  return ret;
  body = kvmalloc(40 + NAME_MAX + PATH_MAX, GFP_NOFS | __GFP_NOWARN);
  if (!body)
   return -ENOMEM;
@@ -9480,7 +9907,6 @@ static int dtfs_local_new(struct inode *dir, struct dentry *dentry,
 
   ktime_get_real_ts64(&now);
   ns = timespec64_to_ns(&now);
-  stat.ino = cpu_to_be64(ino);
   stat.size = cpu_to_be64(kind == 3 ? tlen : 0);
   stat.atime_ns = cpu_to_be64(ns);
   stat.mtime_ns = cpu_to_be64(ns);
@@ -9490,6 +9916,35 @@ static int dtfs_local_new(struct inode *dir, struct dentry *dentry,
   stat.gid = cpu_to_be32(gid);
   stat.nlink = cpu_to_be32(kind == 2 ? 2 : 1);
   stat.kind = cpu_to_be32(kind);
+ }
+ /* Allocate a genuinely I_NEW inode BEFORE appending J_CREATE/J_SYMLINK so
+  * neither -ENOMEM nor a post-crash icache ino collision can orphan a server
+  * entry, alias an existing cached inode, or return -ESTALE to userspace. */
+ {
+  unsigned int attempt;
+
+  inode = ERR_PTR(-ESTALE);
+  for (attempt = 0; attempt < 4; attempt++) {
+   ret = dtfs_ino_alloc(sbi, &ino);
+   if (ret) {
+    kvfree(body);
+    return ret;
+   }
+   stat.ino = cpu_to_be64(ino);
+   inode = dtfs_iget_new(dir->i_sb, &stat);
+   if (!IS_ERR(inode))
+    break;
+   if (PTR_ERR(inode) != -EAGAIN) {
+    kvfree(body);
+    return PTR_ERR(inode);
+   }
+   atomic64_inc(&sbi->ev_ino_collisions);
+   dtfs_ino_lease_invalidate(sbi, ino);
+  }
+  if (IS_ERR(inode)) {
+   kvfree(body);
+   return PTR_ERR(inode);
+  }
  }
  if (kind == 3) {
   hdr = 40;
@@ -9519,12 +9974,12 @@ static int dtfs_local_new(struct inode *dir, struct dentry *dentry,
   ret = dtfs_journal_append(sbi, DTFS_J_CREATE, body, blen, &seq);
  }
  kvfree(body);
- if (ret)
+ if (ret) {
+  clear_nlink(inode);
+  iput(inode);
   return ret;
+ }
  atomic64_inc(&sbi->ev_local_creates);
- inode = dtfs_iget(dir->i_sb, &stat);
- if (IS_ERR(inode))
-  return PTR_ERR(inode);
  di = DTFS_I(inode);
  di->create_seq = seq;
  di->ino_local = true;
@@ -9535,8 +9990,10 @@ static int dtfs_local_new(struct inode *dir, struct dentry *dentry,
   /* A locally created directory starts empty on the server; mark its
    * snapshot authoritative immediately so child lookups/creates never
    * force a synchronous journal_sync + READDIR_COOKIE round trip. */
-  WRITE_ONCE(di->dir_snapped, true);
+  WRITE_ONCE(di->dir_snap_epoch, READ_ONCE(sbi->claim_epoch));
   WRITE_ONCE(di->dir_snap_jiffies, jiffies);
+  smp_wmb();
+  WRITE_ONCE(di->dir_snapped, true);
  }
  if (kind == 3) {
   di->local_target = kmalloc(tlen + 1, GFP_NOFS);
@@ -9626,6 +10083,10 @@ static int dtfs_local_unlink(struct inode *dir, struct dentry *dentry, bool rmdi
   if (atomic64_read(&sbi->journal_applied) >= seq)
    WRITE_ONCE(sbi->unlink_pending_since, 0);
  }
+ /* J_UNLINK is already committed to the journal and will drain on retry;
+  * remove the local dir entry and return 0 even if the optional sync wait hit
+  * a transient error, so VFS dcache and dir_entries never desynchronize into
+  * phantom EEXIST on a subsequent create. */
  mutex_lock(&ddi->dir_snap_lock);
  ent = dtfs_dir_find_locked(ddi, dentry->d_name.name, namelen);
  if (ent)
@@ -9644,7 +10105,7 @@ static int dtfs_local_unlink(struct inode *dir, struct dentry *dentry, bool rmdi
     dtfs_pin_inode(child);
   }
  }
- return sret;
+ return 0;
 }
 
 static void dtfs_lock_two_dirs(struct inode *a, struct inode *b)
@@ -9717,6 +10178,30 @@ static int dtfs_local_rename(struct inode *old_dir, struct dentry *old,
    return -EISDIR;
   }
  }
+ /* Pre-validate source/target entries under dir_snap_lock BEFORE appending
+  * J_RENAME so a rejected rename never leaks into the server journal. */
+ dtfs_lock_two_dirs(old_dir, new_dir);
+ oent = dtfs_dir_find_locked(odi, old->d_name.name, olen);
+ nent = dtfs_dir_find_locked(ndi, new->d_name.name, nlen);
+ if (!oent) {
+  dtfs_unlock_two_dirs(old_dir, new_dir);
+  return -ENOENT;
+ }
+ if ((flags & RENAME_NOREPLACE) && nent) {
+  dtfs_unlock_two_dirs(old_dir, new_dir);
+  return -EEXIST;
+ }
+ if ((flags & RENAME_EXCHANGE) && !nent) {
+  dtfs_unlock_two_dirs(old_dir, new_dir);
+  return -ENOENT;
+ }
+ if (!(flags & RENAME_EXCHANGE) && nent && !d_inode(new)) {
+  atomic64_inc(&sbi->ev_rename_target_absent);
+  pr_debug("dtfs: rename-over target dentry absent dir_ino=%lu name=%.*s flags=0x%x (no pin)\n",
+           new_dir->i_ino, (int)nlen, (const char *)new->d_name.name, flags);
+ }
+ dtfs_unlock_two_dirs(old_dir, new_dir);
+
  put_unaligned_be64(old_dir->i_ino, body);
  put_unaligned_be64(new_dir->i_ino, body + 8);
  /* Expected inos make a replayed frame a no-op: once the old name is gone
@@ -9985,37 +10470,56 @@ static void dtfs_lookup_work(struct work_struct *work)
   ret = dtfs_rate(sbi, false, total, &deadline, false);
   if (ret)
    goto fail;
-  slot = dtfs_begin_until(sbi->sb, deadline);
-  if (IS_ERR(slot)) {
-   ret = PTR_ERR(slot);
-   goto fail;
-  }
-  put_unaligned_be32(count, slot->buffer);
-  at = DTFS_BATCH_HEADER_BYTES;
-  pos = DTFS_BATCH_HEADER_BYTES + count * DTFS_LOOKUP_REC_BYTES;
-  for (i = 0; i < count; i++) {
-   put_unaligned_be64(reqs[i]->dir_ino, slot->buffer + at);
-   put_unaligned_be32(reqs[i]->len, slot->buffer + at + 8);
-   memcpy(slot->buffer + pos, reqs[i]->name, reqs[i]->len);
-   at += DTFS_LOOKUP_REC_BYTES;
-   pos += reqs[i]->len;
-  }
-  ret = dtfs_exchange(sbi, slot, DTFS_LOOKUP_BATCH, 0, 0, 0, 0, 0,
-                      total, &len);
-  if (!ret && len < (size_t)count * DTFS_LOOKUP_REPLY_BYTES)
-   ret = -EPROTO;
-  if (!ret) {
-   for (i = 0; i < count; i++) {
-    u32 error = get_unaligned_be32(slot->buffer +
-                                   i * DTFS_LOOKUP_REPLY_BYTES);
+  {
+   unsigned int lattempt = 0;
+   unsigned int lmax = max_t(unsigned int, 4U, sbi->slots_count + 2U);
 
-    if (!error)
-     memcpy(&reqs[i]->stat, slot->buffer +
-            i * DTFS_LOOKUP_REPLY_BYTES + 4, sizeof(reqs[i]->stat));
-    reqs[i]->result = error ? -(int)error : 0;
+   for (;;) {
+    len = 0;
+    slot = dtfs_begin_op(sbi->sb, DTFS_LOOKUP_BATCH, deadline);
+    if (IS_ERR(slot)) {
+     ret = PTR_ERR(slot);
+     if ((dtfs_transport_retryable(ret) || ret == -EAGAIN) &&
+         ++lattempt < lmax && time_before(jiffies, deadline)) {
+      atomic64_inc(&sbi->ev_reconnect_retries);
+      continue;
+     }
+     goto fail;
+    }
+    put_unaligned_be32(count, slot->buffer);
+    at = DTFS_BATCH_HEADER_BYTES;
+    pos = DTFS_BATCH_HEADER_BYTES + count * DTFS_LOOKUP_REC_BYTES;
+    for (i = 0; i < count; i++) {
+     put_unaligned_be64(reqs[i]->dir_ino, slot->buffer + at);
+     put_unaligned_be32(reqs[i]->len, slot->buffer + at + 8);
+     memcpy(slot->buffer + pos, reqs[i]->name, reqs[i]->len);
+     at += DTFS_LOOKUP_REC_BYTES;
+     pos += reqs[i]->len;
+    }
+    ret = dtfs_exchange(sbi, slot, DTFS_LOOKUP_BATCH, 0, 0, 0, 0, 0,
+                        total, &len);
+    if (!ret && len < (size_t)count * DTFS_LOOKUP_REPLY_BYTES)
+     ret = -EPROTO;
+    if (!ret) {
+     for (i = 0; i < count; i++) {
+      u32 error = get_unaligned_be32(slot->buffer +
+                                     i * DTFS_LOOKUP_REPLY_BYTES);
+
+      if (!error)
+       memcpy(&reqs[i]->stat, slot->buffer +
+              i * DTFS_LOOKUP_REPLY_BYTES + 4, sizeof(reqs[i]->stat));
+      reqs[i]->result = error ? -(int)error : 0;
+     }
+    }
+    dtfs_slot_put(sbi, slot);
+    if (ret && dtfs_transport_retryable(ret) && ++lattempt < lmax &&
+        time_before(jiffies, deadline)) {
+     atomic64_inc(&sbi->ev_reconnect_retries);
+     continue;
+    }
+    break;
    }
   }
-  dtfs_slot_put(sbi, slot);
   atomic64_add(count, &sbi->ev_lookup_requests);
   atomic64_inc(&sbi->ev_lookup_batches);
   for (i = 0; i < count; i++) {
@@ -10202,7 +10706,7 @@ static int dtfs_readpage(struct file *file, struct page *page)
   /* D3 bounded fallback: a STALLED drain cannot admit the page by waiting;
    * one forced reclaim, then a retryable -EBUSY (page stays !uptodate, the
    * next fault retries).  No 120 s sleep behind a dead drain. */
-  if (dtfs_drain_stalled()) {
+  if (dtfs_drain_stalled(sbi)) {
    if (!fast_reclaim_done) {
     fast_reclaim_done = true;
     dtfs_reclaim_clean(sbi->sb, true);
@@ -10508,37 +11012,48 @@ retry_reserve:
   /* No page lock may span the send: pages are freshly allocated and not
     * dirty; a racing writer is reconciled under trylock below. */
   for(i=0;i<count;i++)unlock_page(pages[i]);
-  slot=dtfs_begin_op(inode->i_sb,DTFS_READ,deadline);
-  if(IS_ERR(slot)){
-   ret=PTR_ERR(slot);
-   goto complete_unlocked;
-  }
-  fill_epoch=READ_ONCE(DTFS_SB(inode->i_sb)->claim_epoch); /* L2 */
-  /* A23/rcache generation: the window's bytes are valid for faults enqueued
-   * before the next content change of this inode. */
-  fill_wgen=atomic64_read(&DTFS_I(inode)->write_gen);
   {
+   struct dtfs_sb *rsbi = DTFS_SB(inode->i_sb);
+   unsigned int rattempt = 0;
+   unsigned int rmax = max_t(unsigned int, 4U, rsbi->slots_count + 2U);
    bool repaired = false;
    int oerr = 0;
 
+   slot = NULL;
    for (;;) {
-    dtfs_fh_track_inc(DTFS_SB(inode->i_sb), ra_fh); /* D5 */
-    atomic64_inc(&DTFS_SB(inode->i_sb)->ev_ra_read_frames);
-    ret=dtfs_exchange(DTFS_SB(inode->i_sb),slot,DTFS_READ,inode->i_ino,ra_fh,
-                      page_offset(pages[0]),count*PAGE_SIZE,read_flags,0,&len);
-    dtfs_fh_track_dec(DTFS_SB(inode->i_sb), ra_fh);
-    if (!ret)
-     dtfs_read_plane_ok(DTFS_SB(inode->i_sb)); /* READ reply: plane alive */
-    if (!ret || !dtfs_read_handle_error(ret) || repaired)
+    slot = dtfs_begin_op(inode->i_sb, DTFS_READ, deadline);
+    if (IS_ERR(slot)) {
+     ret = PTR_ERR(slot);
+     slot = NULL;
+     if ((dtfs_transport_retryable(ret) || ret == -EAGAIN) &&
+         ++rattempt < rmax && time_before(jiffies, deadline)) {
+      atomic64_inc(&rsbi->ev_reconnect_retries);
+      continue;
+     }
      break;
-    /* Lease lapse / dead pooled handle: repair the inode's cache once and
-     * redo this window.  A READ has no side effects, so the resend is
-     * safe; without the repair every window would fail and the faults
-     * would have to re-read the whole window one page at a time.  The
-     * retry takes a FRESH slot: an ESTALE reply drops the old socket
-     * inside dtfs_exchange, and a transport-failed slot must never be
-     * reused (the send path dereferences slot->socket). */
-    dtfs_slot_put(DTFS_SB(inode->i_sb), slot);
+    }
+    fill_epoch = READ_ONCE(rsbi->claim_epoch); /* L2 */
+    fill_wgen = atomic64_read(&DTFS_I(inode)->write_gen);
+    dtfs_fh_track_inc(rsbi, ra_fh); /* D5 */
+    atomic64_inc(&rsbi->ev_ra_read_frames);
+    ret = dtfs_exchange(rsbi, slot, DTFS_READ, inode->i_ino, ra_fh,
+                        page_offset(pages[0]), count * PAGE_SIZE, read_flags,
+                        0, &len);
+    dtfs_fh_track_dec(rsbi, ra_fh);
+    if (!ret)
+     dtfs_read_plane_ok(rsbi); /* READ reply: plane alive */
+    if (!ret)
+     break;
+    if (dtfs_transport_retryable(ret) && ++rattempt < rmax &&
+        time_before(jiffies, deadline)) {
+     dtfs_slot_put(rsbi, slot);
+     slot = NULL;
+     atomic64_inc(&rsbi->ev_reconnect_retries);
+     continue;
+    }
+    if (!dtfs_read_handle_error(ret) || repaired)
+     break;
+    dtfs_slot_put(rsbi, slot);
     slot = NULL;
     dtfs_read_fh_discard(inode, ra_fh);
     ra_fh = dtfs_read_fh_open(inode, &oerr, false);
@@ -10547,35 +11062,42 @@ retry_reserve:
      ret = oerr ? oerr : ret;
      break;
     }
-    slot = dtfs_begin_op(inode->i_sb, DTFS_READ, deadline);
-    if (IS_ERR(slot)) {
-     ret = PTR_ERR(slot);
-     slot = NULL;
-     break;
-    }
    }
   }
   if (!slot)
    goto complete_unlocked;
   if(!ret && len>count*PAGE_SIZE)ret=-EPROTO;
   if(!ret){
+   loff_t cur_size = i_size_read(inode);
+   bool lagging = DTFS_I(inode)->dirty_listed ||
+                  mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) ||
+                  mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK) ||
+                  dtfs_stage_inode_active(inode);
    for(i=0;i<count;i++){
+    loff_t p_off = page_offset(pages[i]);
+    size_t want_bytes = p_off < cur_size ?
+     (size_t)min_t(loff_t, PAGE_SIZE, cur_size - p_off) : 0;
     offset=i*PAGE_SIZE;bytes=offset<len?min_t(size_t,PAGE_SIZE,len-offset):0;
     if(!trylock_page(pages[i]))continue;      /* someone else owns it */
     if(!PageUptodate(pages[i])){
-     address=kmap(pages[i]);
-     /* B01 truncate-regrow: an authoritative-hole page reads as zeros even
-      * when it travelled in a window -- the server's bytes predate the
-      * not-yet-applied truncate and must never surface. */
-     if(dtfs_ext_authoritative_hole(inode,pages[i]->index))
+     if(dtfs_ext_authoritative_hole(inode,pages[i]->index)){
+      address=kmap(pages[i]);
       memset(address,0,PAGE_SIZE);
-     else{
+      kunmap(pages[i]);
+      flush_dcache_page(pages[i]);
+      SetPageUptodate(pages[i]);
+     } else if (bytes < want_bytes && lagging) {
+      /* Server lags async writeback/staging: leave !PageUptodate so fault
+       * path retries rather than caching fabricated NULs. */
+      atomic64_inc(&DTFS_SB(inode->i_sb)->ev_read_short_in_size);
+     } else {
+      address=kmap(pages[i]);
       if(bytes)memcpy(address,slot->buffer+offset,bytes);
       memset((char *)address+bytes,0,PAGE_SIZE-bytes);
+      kunmap(pages[i]);
+      flush_dcache_page(pages[i]);
+      SetPageUptodate(pages[i]);
      }
-     kunmap(pages[i]);
-     flush_dcache_page(pages[i]);
-     SetPageUptodate(pages[i]);
     }
     unlock_page(pages[i]);
    }
@@ -11133,9 +11655,28 @@ static int dtfs_submit_pages(struct inode *inode, struct page **pages,
    dtfs_fh_track_dec(sbi, fh);
    return PTR_ERR(slot);
   }
-  ret = dtfs_exchange_pages(sbi, slot, DTFS_WRITE, inode->i_ino, fh,
-                            ((u64)start) << PAGE_SHIFT, 0, 0, pages, count,
-                            bytes, &len);
+  {
+   u32 wflags = 0;
+   u64 wsize = 0;
+
+   if (dtfs_write_mtime_cap(sbi)) {
+    if (dtfs_journal_ok(sbi) ||
+        (dtfs_local_dir_fastpath(sbi) && sbi->fsync_memory)) {
+     wflags = DTFS_WRITE_FLAG_KEEP_MTIME;
+    } else {
+     struct timespec64 mts = inode_get_mtime(inode);
+     u64 mns = timespec64_to_ns(&mts);
+
+     if (mns) {
+      wflags = DTFS_WRITE_FLAG_SET_MTIME;
+      wsize = mns;
+     }
+    }
+   }
+   ret = dtfs_exchange_pages(sbi, slot, DTFS_WRITE, inode->i_ino, fh,
+                             ((u64)start) << PAGE_SHIFT, wsize, wflags, pages,
+                             count, bytes, &len);
+  }
   if (!ret && (len != sizeof(__be64) ||
                get_unaligned_be64(slot->buffer) != bytes))
    ret = -EPROTO;
@@ -11255,7 +11796,27 @@ static int dtfs_submit_batch_frame(struct inode *inode, struct dtfs_wb_ctx *ctx)
     copied += part;
    }
   }
-  ret = dtfs_exchange(sbi, slot, DTFS_WRITE_BATCH, inode->i_ino, fh, 0, 0, 0, at, &len);
+  {
+   u32 wflags = 0;
+   u64 wsize = 0;
+
+   if (dtfs_write_mtime_cap(sbi)) {
+    if (dtfs_journal_ok(sbi) ||
+        (dtfs_local_dir_fastpath(sbi) && sbi->fsync_memory)) {
+     wflags = DTFS_WRITE_FLAG_KEEP_MTIME;
+    } else {
+     struct timespec64 mts = inode_get_mtime(inode);
+     u64 mns = timespec64_to_ns(&mts);
+
+     if (mns) {
+      wflags = DTFS_WRITE_FLAG_SET_MTIME;
+      wsize = mns;
+     }
+    }
+   }
+   ret = dtfs_exchange(sbi, slot, DTFS_WRITE_BATCH, inode->i_ino, fh, 0,
+                       wsize, wflags, at, &len);
+  }
   if (!ret && len != (size_t)ctx->run_count * DTFS_BATCH_REPLY_BYTES)
    ret = -EPROTO;
   if (!ret) {
@@ -11931,7 +12492,7 @@ static void dtfs_rcache_fill_data(struct dtfs_sb *sbi, u64 ino, u64 offset,
 static void dtfs_rcache_fill(struct dtfs_sb *sbi, struct dtfs_read_req *req)
 {
  void *address;
- if (req->result || READ_ONCE(req->abandoned))
+ if (req->result || READ_ONCE(req->abandoned) || req->length != PAGE_SIZE)
   return;
  if (req->page) {
   address = kmap(req->page);
@@ -12740,7 +13301,9 @@ static bool dtfs_epoch_invalidate_pages(struct dtfs_sb *sbi)
  if (!sb)
   return false;
  cur_epoch = READ_ONCE(sbi->claim_epoch);
- deadline = jiffies + 2 * DTFS_TIMEOUT;
+ /* Keep each pass bounded to 5s (well inside the 60s epoch_sweep_deadline) so
+  * writeback-deferred inodes actually get multiple retry passes to drain. */
+ deadline = jiffies + msecs_to_jiffies(5000);
  for (;;) {
   unsigned int truncated = 0;
 
@@ -12805,10 +13368,10 @@ static bool dtfs_epoch_invalidate_pages(struct dtfs_sb *sbi)
   atomic64_inc(&sbi->ev_epoch_inval_deferred);
  if (!cleared && !wb_skipped) {
   atomic64_inc(&sbi->ev_epoch_inval_budget);
-  pr_warn_ratelimited("dtfs: epoch page invalidation hit its %ums budget with %llu pages dropped so far; the sweep will retry\n",
-                      jiffies_to_msecs(2 * DTFS_TIMEOUT), pages);
+  pr_warn_ratelimited("dtfs: epoch page invalidation hit its 5000ms pass budget with %llu pages dropped so far; the sweep will retry\n",
+                      pages);
  }
- return wb_skipped > 0;
+ return wb_skipped > 0 || !cleared;
 }
 /* Serve one rcache miss from the disk tier.  The index lock is only held to
  * take the entry reference; the file read runs outside it. */
@@ -13126,7 +13689,8 @@ static void dtfs_disk_fill(struct dtfs_sb *sbi, struct dtfs_read_req *req)
   return;
  if (req->no_disk)
   return; /* already counted when the serve lookup skipped it */
- if (req->size != PAGE_SIZE || req->size > st->block_bytes)
+ if (req->size != PAGE_SIZE || req->length != PAGE_SIZE ||
+     req->size > st->block_bytes)
   return;
  if (req->page) {
   address = kmap(req->page);
@@ -15104,6 +15668,8 @@ static void dtfs_stage_fail(struct dtfs_sb *sbi, struct dtfs_stage_ent *ent,
                              FGP_LOCK | FGP_CREAT, GFP_NOFS);
    if (!page)
     continue;
+   if (!PagePrivate(page))
+    (void)dtfs_page_try_reserve(page);
    if (!PageUptodate(page)) {
     addr = kmap_local_page(page);
     memcpy(addr, payload + slot, bytes);
@@ -15190,7 +15756,7 @@ static int dtfs_stage_sync_inode(struct inode *inode, loff_t start, loff_t end,
    if (!busy)
     return 0;
    if (time_after_eq(jiffies, deadline) || signal_pending(current) ||
-       ((dtfs_drain_stalled() || dtfs_stage_persist_stall(sbi)) &&
+       ((dtfs_drain_stalled(sbi) || dtfs_stage_persist_stall(sbi)) &&
         time_after_eq(jiffies, stall_deadline)))
     return -EBUSY;
    schedule_timeout_interruptible(msecs_to_jiffies(5));
@@ -15212,7 +15778,7 @@ static int dtfs_stage_sync_inode(struct inode *inode, loff_t start, loff_t end,
   if (dtfs_stage_retryable(ret)) {
    dtfs_stage_unclaim(sbi, ent);
    if (time_after_eq(jiffies, deadline) || signal_pending(current) ||
-       ((dtfs_drain_stalled() || dtfs_stage_persist_stall(sbi)) &&
+       ((dtfs_drain_stalled(sbi) || dtfs_stage_persist_stall(sbi)) &&
         time_after_eq(jiffies, stall_deadline)))
     return ret;
    schedule_timeout_interruptible(msecs_to_jiffies(20));
@@ -15817,6 +16383,7 @@ static int dtfs_writepages(struct address_space *mapping, struct writeback_contr
  }
  ret = write_cache_pages(mapping, wbc, dtfs_writepages_folio_actor, ctx);
  dtfs_wb_flush_ctx(mapping->host, ctx);
+ dtfs_mtime_flush(mapping->host, wbc->sync_mode == WB_SYNC_NONE);
  if (!ret)
   ret = ctx->error;
  kfree(ctx);
@@ -15846,6 +16413,7 @@ static int dtfs_writepage(struct page *page, struct writeback_control *wbc)
   dtfs_dirty_kick(sbi, 0);
   return 0;
  }
+ dtfs_mtime_flush(inode, wbc->sync_mode == WB_SYNC_NONE);
  bytes = min_t(loff_t, PAGE_SIZE, size - offset);
  set_page_writeback(page);
  unlock_page(page);
@@ -16440,7 +17008,7 @@ static int dtfs_write_begin(struct file *file, struct address_space *mapping,
   {
    bool persist_stall = dtfs_stage_persist_stall(sbi);
 
-   if (dtfs_drain_stalled() || persist_stall) {
+   if (dtfs_drain_stalled(sbi) || persist_stall) {
     if (!fast_reclaim_done) {
      fast_reclaim_done = true;
      dtfs_reclaim_clean(sbi->sb, true);
@@ -16580,12 +17148,15 @@ static int dtfs_write_end(struct file *file, struct address_space *mapping,
   if (pos + copied > i_size_read(inode))
    i_size_write(inode, pos + copied);
   {
+   struct dtfs_inode *wdi = DTFS_I(inode);
    struct timespec64 ts = current_time(inode);
-   struct timespec64 cur_m = inode_get_mtime(inode);
    struct timespec64 cur_c = inode_get_ctime(inode);
 
-   if (!timespec64_equal(&cur_m, &ts))
-    inode_set_mtime_to_ts(inode, ts);
+   spin_lock(&wdi->mtime_lock);
+   inode_set_mtime_to_ts(inode, ts);
+   wdi->mtime_gen++;
+   wdi->mtime_dirty = true;
+   spin_unlock(&wdi->mtime_lock);
    if (!timespec64_equal(&cur_c, &ts))
     inode_set_ctime_to_ts(inode, ts);
   }
@@ -16723,37 +17294,54 @@ static ssize_t dtfs_xattr_read_view(struct inode *inode, const char *name,
 static ssize_t dtfs_xattr_fetch(struct inode *inode, unsigned int opcode, const char *name,
  void *buffer, size_t size)
 {
+ struct dtfs_sb *sbi = DTFS_SB(inode->i_sb);
  struct dtfs_slot *slot;
+ unsigned long deadline = jiffies + DTFS_TIMEOUT;
+ unsigned int attempt = 0, max_attempts = max_t(unsigned int, 4U, sbi->slots_count + 2U);
  size_t len, n = name ? strlen(name) : 0;
  int ret;
 
  ret = dtfs_meta_gate(inode);
  if (ret)
   return ret;
- slot = dtfs_begin(inode->i_sb);
- if (IS_ERR(slot))
-  return PTR_ERR(slot);
- if (n > XATTR_NAME_MAX) {
-  ret = -ERANGE;
-  goto out;
- }
- if (n)
-  memcpy(slot->buffer, name, n);
- ret = dtfs_exchange(DTFS_SB(inode->i_sb), slot, opcode, inode->i_ino, 0, 0, 0, 0, n, &len);
- if (!ret) {
-  if (len > XATTR_SIZE_MAX)
-   ret = -E2BIG;
-  else if (buffer && size < len)
-   ret = -ERANGE;
-  else {
-   if (buffer && len)
-    memcpy(buffer, slot->buffer, len);
-   ret = len;
+ if (n > XATTR_NAME_MAX)
+  return -ERANGE;
+ for (;;) {
+  len = 0;
+  slot = dtfs_begin_op(inode->i_sb, opcode, deadline);
+  if (IS_ERR(slot)) {
+   ret = PTR_ERR(slot);
+   if ((dtfs_transport_retryable(ret) || ret == -EAGAIN) &&
+       ++attempt < max_attempts && time_before(jiffies, deadline)) {
+    atomic64_inc(&sbi->ev_reconnect_retries);
+    continue;
+   }
+   return ret;
   }
+  if (n)
+   memcpy(slot->buffer, name, n);
+  ret = dtfs_exchange(sbi, slot, opcode, inode->i_ino, 0, 0, 0, 0, n, &len);
+  if (!ret) {
+   if (len > XATTR_SIZE_MAX)
+    ret = -E2BIG;
+   else if (buffer && size < len)
+    ret = -ERANGE;
+   else {
+    if (buffer && len)
+     memcpy(buffer, slot->buffer, len);
+    ret = len;
+   }
+   dtfs_slot_put(sbi, slot);
+   return ret;
+  }
+  dtfs_slot_put(sbi, slot);
+  if (dtfs_transport_retryable(ret) && ++attempt < max_attempts &&
+      time_before(jiffies, deadline)) {
+   atomic64_inc(&sbi->ev_reconnect_retries);
+   continue;
+  }
+  return ret;
  }
-out:
- dtfs_slot_put(DTFS_SB(inode->i_sb), slot);
- return ret;
 }
 static int dtfs_xattr_store_ver(struct inode *inode, const char *name,
  const void *value, size_t size, int flags, u64 exp_gen, bool keep_ctime)
@@ -18107,7 +18695,7 @@ static int dtfs_sync_fs(struct super_block *sb, int wait)
    * truncates on the server) frees space and the flush lands.  The
    * advisory sync/syncfs path keeps its bounded deadline. */
   if ((!READ_ONCE(sbi->flush_on_sync) && time_after_eq(jiffies, deadline)) ||
-      (!READ_ONCE(sbi->flush_on_sync) && dtfs_drain_stalled() &&
+      (!READ_ONCE(sbi->flush_on_sync) && dtfs_drain_stalled(sbi) &&
        time_after_eq(jiffies, stall_deadline)) ||
       (READ_ONCE(sbi->flush_on_sync) && time_after_eq(jiffies, drain_deadline)) ||
       signal_pending(current)) {
@@ -18264,10 +18852,16 @@ static int dtfs_stats_show(struct seq_file *seq, void *unused)
  seq_printf(seq, "dirty_hard_bytes %llu\n", dtfs_dirty_hard_bytes(sbi));
  seq_printf(seq, "dirty_pending_bytes %llu\n", dtfs_dirty_pending_bytes());
  seq_printf(seq, "wb_inflight_bytes %lld\n", atomic64_read(&dtfs_pool.wb_inflight_bytes));
- seq_printf(seq, "drain_state %d\n", atomic_read(&dtfs_pool.drain_state));
+ seq_printf(seq, "drain_state %d\n", atomic_read(&sbi->drain_state));
+ seq_printf(seq, "pool_drain_state %d\n", atomic_read(&dtfs_pool.drain_state));
  seq_printf(seq, "drain_rate_bps %lld\n", atomic64_read(&dtfs_pool.drain_rate_bps));
- seq_printf(seq, "drain_stall_events %lld\n", atomic64_read(&dtfs_pool.drain_stall_events));
- seq_printf(seq, "drain_recover_events %lld\n", atomic64_read(&dtfs_pool.drain_recover_events));
+ seq_printf(seq, "mount_drain_rate_bps %lld\n", atomic64_read(&sbi->drain_rate_bps));
+ seq_printf(seq, "drain_stall_events %lld\n", atomic64_read(&sbi->drain_stall_events));
+ seq_printf(seq, "drain_recover_events %lld\n", atomic64_read(&sbi->drain_recover_events));
+ seq_printf(seq, "pool_drain_stall_events %lld\n", atomic64_read(&dtfs_pool.drain_stall_events));
+ seq_printf(seq, "pool_drain_recover_events %lld\n", atomic64_read(&dtfs_pool.drain_recover_events));
+ seq_printf(seq, "wb_active %d\n", atomic_read(&sbi->wb_active));
+ seq_printf(seq, "wb_jobs %d\n", atomic_read(&sbi->wb_jobs));
  seq_printf(seq, "drain_stall_ms %u\n", READ_ONCE(dtfs_drain_stall_ms));
  seq_printf(seq, "admit_fast_busy %lld\n", atomic64_read(&dtfs_pool.admit_fast_busy));
  seq_printf(seq, "direct_admit_busy %lld\n", atomic64_read(&dtfs_pool.direct_admit_busy));
@@ -18379,6 +18973,8 @@ static int dtfs_stats_show(struct seq_file *seq, void *unused)
  seq_printf(seq, "journal_fenced %lld\n", atomic64_read(&sbi->ev_journal_fenced));
  seq_printf(seq, "journal_conflict %lld\n", atomic64_read(&sbi->ev_journal_conflict));
  seq_printf(seq, "ino_leases %lld\n", atomic64_read(&sbi->ev_ino_leases));
+ seq_printf(seq, "ino_collisions %lld\n", atomic64_read(&sbi->ev_ino_collisions));
+ seq_printf(seq, "ino_high_water %lld\n", atomic64_read(&sbi->ino_high_water));
  seq_printf(seq, "dir_snapshots %lld\n", atomic64_read(&sbi->ev_snapshots));
  seq_printf(seq, "snap_clone_retry %lld\n", atomic64_read(&sbi->ev_snap_clone_retry));
  seq_printf(seq, "snap_clone_recover %lld\n", atomic64_read(&sbi->ev_snap_clone_recover));
@@ -19216,6 +19812,77 @@ static void dtfs_drain_sample(struct dtfs_sb *sbi)
  s64 streak;
  bool progress;
 
+ /* 1. Per-mount drain state (0.1.5): isolate each mount's stall detection from
+  * unrelated sibling mounts (e.g. a dead or EMFILE mount holding dirty bytes
+  * must never poison a healthy mount's write/read admission with -EBUSY). */
+ {
+  unsigned long mlast = (unsigned long)atomic64_read(&sbi->drain_sample_jiffies);
+  if (!mlast || time_after_eq(now, mlast + msecs_to_jiffies(DTFS_POOL_WATCH_MS))) {
+   if (atomic64_cmpxchg(&sbi->drain_sample_jiffies, (s64)mlast, (s64)now) == (s64)mlast) {
+    u64 mdrained = (u64)max_t(s64, atomic64_read(&sbi->ev_wb_drained_bytes), (s64)0);
+    u64 mdirty = sbi->budget ? (u64)max_t(s64, atomic64_read(&sbi->budget->dirty_bytes), (s64)0) : 0;
+    u64 prev_mdrained = (u64)max_t(s64, atomic64_read(&sbi->drain_last_drained), (s64)0);
+    u64 prev_mdirty = (u64)max_t(s64, atomic64_read(&sbi->drain_last_dirty), (s64)0);
+    u64 melapsed = mlast ? (unsigned long)(now - mlast) : msecs_to_jiffies(DTFS_POOL_WATCH_MS);
+    u64 mrate, mewma, mhigh = dtfs_dirty_high_bytes(sbi), mlow = dtfs_dirty_low_bytes(sbi);
+    u64 mdp = dtfs_mount_dirty_pending_bytes(sbi);
+    bool mprogress;
+
+    if (!melapsed)
+     melapsed = 1;
+    atomic64_set(&sbi->drain_last_drained, (s64)mdrained);
+    atomic64_set(&sbi->drain_last_dirty, (s64)mdirty);
+    mrate = mdrained > prev_mdrained ? (mdrained - prev_mdrained) * HZ / melapsed : 0;
+    mewma = (u64)max_t(s64, atomic64_read(&sbi->drain_rate_bps), (s64)0);
+    mewma = (7 * mewma + mrate) / 8;
+    atomic64_set(&sbi->drain_rate_bps, (s64)mewma);
+    mprogress = mdrained > prev_mdrained ||
+                (prev_mdirty > mdirty &&
+                 prev_mdirty - mdirty >= max_t(u64, mhigh / 1000, PAGE_SIZE)) ||
+                (!mdirty && !prev_mdirty);
+    if (mprogress) {
+     s64 mstreak;
+     atomic64_set(&sbi->drain_last_progress, (s64)now);
+     mstreak = atomic64_read(&sbi->drain_progress_streak);
+     if (mstreak < 8)
+      atomic64_set(&sbi->drain_progress_streak, mstreak + 1);
+     if (dtfs_drain_stalled(sbi) &&
+         atomic64_read(&sbi->drain_progress_streak) >= 2) {
+      atomic_set(&sbi->drain_state,
+                 mdp > mlow ? DTFS_DRAIN_THROTTLED : DTFS_DRAIN_HEALTHY);
+      atomic64_inc(&sbi->drain_recover_events);
+     }
+    } else {
+     atomic64_set(&sbi->drain_progress_streak, 0);
+    }
+    {
+     unsigned int stall_ms = READ_ONCE(dtfs_drain_stall_ms);
+     u64 avail = dtfs_pool_available();
+     u64 floor = dtfs_pool_meta_floor();
+     unsigned long mlast_prog = (unsigned long)atomic64_read(&sbi->drain_last_progress);
+
+     if (stall_ms && !READ_ONCE(sbi->umounting) && !READ_ONCE(sbi->stopping) &&
+         !READ_ONCE(sbi->dirty_dispatch_stop) && !dtfs_drain_stalled(sbi) &&
+         (mdp >= mhigh || (avail <= floor && mdirty > 0)) &&
+         time_after_eq(now, mlast_prog +
+                            msecs_to_jiffies(min_t(unsigned int, stall_ms, 600000U)))) {
+      atomic_set(&sbi->drain_state, DTFS_DRAIN_STALLED);
+      atomic64_inc(&sbi->drain_stall_events);
+      pr_warn("dtfs: mount_id=%llu site=drain_stall dirty=%llu pending=%llu inflight=%lld pool_avail=%llu high=%llu low=%llu wb_queued=%d wb_active=%d wb_jobs=%d -> STALLED\n",
+              sbi->mount_id, mdirty, mdp,
+              sbi->budget ? atomic64_read(&sbi->budget->wb_inflight_bytes) : 0LL,
+              avail, mhigh, mlow, atomic_read(&sbi->wb_queued),
+              atomic_read(&sbi->wb_active), atomic_read(&sbi->wb_jobs));
+      dtfs_dirty_kick_all(sbi);
+      dtfs_reclaim_clean(sbi->sb, true);
+     }
+    }
+   }
+  }
+ }
+
+ /* 2. Node-wide pool drain observation & EWMA (for pool telemetry and
+  * cross-mount pressure kicks when node headroom actually drops to floor). */
  last = (unsigned long)atomic64_read(&pool->drain_sample_jiffies);
  if (last && time_before(now, last + msecs_to_jiffies(DTFS_POOL_WATCH_MS)))
   return;
@@ -19251,48 +19918,50 @@ static void dtfs_drain_sample(struct dtfs_sb *sbi)
   streak = atomic64_read(&pool->drain_progress_streak);
   if (streak < 8)
    atomic64_set(&pool->drain_progress_streak, streak + 1);
-  /* Two consecutive progress samples clear STALLED; the target state
-   * depends on where the dirty set sits (design 3.3). */
-  if (dtfs_drain_stalled() &&
+  if (atomic_read(&pool->drain_state) == DTFS_DRAIN_STALLED &&
       atomic64_read(&pool->drain_progress_streak) >= 2) {
    u64 dp = dtfs_dirty_pending_bytes();
-   u64 low = dtfs_dirty_low_bytes(sbi);
+   u64 pct = clamp_t(uint, READ_ONCE(dtfs_dirty_high_pct), 0U, 95U);
+   u64 pool_high = div64_u64(READ_ONCE(pool->cap) * pct, 100);
+   u64 pool_low = div64_u64(pool_high * clamp_t(uint, READ_ONCE(dtfs_dirty_low_pct), 1U, 95U), 100);
 
    atomic_set(&pool->drain_state,
-              dp > low ? DTFS_DRAIN_THROTTLED : DTFS_DRAIN_HEALTHY);
+              dp > pool_low ? DTFS_DRAIN_THROTTLED : DTFS_DRAIN_HEALTHY);
    atomic64_inc(&pool->drain_recover_events);
   }
  } else {
   atomic64_set(&pool->drain_progress_streak, 0);
  }
- /* STALLED transition: zero drain progress for drain_stall_ms while the
-  * dirty set sits at the high watermark (or the pool is down to the
-  * metadata floor).  One-shot; progress above clears it. */
  {
   unsigned int stall_ms = READ_ONCE(dtfs_drain_stall_ms);
   u64 dp = dtfs_dirty_pending_bytes();
-  u64 high = dtfs_dirty_high_bytes(sbi);
+  u64 pct = clamp_t(uint, READ_ONCE(dtfs_dirty_high_pct), 0U, 95U);
+  u64 pool_high = div64_u64(READ_ONCE(pool->cap) * pct, 100);
   u64 avail = dtfs_pool_available();
   u64 floor = dtfs_pool_meta_floor();
   unsigned long last_progress =
    (unsigned long)atomic64_read(&pool->drain_last_progress);
 
-  if (!stall_ms || READ_ONCE(sbi->umounting) || READ_ONCE(sbi->stopping) ||
-      READ_ONCE(sbi->dirty_dispatch_stop) || dtfs_drain_stalled())
+  if (!stall_ms || atomic_read(&pool->drain_state) == DTFS_DRAIN_STALLED)
    return;
-  if ((dp < high && !(avail <= floor && dirty > 0)) ||
+  if ((dp < pool_high && !(avail <= floor && dirty > 0)) ||
       time_before(now, last_progress +
                        msecs_to_jiffies(min_t(unsigned int, stall_ms,
                                               600000U))))
    return;
   atomic_set(&pool->drain_state, DTFS_DRAIN_STALLED);
   atomic64_inc(&pool->drain_stall_events);
-  pr_warn("dtfs: mount_id=%llu site=drain_stall dirty=%llu pending=%llu inflight=%lld pool_avail=%llu high=%llu low=%llu wb_queued=%d -> STALLED\n",
-          sbi->mount_id, dirty, dp,
-          atomic64_read(&pool->wb_inflight_bytes), avail, high,
-          dtfs_dirty_low_bytes(sbi), atomic_read(&sbi->wb_queued));
-  dtfs_dirty_kick_all(sbi);
-  dtfs_reclaim_clean(sbi->sb, true);
+  /* Kick all mounts holding dirty bytes so a clean sibling doesn't miss them. */
+  if (mutex_trylock(&pool->lock)) {
+   struct dtfs_sb *peer;
+
+   list_for_each_entry(peer, &pool->mounts, pool_node) {
+    if (peer->budget && atomic64_read(&peer->budget->dirty_bytes) > 0 &&
+        !READ_ONCE(peer->stopping) && !READ_ONCE(peer->dirty_dispatch_stop))
+     dtfs_dirty_kick_all(peer);
+   }
+   mutex_unlock(&pool->lock);
+  }
  }
 }
 static void dtfs_slot_watch_trim(struct dtfs_sb *sbi)
@@ -19776,6 +20445,20 @@ static void dtfs_put_super(struct super_block *sb)
            sbi->mount_id, residual);
    atomic64_set(&sbi->budget->used, 0);
    dtfs_pool_release(residual);
+  }
+  {
+   s64 rdirty = atomic64_xchg(&sbi->budget->dirty_bytes, 0);
+   s64 rinflight = atomic64_xchg(&sbi->budget->wb_inflight_bytes, 0);
+
+   if (rdirty > 0) {
+    pr_warn("dtfs: mount_id=%llu residual dirty_bytes %lld at unmount; clearing from node pool\n",
+            sbi->mount_id, rdirty);
+    dtfs_atomic64_clamp_sub(&dtfs_pool.dirty_bytes, (u64)rdirty, true);
+    if (wq_has_sleeper(&dtfs_pool.budget_wait))
+     wake_up_all(&dtfs_pool.budget_wait);
+   }
+   if (rinflight > 0)
+    dtfs_atomic64_clamp_sub(&dtfs_pool.wb_inflight_bytes, (u64)rinflight, false);
   }
  }
  {
@@ -20649,6 +21332,8 @@ static int dtfs_fill_super(struct super_block *sb, void *data, int silent)
  INIT_LIST_HEAD(&sbi->lookup_queue);
  atomic_set(&sbi->lookup_inflight, 0);
  atomic_set(&sbi->read_inflight, 0);
+ atomic_set(&sbi->drain_state, DTFS_DRAIN_HEALTHY);
+ atomic64_set(&sbi->drain_last_progress, (s64)jiffies);
  init_waitqueue_head(&sbi->read_progress);
  /* B10 w16: the read plane starts "alive as of mount"; the dead-plane
   * latch arms only after a READ has burned a full transport budget with no
@@ -20666,6 +21351,9 @@ static int dtfs_fill_super(struct super_block *sb, void *data, int silent)
  mutex_init(&sbi->ino_lease_lock);
  atomic64_set(&sbi->ino_next, 0);
  atomic64_set(&sbi->ino_end, 0);
+ atomic64_set(&sbi->ino_high_water, 0);
+ sbi->ino_lease_epoch = 0;
+ sbi->claim_epoch_jiffies = jiffies;
  atomic64_set(&sbi->journal_enq, 0);
  atomic64_set(&sbi->journal_applied, 0);
  atomic64_set(&sbi->journal_bytes, 0);
@@ -20877,4 +21565,4 @@ module_exit(dtfs_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("DTFS contributors");
 MODULE_DESCRIPTION("DTFS native TCP filesystem; dedicated-node validation required");
-MODULE_VERSION("0.1.4");
+MODULE_VERSION("0.1.5");

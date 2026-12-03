@@ -42,7 +42,8 @@ int dts_file_read_pinned(struct dts_inode *inode, u64 offset, u32 size,
 				    out_len);
 }
 
-int dts_file_write(struct dts_inode *inode, u64 offset, const u8 *data, u32 len)
+int dts_file_write_mtime(struct dts_inode *inode, u64 offset, const u8 *data,
+			 u32 len, u32 mtime_flags, u64 mtime_ns)
 {
 	struct timespec64 now;
 	u64 end;
@@ -63,11 +64,25 @@ int dts_file_write(struct dts_inode *inode, u64 offset, const u8 *data, u32 len)
 	if (ret)
 		return ret;
 	inode->generation++;
-	ktime_get_real_ts64(&now);
-	inode->mtime_ns = timespec64_to_ns(&now);
-	inode->ctime_ns = inode->mtime_ns;
+	mtime_flags &= DTFS_WRITE_FLAG_MTIME_MASK;
+	if (mtime_flags == DTFS_WRITE_FLAG_KEEP_MTIME) {
+		/* Delayed writeback: preserve explicit/client mtime & ctime. */
+	} else if (mtime_flags == DTFS_WRITE_FLAG_SET_MTIME && mtime_ns) {
+		inode->mtime_ns = mtime_ns;
+		if (mtime_ns > inode->ctime_ns || !inode->ctime_ns)
+			inode->ctime_ns = mtime_ns;
+	} else {
+		ktime_get_real_ts64(&now);
+		inode->mtime_ns = timespec64_to_ns(&now);
+		inode->ctime_ns = inode->mtime_ns;
+	}
 	dts_export_mark(inode);
 	return 0;
+}
+
+int dts_file_write(struct dts_inode *inode, u64 offset, const u8 *data, u32 len)
+{
+	return dts_file_write_mtime(inode, offset, data, len, 0, 0);
 }
 
 int dts_file_truncate(struct dts_inode *inode, u64 size)

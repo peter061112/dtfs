@@ -148,6 +148,14 @@ pub struct Inode {
     #[serde(default)]
     pub version: u32,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WriteMtime {
+    #[default]
+    Now,
+    Preserve,
+    Set(u64),
+}
+
 impl Inode {
     pub fn new(ino: u64, kind: Kind, mode: u32, id: &Identity) -> Self {
         let now = now_ns();
@@ -189,9 +197,23 @@ impl Inode {
         }
     }
     pub fn touched(&mut self) {
+        self.touched_with_mtime(WriteMtime::Now);
+    }
+    pub fn touched_with_mtime(&mut self, mtime: WriteMtime) {
         self.generation += 1;
-        self.stat.ctime_ns = now_ns();
-        self.stat.mtime_ns = self.stat.ctime_ns;
+        match mtime {
+            WriteMtime::Now => {
+                self.stat.ctime_ns = now_ns();
+                self.stat.mtime_ns = self.stat.ctime_ns;
+            }
+            WriteMtime::Preserve => {}
+            WriteMtime::Set(ns) => {
+                self.stat.mtime_ns = ns;
+                if ns > self.stat.ctime_ns || self.stat.ctime_ns == 0 {
+                    self.stat.ctime_ns = ns;
+                }
+            }
+        }
         if self.stat.kind == Kind::File {
             self.xattrs.remove(DIGEST_XATTR);
         }

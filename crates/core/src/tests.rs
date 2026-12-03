@@ -3611,6 +3611,267 @@ fn quota_set_cannot_certify_overflowing_subtree_bytes() {
 }
 
 #[test]
+fn intra_quota_rename_symlink_and_link_preserve_certified_headroom() {
+    let mut f = Fixture::with_limits(quota_hot_page_limits());
+    let root = Identity::root();
+    for dir in [
+        "/pv",
+        "/pv/a",
+        "/pv/b",
+        "/pv/a/sub",
+        "/pv/inner",
+        "/pv/inner/x",
+        "/pv/inner/y",
+        "/outside",
+    ] {
+        f.fs.create(dir, Kind::Dir, 0o755, &root, None).unwrap();
+    }
+    let file_a = f.file("/pv/a/f");
+    f.fs.write(file_a, 0, &[7u8; 4096], &root, None).unwrap();
+    let quota_bytes = 1 << 20;
+    f.fs.quota_set("/pv", quota_bytes, &root).unwrap();
+    assert_eq!(
+        f.fs.known_subtree_quota_headroom(),
+        Some(quota_bytes - 4096)
+    );
+
+    // Cross-directory rename within the same quota root preserves headroom.
+    f.fs.rename("/pv/a/f", "/pv/b/f", 0, &root).unwrap();
+    assert_eq!(
+        f.fs.known_subtree_quota_headroom(),
+        Some(quota_bytes - 4096)
+    );
+
+    // Journal cross-directory file + directory renames within /pv also preserve headroom.
+    let dir_a = f.fs.resolve("/pv/a", &root).unwrap();
+    let dir_b = f.fs.resolve("/pv/b", &root).unwrap();
+    let sub_ino = f.fs.resolve("/pv/a/sub", &root).unwrap();
+    f.fs.journal_rename_at(dir_b, dir_a, file_a, 0, 0, "f", "f2", false)
+        .unwrap();
+    f.fs.journal_rename_at(dir_a, dir_b, sub_ino, 0, 0, "sub", "sub_moved", false)
+        .unwrap();
+    assert_eq!(
+        f.fs.known_subtree_quota_headroom(),
+        Some(quota_bytes - 4096)
+    );
+
+    // Symlink inside quota debits headroom in O(1) without invalidating.
+    let sym_target = "relative/target/path";
+    f.fs.create("/pv/a/sym1", Kind::Symlink, 0o777, &root, Some(sym_target))
+        .unwrap();
+    let expected = quota_bytes - 4096 - sym_target.len() as u64;
+    assert_eq!(f.fs.known_subtree_quota_headroom(), Some(expected));
+
+    let sym2_ino = f.fs.lease_inodes(1).unwrap().0;
+    f.fs.journal_create_at(
+        dir_b,
+        sym2_ino,
+        Kind::Symlink,
+        0o777,
+        0,
+        0,
+        0,
+        "sym2",
+        Some("abc"),
+        false,
+    )
+    .unwrap();
+    let expected = expected - 3;
+    assert_eq!(f.fs.known_subtree_quota_headroom(), Some(expected));
+
+    // Symlink outside all quotas does not even debit headroom.
+    f.fs.create(
+        "/outside/sym_out",
+        Kind::Symlink,
+        0o777,
+        &root,
+        Some("outside_target"),
+    )
+    .unwrap();
+    assert_eq!(f.fs.known_subtree_quota_headroom(), Some(expected));
+
+    // Hardlink inside quota debits conservatively without invalidating.
+    f.fs.link(file_a, "/pv/b/f2_link", &root).unwrap();
+    let expected = expected - 4096;
+    assert_eq!(f.fs.known_subtree_quota_headroom(), Some(expected));
+    f.fs.journal_link_at(dir_a, file_a, "f2_j_link", false)
+        .unwrap();
+    let expected = expected - 4096;
+    assert_eq!(f.fs.known_subtree_quota_headroom(), Some(expected));
+
+    // Hardlink outside all quotas leaves headroom untouched.
+    f.fs.link(file_a, "/outside/f2_out", &root).unwrap();
+    assert_eq!(f.fs.known_subtree_quota_headroom(), Some(expected));
+
+    // Nested quota: intra-inner rename preserves headroom; crossing boundary invalidates.
+    f.fs.quota_set("/pv/inner", 8192, &root).unwrap();
+    let inner_f = f.file("/pv/inner/x/item");
+    f.fs.write(inner_f, 0, &[1u8; 4096], &root, None).unwrap();
+    assert_eq!(f.fs.known_subtree_quota_headroom(), Some(4096));
+    f.fs.rename("/pv/inner/x/item", "/pv/inner/y/item", 0, &root)
+        .unwrap();
+    assert_eq!(f.fs.known_subtree_quota_headroom(), Some(4096));
+
+    // Moving /pv/a/f2 (4096B) into /pv/inner crosses quota boundary -> invalidates.
+    f.fs.rename("/pv/a/f2", "/pv/inner/y/from_outer", 0, &root)
+        .unwrap();
+    assert_eq!(f.fs.known_subtree_quota_headroom(), None);
+    // /pv/inner now holds 8192B (at its 8192B limit), so any growth must fail EDQUOT.
+    assert_eq!(
+        f.fs.write(inner_f, 4096, b"x", &root, None).unwrap_err().code,
+        libc::EDQUOT
+    );
+
+    // Moving /outside/big into /pv crosses quota boundary -> invalidates.
+    let outside_big = f.file("/outside/big");
+    f.fs.write(outside_big, 0, &[9u8; 16], &root, None).unwrap();
+    f.fs.rename("/outside/big", "/pv/a/big", 0, &root).unwrap();
+    assert_eq!(f.fs.known_subtree_quota_headroom(), None);
+}
+
+#[test]
+fn rename_cycle_detection_uses_dir_ancestry_without_subtree_scan() {
+    let mut f = Fixture::new();
+    let root = Identity::root();
+    for dir in ["/a", "/a/b", "/a/b/c", "/x"] {
+        f.fs.create(dir, Kind::Dir, 0o755, &root, None).unwrap();
+    }
+    assert_eq!(
+        f.fs.rename("/a", "/a/b/c/into_self", 0, &root)
+            .unwrap_err()
+            .code,
+        libc::EINVAL
+    );
+    assert_eq!(
+        f.fs.rename("/a", "/a/into_direct", 0, &root)
+            .unwrap_err()
+            .code,
+        libc::EINVAL
+    );
+    // RENAME_EXCHANGE between ancestor and descendant must also fail with EINVAL.
+    assert_eq!(
+        f.fs.rename("/a/b/c", "/a", 2, &root).unwrap_err().code,
+        libc::EINVAL
+    );
+    // Move /a/b to /x/b and confirm updated parent backlinks catch new cycles.
+    let dir_a = f.fs.resolve("/a", &root).unwrap();
+    let dir_b = f.fs.resolve("/a/b", &root).unwrap();
+    let dir_c = f.fs.resolve("/a/b/c", &root).unwrap();
+    let dir_x = f.fs.resolve("/x", &root).unwrap();
+    f.fs.journal_rename_at(dir_a, dir_x, dir_b, 0, 0, "b", "b_moved", false)
+        .unwrap();
+    assert_eq!(
+        f.fs.journal_rename_at(dir_x, dir_c, dir_b, 0, 0, "b_moved", "cycle", false)
+            .unwrap_err()
+            .code,
+        libc::EINVAL
+    );
+}
+
+#[test]
+fn intra_quota_rename_and_write_stays_fast_with_many_inodes() {
+    let mut f = Fixture::new();
+    let root = Identity::root();
+    for dir in ["/pv", "/pv/d1", "/pv/d2", "/pv/bulk"] {
+        f.fs.create(dir, Kind::Dir, 0o755, &root, None).unwrap();
+    }
+    let bulk_dir = f.fs.resolve("/pv/bulk", &root).unwrap();
+    let (base_ino, _) = f.fs.lease_inodes(20_000).unwrap();
+    for i in 0..20_000u64 {
+        f.fs.journal_create_at(
+            bulk_dir,
+            base_ino + i,
+            Kind::File,
+            0o644,
+            0,
+            0,
+            0,
+            &format!("f{i}"),
+            None,
+            false,
+        )
+        .unwrap();
+    }
+    f.fs.quota_set("/pv", 1 << 30, &root).unwrap();
+    let d1 = f.fs.resolve("/pv/d1", &root).unwrap();
+    let d2 = f.fs.resolve("/pv/d2", &root).unwrap();
+    let moving = f.file("/pv/d1/work");
+    let (sym_base, _) = f.fs.lease_inodes(512).unwrap();
+
+    let started = std::time::Instant::now();
+    for iter in 0..500u64 {
+        let (src, dst) = if iter % 2 == 0 { (d1, d2) } else { (d2, d1) };
+        f.fs.journal_rename_at(src, dst, moving, 0, 0, "work", "work", false)
+            .unwrap();
+        f.fs.journal_create_at(
+            dst,
+            sym_base + iter,
+            Kind::Symlink,
+            0o777,
+            0,
+            0,
+            0,
+            &format!("s{iter}"),
+            Some("target"),
+            false,
+        )
+        .unwrap();
+        f.fs.write(moving, iter * 64, &[b'a'; 64], &root, None)
+            .unwrap();
+        assert!(
+            f.fs.known_subtree_quota_headroom().is_some(),
+            "iteration {iter} must keep certified quota headroom"
+        );
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "500 intra-quota rename+symlink+write cycles under 20k inodes took {elapsed:?}"
+    );
+}
+
+#[test]
+fn lease_inodes_from_honors_min_base_and_enforces_max_inodes() {
+    let mut f = Fixture::with_limits(Limits {
+        max_inodes: 10,
+        ..Limits::default()
+    });
+    let root = Identity::root();
+    // Root occupies 1 inode, leaving 9 slots.
+    let (base, count) = f.fs.lease_inodes_from(4096, 50_000).unwrap();
+    assert_eq!(base, 50_000, "client high-water min_base must raise lease floor");
+    assert_eq!(count, 9, "lease count must clamp to remaining max_inodes headroom");
+    assert_eq!(f.fs.tree.next_ino, 50_009);
+
+    // Fill remaining 9 inodes to reach max_inodes == 10.
+    for i in 0..9u64 {
+        f.fs.journal_create_at(
+            1,
+            base + i,
+            Kind::File,
+            0o644,
+            0,
+            0,
+            0,
+            &format!("f{i}"),
+            None,
+            false,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        f.fs.lease_inodes_from(4096, 60_000).unwrap_err().code,
+        libc::ENOSPC,
+        "lease_inodes_from must reject synchronously with ENOSPC at max_inodes"
+    );
+    // Releasing one inode restores 1 slot of lease headroom and keeps min_base monotonic.
+    f.fs.unlink("/f0", false, &root).unwrap();
+    let (base2, count2) = f.fs.lease_inodes_from(4096, 60_000).unwrap();
+    assert_eq!(base2, 60_000);
+    assert_eq!(count2, 1);
+}
+
+#[test]
 fn denied_path_lookup_cannot_open_descendant() {
     let mut f = Fixture::new();
     let root = Identity::root();

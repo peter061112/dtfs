@@ -79,6 +79,13 @@ impl DurableChunks {
         self.append(chunks);
     }
 
+    pub(crate) fn extend_into(&self, out: &mut BTreeSet<String>) {
+        out.extend(self.full.iter().cloned());
+        for recent in &self.recent {
+            out.extend(recent.iter().cloned());
+        }
+    }
+
     pub(crate) fn missing_from<'a>(
         &'a self,
         live: &'a BTreeSet<String>,
@@ -160,6 +167,11 @@ pub trait Backend: Send + Sync {
     }
     fn put_shared(&self, key: &str, value: Arc<Vec<u8>>) -> Result<()> {
         self.put(key, &value)
+    }
+    /// Flush any batched data-object writes (`chunks/`, `group-packs/`) to
+    /// stable media before a checkpoint root/pointer is published.
+    fn flush_data_barrier(&self) -> Result<()> {
+        Ok(())
     }
     fn name(&self) -> &str;
     fn append_metrics(&self, _out: &mut String) {}
@@ -577,11 +589,15 @@ fn read_bounded(mut reader: impl Read, max: usize, length: Option<u64>) -> Resul
 
 pub struct FileBackend {
     root: PathBuf,
+    dirty_data: AtomicBool,
 }
 impl FileBackend {
     pub fn new(root: PathBuf) -> Result<Self> {
         fs::create_dir_all(&root)?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            dirty_data: AtomicBool::new(false),
+        })
     }
 }
 impl Backend for FileBackend {
@@ -627,7 +643,42 @@ impl Backend for FileBackend {
     }
     fn put(&self, key: &str, value: &[u8]) -> Result<()> {
         safe_key(key)?;
-        atomic_write(&self.root.join(key), value)
+        let path = self.root.join(key);
+        if key.starts_with("chunks/") || key.starts_with("group-packs/") {
+            // Defer durability of data objects to the single pre-publish
+            // `flush_data_barrier` so a 2,000-chunk checkpoint pays 1
+            // filesystem barrier instead of 4,000 serialized file+dir fsyncs.
+            if let Some(parent) = path.parent() {
+                if !parent.is_dir() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            write_atomic(&path, value, false)?;
+            self.dirty_data.store(true, Ordering::Release);
+            return Ok(());
+        }
+        atomic_write(&path, value)
+    }
+    fn flush_data_barrier(&self) -> Result<()> {
+        if !self.dirty_data.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(root) = fs::File::open(&self.root) {
+                let rc = unsafe { libc::syncfs(root.as_raw_fd()) };
+                if rc == 0 {
+                    return Ok(());
+                }
+            }
+        }
+        for sub in ["chunks", "group-packs"] {
+            let dir = self.root.join(sub);
+            if dir.is_dir() {
+                let _ = fs::File::open(dir).and_then(|f| f.sync_all());
+            }
+        }
+        Ok(())
     }
     fn get_versioned(&self, key: &str, max: usize) -> Result<(Vec<u8>, Option<ObjectVersion>)> {
         let bytes = self.get(key, max)?;
@@ -1874,10 +1925,69 @@ struct MetaStageWorker {
     _worker: thread::JoinHandle<()>,
 }
 
+#[derive(Default)]
+struct DataGcSync {
+    /// Content keys (`chunks/<id>` / `group-packs/<pack>`) with an active
+    /// backend PUT (held from before PUT until after local index update).
+    inflight_puts: BTreeMap<String, usize>,
+    /// Content keys currently reserved for deletion by lock-free data-gc.
+    /// Any concurrent PUT for the exact same key waits until deletion finishes.
+    inflight_deletes: BTreeSet<String>,
+}
+
+struct InflightDataPutGuard<'a> {
+    chunks: &'a Chunks,
+    key: String,
+}
+
+impl Drop for InflightDataPutGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut sync) = self.chunks.data_gc_sync.lock() {
+            if let Some(count) = sync.inflight_puts.get_mut(&self.key) {
+                if *count <= 1 {
+                    sync.inflight_puts.remove(&self.key);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
+
+/// RAII reservation of backend data keys actively being deleted by data-gc.
+/// Dropping removes every reserved key from `inflight_deletes` and wakes any
+/// writer waiting to re-upload that exact content-addressed key.
+pub struct DataGcDeleteGuard<'a> {
+    chunks: &'a Chunks,
+    keys: Vec<String>,
+}
+
+impl DataGcDeleteGuard<'_> {
+    pub fn keys(&self) -> &[String] {
+        &self.keys
+    }
+}
+
+impl Drop for DataGcDeleteGuard<'_> {
+    fn drop(&mut self) {
+        if self.keys.is_empty() {
+            return;
+        }
+        if let Ok(mut sync) = self.chunks.data_gc_sync.lock() {
+            for key in &self.keys {
+                sync.inflight_deletes.remove(key);
+            }
+            self.chunks.data_gc_done.notify_all();
+        }
+    }
+}
+
 pub struct Chunks {
     root: PathBuf,
     backend: Arc<dyn Backend>,
     cache: Mutex<Cache>,
+    data_gc_sync: Mutex<DataGcSync>,
+    data_gc_done: Condvar,
     volatile_extent_preupload: AtomicBool,
     /// Read-time chunk verification policy. `true` keeps the historical
     /// full-chunk SHA-256 check on every local-disk read; `false` (performance
@@ -2064,6 +2174,8 @@ impl Chunks {
                 tick: 0,
                 volatile_bytes: 0,
             }),
+            data_gc_sync: Mutex::new(DataGcSync::default()),
+            data_gc_done: Condvar::new(),
             volatile_extent_preupload: AtomicBool::new(false),
             verify_reads: AtomicBool::new(true),
             pack_index: Mutex::new(BTreeMap::new()),
@@ -2112,6 +2224,70 @@ impl Chunks {
 
     pub fn backend(&self) -> &Arc<dyn Backend> {
         &self.backend
+    }
+
+    fn begin_data_put(&self, key: &str) -> Result<InflightDataPutGuard<'_>> {
+        let mut sync = self
+            .data_gc_sync
+            .lock()
+            .map_err(|_| Error::new(libc::EIO, "data-gc sync poisoned"))?;
+        while sync.inflight_deletes.contains(key) {
+            sync = self
+                .data_gc_done
+                .wait(sync)
+                .map_err(|_| Error::new(libc::EIO, "data-gc sync poisoned"))?;
+        }
+        *sync.inflight_puts.entry(key.to_owned()).or_insert(0) += 1;
+        Ok(InflightDataPutGuard {
+            chunks: self,
+            key: key.to_owned(),
+        })
+    }
+
+    /// Reserve verified-unreachable backend data keys (`chunks/<id>` and
+    /// `group-packs/<pack>`) for lock-free deletion by data-gc.
+    ///
+    /// Callers MUST invoke this while holding `Fs`'s read lock right after
+    /// re-checking `Fs::live_backend_data_keys()`:
+    /// 1. Any key currently in `inflight_puts` is skipped (not deleted).
+    /// 2. Remaining keys enter `inflight_deletes`, serializing any later PUT
+    ///    of the exact same content-addressed digest until deletion finishes.
+    /// 3. Any cached orphan `preupload` flag for a reserved `chunks/<id>` is
+    ///    cleared so a subsequent re-write cannot skip re-uploading.
+    pub fn reserve_data_gc_deletes(&self, candidates: Vec<String>) -> Result<DataGcDeleteGuard<'_>> {
+        let mut reserved = Vec::with_capacity(candidates.len());
+        {
+            let mut sync = self
+                .data_gc_sync
+                .lock()
+                .map_err(|_| Error::new(libc::EIO, "data-gc sync poisoned"))?;
+            for key in candidates {
+                if sync.inflight_puts.contains_key(&key) {
+                    continue;
+                }
+                if sync.inflight_deletes.insert(key.clone()) {
+                    reserved.push(key);
+                }
+            }
+        }
+        let guard = DataGcDeleteGuard {
+            chunks: self,
+            keys: reserved,
+        };
+        if !guard.keys.is_empty() {
+            let mut cache = self
+                .cache
+                .lock()
+                .map_err(|_| Error::new(libc::EIO, "cache poisoned"))?;
+            for key in &guard.keys {
+                if let Some(id) = key.strip_prefix("chunks/") {
+                    if let Some(entry) = cache.items.get_mut(id) {
+                        entry.preupload = None;
+                    }
+                }
+            }
+        }
+        Ok(guard)
     }
     pub fn hot_used(&self) -> u64 {
         self.budget.used()
@@ -3684,7 +3860,11 @@ impl Chunks {
             return Ok(());
         }
         let len = bytes.len() as u64;
+        let expected_pack = digest(&bytes);
+        let pack_key = format!("group-packs/{expected_pack}");
+        let _put_guard = self.begin_data_put(&pack_key)?;
         let pack = self.backend.put_content_addressed("group-packs", bytes)?;
+        debug_assert_eq!(pack, expected_pack);
         self.persisted_bytes.fetch_add(len, Ordering::Relaxed);
         self.persisted_chunks.fetch_add(1, Ordering::Relaxed);
         self.pack_persisted_bytes.fetch_add(len, Ordering::Relaxed);
@@ -3699,6 +3879,7 @@ impl Chunks {
                 index.insert(id.clone(), location.clone());
             }
         }
+        drop(_put_guard);
         let mut cache = self
             .cache
             .lock()
@@ -3754,6 +3935,7 @@ impl Chunks {
             .map_err(|_| Error::new(libc::EIO, "extent upload fence poisoned"))?;
         let new_put = !*uploaded;
         if new_put {
+            let _put_guard = self.begin_data_put(key)?;
             self.backend.put_shared(key, upload.bytes.clone())?;
             self.persisted_bytes
                 .fetch_add(CHUNK as u64, Ordering::Relaxed);
@@ -3823,6 +4005,7 @@ impl Chunks {
                 "cached object exceeds persistence bound",
             ));
         }
+        let _put_guard = self.begin_data_put(&key)?;
         if max == CHUNK
             && self.backend.staged_writes()
             && cached.as_ref().is_none_or(|(_, volatile)| !volatile)
@@ -3850,6 +4033,7 @@ impl Chunks {
                 (len, false)
             }
         };
+        drop(_put_guard);
         self.persisted_bytes.fetch_add(len, Ordering::Relaxed);
         self.persisted_chunks.fetch_add(1, Ordering::Relaxed);
         if max < CHUNK {
@@ -5881,5 +6065,54 @@ mod tests {
         .unwrap();
         assert_eq!(bytes, b"abc");
         assert_eq!(version, Some(ObjectVersion::new("\"abc\"")));
+    }
+
+    #[test]
+    fn data_gc_skips_inflight_put_and_clears_stale_preupload() {
+        let root = TempDir::new();
+        let backend: Arc<dyn Backend> = Arc::new(FileBackend::new(root.0.join("objects")).unwrap());
+        let chunks = Chunks::new(
+            root.0.join("cache"),
+            backend.clone(),
+            (4 * CHUNK) as u64,
+            (4 * CHUNK) as u64,
+        )
+        .unwrap();
+        chunks.enable_volatile_extent_preupload();
+
+        let payload = vec![0x5Au8; CHUNK];
+        let hash = digest(&payload);
+        let key = format!("chunks/{hash}");
+
+        // 1. An active begin_data_put protects the key from data-gc reservation.
+        let put_guard = chunks.begin_data_put(&key).unwrap();
+        let gc_guard = chunks.reserve_data_gc_deletes(vec![key.clone()]).unwrap();
+        assert!(
+            gc_guard.keys().is_empty(),
+            "in-flight PUT must not be reserved for deletion"
+        );
+        drop(gc_guard);
+        drop(put_guard);
+
+        // 2. Preuploaded volatile extent whose preupload flag is cleared on
+        //    data-gc reservation must re-upload on a subsequent persist().
+        let VolatilePut::Stored(stored_hash) = chunks.put_volatile(payload).unwrap() else {
+            panic!("volatile extent must fit");
+        };
+        assert_eq!(stored_hash, hash);
+        assert!(chunks.preupload_volatile_extent(&hash).unwrap());
+        assert!(backend.exists(&key).unwrap());
+
+        let gc_guard = chunks.reserve_data_gc_deletes(vec![key.clone()]).unwrap();
+        assert_eq!(gc_guard.keys(), std::slice::from_ref(&key));
+        backend.delete_batch(gc_guard.keys()).unwrap();
+        drop(gc_guard);
+        assert!(!backend.exists(&key).unwrap());
+
+        chunks.persist(&hash).unwrap();
+        assert!(
+            backend.exists(&key).unwrap(),
+            "re-persist after data-gc must re-upload cleared preupload extent"
+        );
     }
 }

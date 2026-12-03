@@ -95,7 +95,36 @@ pub(super) fn write<'a>(
     uploads: Option<&RawExtentUploads>,
     acquire: impl FnMut() -> Result<super::FsWriteGuard<'a>>,
 ) -> Result<usize> {
-    write_impl(io, Cow::Owned(data), user, timings, uploads, acquire, true)
+    write_with_mtime(
+        io,
+        data,
+        dtfs_core::model::WriteMtime::Now,
+        user,
+        timings,
+        uploads,
+        acquire,
+    )
+}
+
+pub(super) fn write_with_mtime<'a>(
+    io: DataRequest,
+    data: Vec<u8>,
+    mtime: dtfs_core::model::WriteMtime,
+    user: &Identity,
+    timings: &Timings,
+    uploads: Option<&RawExtentUploads>,
+    acquire: impl FnMut() -> Result<super::FsWriteGuard<'a>>,
+) -> Result<usize> {
+    write_impl(
+        io,
+        Cow::Owned(data),
+        mtime,
+        user,
+        timings,
+        uploads,
+        acquire,
+        true,
+    )
 }
 
 pub(super) fn write_batch_item<'a>(
@@ -106,12 +135,22 @@ pub(super) fn write_batch_item<'a>(
     acquire: impl FnMut() -> Result<super::FsWriteGuard<'a>>,
 ) -> Result<usize> {
     // Keep the existing per-item page path and its single admission.
-    write_impl(io, Cow::Borrowed(data), user, timings, None, acquire, false)
+    write_impl(
+        io,
+        Cow::Borrowed(data),
+        dtfs_core::model::WriteMtime::Now,
+        user,
+        timings,
+        None,
+        acquire,
+        false,
+    )
 }
 
 fn write_impl<'a>(
     io: DataRequest,
     mut data: Cow<'_, [u8]>,
+    mtime: dtfs_core::model::WriteMtime,
     user: &Identity,
     timings: &Timings,
     uploads: Option<&RawExtentUploads>,
@@ -154,7 +193,9 @@ fn write_impl<'a>(
                 .map(str::to_owned);
             // The same deadline and write admission apply after the local I/O.
             fs = acquire()?;
-            if let Some(written) = fs.commit_raw_extent_write(staged, user, io.handle)? {
+            if let Some(written) =
+                fs.with_write_mtime(mtime, |fs| fs.commit_raw_extent_write(staged, user, io.handle))?
+            {
                 drop(fs);
                 if let Some((uploads, digest)) = uploads.zip(upload_digest) {
                     uploads.submit(digest);
@@ -164,7 +205,9 @@ fn write_impl<'a>(
         }
     }
     if spill_outside_lock {
-        match fs.begin_raw_page_write(io.inode, io.offset, data, user, io.handle)? {
+        match fs.with_write_mtime(mtime, |fs| {
+            fs.begin_raw_page_write(io.inode, io.offset, data, user, io.handle)
+        })? {
             RawPageWrite::Finished(written) => return Ok(written),
             RawPageWrite::Spill(spill) => {
                 drop(fs);
@@ -175,7 +218,9 @@ fn write_impl<'a>(
                 // A local spill prepares bytes only. The same admission path must
                 // still authorize the write before the namespace can change.
                 fs = acquire()?;
-                if let Some(written) = fs.commit_raw_page_spill(staged, user, io.handle)? {
+                if let Some(written) =
+                    fs.with_write_mtime(mtime, |fs| fs.commit_raw_page_spill(staged, user, io.handle))?
+                {
                     return Ok(written);
                 }
             }
@@ -193,7 +238,9 @@ fn write_impl<'a>(
         // Reacquire write admission before committing. The wait lane also
         // checks its deadline here, while the operation can still be rejected.
         fs = acquire()?;
-        if let Some(written) = fs.commit_group_overwrite(loaded, user, io.handle)? {
+        if let Some(written) =
+            fs.with_write_mtime(mtime, |fs| fs.commit_group_overwrite(loaded, user, io.handle))?
+        {
             return Ok(written);
         }
     }
@@ -217,11 +264,15 @@ fn write_impl<'a>(
         // The synthesized extent is safe only against the pinned version.
         // Reacquire normal admission before validating it and publishing.
         fs = acquire()?;
-        if let Some(written) = fs.commit_raw_group_fallback(loaded, user, io.handle)? {
+        if let Some(written) =
+            fs.with_write_mtime(mtime, |fs| fs.commit_raw_group_fallback(loaded, user, io.handle))?
+        {
             return Ok(written);
         }
     }
-    fs.write_without_group_compaction(io.inode, io.offset, data, user, io.handle)
+    fs.with_write_mtime(mtime, |fs| {
+        fs.write_without_group_compaction(io.inode, io.offset, data, user, io.handle)
+    })
 }
 
 #[cfg(test)]

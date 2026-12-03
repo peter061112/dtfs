@@ -619,18 +619,32 @@ async fn dtfs_csi__capabilities() {
             .code(),
         tonic::Code::InvalidArgument
     );
-    // volume_mount_group must be rejected.
+    // Valid decimal volume_mount_group (fsGroup) must be accepted (VOLUME_MOUNT_GROUP).
     let mut grouped = mount_capability();
     if let Some(volume_capability::AccessType::Mount(ref mut m)) = grouped.access_type {
         m.volume_mount_group = "3000".into();
     }
-    assert_eq!(
-        c.create_volume(rejected(name("cap-group"), vec![grouped]))
+    assert!(
+        c.create_volume(rejected(name("cap-group-ok"), vec![grouped]))
             .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::InvalidArgument
+            .is_ok(),
+        "valid decimal volume_mount_group must be accepted"
     );
+    // Invalid volume_mount_group values must be rejected with InvalidArgument.
+    for bad_group in ["not-a-gid", "-1", "+1000", "4294967296", "1000 "] {
+        let mut bad_grouped = mount_capability();
+        if let Some(volume_capability::AccessType::Mount(ref mut m)) = bad_grouped.access_type {
+            m.volume_mount_group = bad_group.into();
+        }
+        assert_eq!(
+            c.create_volume(rejected(name(&format!("cap-group-bad-{bad_group}")), vec![bad_grouped]))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument,
+            "invalid volume_mount_group {bad_group:?} must be rejected"
+        );
+    }
     // Access modes outside 1..=5 must be rejected.
     for mode in [0, 6, 99] {
         assert_eq!(

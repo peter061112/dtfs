@@ -229,6 +229,10 @@ fn supervised_processes(
         && !procs.iter().any(|p| p.name == "dtfs-provisioner")
     {
         let exe = std::env::current_exe().map_err(|e| format!("current executable: {e}"))?;
+        let mut env = BTreeMap::new();
+        if let Some(profiles) = config_bind_profiles(config) {
+            env.insert("DTFS_CSI_BIND_PROFILES".into(), profiles);
+        }
         procs.push(ProcessConfig {
             name: "dtfs-provisioner".into(),
             argv: vec![
@@ -237,11 +241,20 @@ fn supervised_processes(
                 "--config".into(),
                 config_path.to_string_lossy().into_owned(),
             ],
-            env: BTreeMap::new(),
+            env,
             restart_on_clean_exit: true,
         });
     }
     Ok(procs)
+}
+
+fn config_bind_profiles(config: &Config) -> Option<String> {
+    config
+        .node_processes
+        .iter()
+        .find_map(|p| p.env.get("DTFS_CSI_BIND_PROFILES"))
+        .filter(|value| !value.is_empty())
+        .cloned()
 }
 
 fn cmd_run(mode: &str, config_path: &Path) -> Result<i32, CmdError> {
@@ -296,6 +309,14 @@ fn cmd_provision(config_path: &Path) -> Result<i32, CmdError> {
     )
     .map_err(CmdError::Fail)?;
     let kube = k8s::Client::in_cluster().map_err(CmdError::Fail)?;
+    let bind_profiles_raw = std::env::var("DTFS_CSI_BIND_PROFILES")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| config_bind_profiles(&config));
+    let bind_profiles = match bind_profiles_raw {
+        Some(raw) => csidata::parse_bind_profiles(&raw).map_err(CmdError::Usage)?,
+        None => BTreeMap::new(),
+    };
     let mut runtime = provisioner::Provisioner::new(
         node,
         config.namespace.clone(),
@@ -304,7 +325,8 @@ fn cmd_provision(config_path: &Path) -> Result<i32, CmdError> {
         std::sync::Arc::new(dtfs),
         Box::new(provisioner::OsByteSource),
     )
-    .with_default_driver(config.csidata.driver.clone());
+    .with_default_driver(config.csidata.driver.clone())
+    .with_bind_profiles(bind_profiles);
     if config.csidata.server_mode == "fs" {
         // Kernel stack: no HTTP control plane; operate on the hostPath base
         // mount. The base must live inside the single kernel DTFS mount.
@@ -1158,6 +1180,20 @@ mod tests {
             .unwrap()
             .iter()
             .all(|p| p.name != "dtfs-provisioner"));
+        // DTFS_CSI_BIND_PROFILES on the node dtfs-csi process is forwarded to
+        // the inline provisioner so both components share the same profile map.
+        config.node_processes[0].env.insert(
+            "DTFS_CSI_BIND_PROFILES".into(),
+            "ephemeral=/srv/dtfs/.csidata,bos=/srv/dtfs-bos/.csidata".into(),
+        );
+        let with_profiles = supervised_processes(&config, "node", path).unwrap();
+        assert_eq!(
+            with_profiles[1]
+                .env
+                .get("DTFS_CSI_BIND_PROFILES")
+                .map(String::as_str),
+            Some("ephemeral=/srv/dtfs/.csidata,bos=/srv/dtfs-bos/.csidata")
+        );
     }
 
     #[test]

@@ -11,10 +11,62 @@ use std::{
 use tokio::{io::AsyncReadExt, process::Command};
 use tonic::Status;
 
+pub const DEFAULT_ALLOWED_KERNEL_PREFIXES: &str = "5.15.,6.8.";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KernelNodePolicy {
+    #[default]
+    SpotOnly,
+    DedicatedOrSpot,
+}
+
+impl KernelNodePolicy {
+    pub fn parse(raw: &str) -> Result<Self, Status> {
+        match raw.trim() {
+            "spot-only" => Ok(Self::SpotOnly),
+            "dedicated-or-spot" => Ok(Self::DedicatedOrSpot),
+            other => Err(Status::invalid_argument(format!(
+                "DTFS_KERNEL_NODE_POLICY must be spot-only or dedicated-or-spot, not {other:?}"
+            ))),
+        }
+    }
+}
+
+pub fn default_allowed_prefixes() -> Vec<String> {
+    parse_allowed_prefixes(DEFAULT_ALLOWED_KERNEL_PREFIXES)
+        .expect("default allowed kernel prefixes are valid")
+}
+
+pub fn parse_allowed_prefixes(raw: &str) -> Result<Vec<String>, Status> {
+    let mut prefixes = Vec::new();
+    for part in raw.split(',') {
+        let prefix = part.trim();
+        if prefix.is_empty()
+            || prefix.len() > 64
+            || !prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return Err(Status::invalid_argument(format!(
+                "DTFS_KERNEL_ALLOWED_PREFIXES contains invalid prefix {part:?}"
+            )));
+        }
+        prefixes.push(prefix.to_owned());
+    }
+    if prefixes.is_empty() {
+        return Err(Status::invalid_argument(
+            "DTFS_KERNEL_ALLOWED_PREFIXES must list at least one kernel release prefix",
+        ));
+    }
+    Ok(prefixes)
+}
+
 #[derive(Clone)]
 pub struct KernelMount {
     pub(crate) server: SocketAddrV4,
     guard_binary: PathBuf,
+    allowed_prefixes: Vec<String>,
+    node_policy: KernelNodePolicy,
 }
 #[derive(Deserialize)]
 struct Evidence {
@@ -51,7 +103,31 @@ impl KernelMount {
         Ok(Self {
             server,
             guard_binary,
+            allowed_prefixes: default_allowed_prefixes(),
+            node_policy: KernelNodePolicy::default(),
         })
+    }
+    pub fn with_policy(
+        mut self,
+        allowed_prefixes: Vec<String>,
+        node_policy: KernelNodePolicy,
+    ) -> Result<Self, Status> {
+        if allowed_prefixes.is_empty()
+            || allowed_prefixes.iter().any(|prefix| {
+                prefix.is_empty()
+                    || prefix.len() > 64
+                    || !prefix
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            })
+        {
+            return Err(Status::invalid_argument(
+                "DTFS_KERNEL_ALLOWED_PREFIXES must contain valid non-empty prefixes",
+            ));
+        }
+        self.allowed_prefixes = allowed_prefixes;
+        self.node_policy = node_policy;
+        Ok(self)
     }
     pub(crate) async fn verify(
         &self,
@@ -100,7 +176,14 @@ impl KernelMount {
                 .duration_since(UNIX_EPOCH)
                 .map_err(|_| Status::failed_precondition("node clock invalid"))?
                 .as_secs();
-            verify_evidence(&output, node_id, local_kernel.trim(), now)
+            verify_evidence_with_policy(
+                &output,
+                node_id,
+                local_kernel.trim(),
+                now,
+                &self.allowed_prefixes,
+                self.node_policy,
+            )
         };
         let result = tokio::time::timeout(Duration::from_secs(30), operation).await;
         match result {
@@ -143,16 +226,41 @@ fn verify_guard_file(path: &Path) -> Result<(), Status> {
     }
     Ok(())
 }
+#[cfg(test)]
 fn verify_evidence(bytes: &[u8], node_id: &str, kernel: &str, now: u64) -> Result<(), Status> {
+    verify_evidence_with_policy(
+        bytes,
+        node_id,
+        kernel,
+        now,
+        &default_allowed_prefixes(),
+        KernelNodePolicy::default(),
+    )
+}
+fn verify_evidence_with_policy(
+    bytes: &[u8],
+    node_id: &str,
+    kernel: &str,
+    now: u64,
+    allowed_prefixes: &[String],
+    node_policy: KernelNodePolicy,
+) -> Result<(), Status> {
     let evidence: Evidence = serde_json::from_slice(bytes)
         .map_err(|_| Status::failed_precondition("Spot guard returned invalid evidence"))?;
+    let spot_ok = match node_policy {
+        KernelNodePolicy::SpotOnly => evidence.spot,
+        KernelNodePolicy::DedicatedOrSpot => true,
+    };
+    let kernel_ok = allowed_prefixes
+        .iter()
+        .any(|prefix| !prefix.is_empty() && kernel.starts_with(prefix));
     if evidence.node_id != node_id
         || evidence.provider_id.is_empty()
         || evidence.provider_id.len() > 512
-        || !evidence.spot
+        || !spot_ok
         || !evidence.exclusive
         || evidence.kernel != kernel
-        || !kernel.starts_with("5.15.")
+        || !kernel_ok
         || evidence.verified_at > now.saturating_add(5)
         || now.saturating_sub(evidence.verified_at) > 30
     {
@@ -200,6 +308,113 @@ mod tests {
             );
         }
         assert!(verify_evidence(b"{}", "dtfs-spot-0", "5.15.0-test", 1005).is_err());
+    }
+    #[test]
+    fn dedicated_or_spot_policy_allows_6_8_exclusive_and_fails_closed() {
+        let prefixes = default_allowed_prefixes();
+        let dedicated_68 = serde_json::json!({
+            "node_id": "dtfs-bos-0",
+            "provider_id": "cce://i-dedicated",
+            "spot": false,
+            "exclusive": true,
+            "kernel": "6.8.0-124-generic",
+            "verified_at": 2000
+        });
+        assert!(verify_evidence_with_policy(
+            &serde_json::to_vec(&dedicated_68).unwrap(),
+            "dtfs-bos-0",
+            "6.8.0-124-generic",
+            2005,
+            &prefixes,
+            KernelNodePolicy::DedicatedOrSpot,
+        )
+        .is_ok());
+        // Spot-only policy still rejects spot=false on 6.8.
+        assert!(verify_evidence_with_policy(
+            &serde_json::to_vec(&dedicated_68).unwrap(),
+            "dtfs-bos-0",
+            "6.8.0-124-generic",
+            2005,
+            &prefixes,
+            KernelNodePolicy::SpotOnly,
+        )
+        .is_err());
+        // Dedicated policy still requires exclusive=true.
+        let mut non_exclusive = dedicated_68.clone();
+        non_exclusive["exclusive"] = serde_json::json!(false);
+        assert!(verify_evidence_with_policy(
+            &serde_json::to_vec(&non_exclusive).unwrap(),
+            "dtfs-bos-0",
+            "6.8.0-124-generic",
+            2005,
+            &prefixes,
+            KernelNodePolicy::DedicatedOrSpot,
+        )
+        .is_err());
+        // Disallowed kernel release (6.1.0) is rejected even when evidence and local kernel match.
+        let mut bad_kernel = dedicated_68.clone();
+        bad_kernel["kernel"] = serde_json::json!("6.1.0");
+        assert!(verify_evidence_with_policy(
+            &serde_json::to_vec(&bad_kernel).unwrap(),
+            "dtfs-bos-0",
+            "6.1.0",
+            2005,
+            &prefixes,
+            KernelNodePolicy::DedicatedOrSpot,
+        )
+        .is_err());
+        // Stale evidence and mismatched node_id remain rejected under dedicated-or-spot.
+        assert!(verify_evidence_with_policy(
+            &serde_json::to_vec(&dedicated_68).unwrap(),
+            "other-node",
+            "6.8.0-124-generic",
+            2005,
+            &prefixes,
+            KernelNodePolicy::DedicatedOrSpot,
+        )
+        .is_err());
+        assert!(verify_evidence_with_policy(
+            &serde_json::to_vec(&dedicated_68).unwrap(),
+            "dtfs-bos-0",
+            "6.8.0-124-generic",
+            2050,
+            &prefixes,
+            KernelNodePolicy::DedicatedOrSpot,
+        )
+        .is_err());
+    }
+    #[test]
+    fn kernel_policy_and_prefix_parsers_fail_closed() {
+        assert_eq!(
+            KernelNodePolicy::parse("spot-only").unwrap(),
+            KernelNodePolicy::SpotOnly
+        );
+        assert_eq!(
+            KernelNodePolicy::parse("dedicated-or-spot").unwrap(),
+            KernelNodePolicy::DedicatedOrSpot
+        );
+        for bad in ["", "any", "dedicated", "spot"] {
+            assert!(KernelNodePolicy::parse(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            parse_allowed_prefixes("5.15., 6.8.").unwrap(),
+            vec!["5.15.".to_string(), "6.8.".to_string()]
+        );
+        for bad in ["", ",", "5.15.,", ",6.8.", "5.15.,6.8/bad", "5.15. extra"] {
+            assert!(parse_allowed_prefixes(bad).is_err(), "{bad:?}");
+        }
+        assert!(
+            KernelMount::new("192.0.2.10:9841", "/opt/dtfs/kernel/preflight.py".into())
+                .unwrap()
+                .with_policy(vec!["6.8.".into()], KernelNodePolicy::DedicatedOrSpot)
+                .is_ok()
+        );
+        assert!(
+            KernelMount::new("192.0.2.10:9841", "/opt/dtfs/kernel/preflight.py".into())
+                .unwrap()
+                .with_policy(vec![], KernelNodePolicy::DedicatedOrSpot)
+                .is_err()
+        );
     }
     #[test]
     fn native_transport_is_explicit_and_guard_is_not_volume_controlled() {

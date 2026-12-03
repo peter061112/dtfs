@@ -1213,11 +1213,31 @@ impl PreparedCheckpoint {
                         .saturating_add(overwrite_slots)
                         .saturating_mul(PACK_LOCATION_BYTES)
                         .saturating_add(32); // pack_locations field and braces
-                    let mut headroom = CheckpointHeadroom(self.max_bytes.saturating_sub(reserved));
-                    if serde_json::to_writer(&mut headroom, &full.metadata).is_err() {
-                        return Ok(short);
-                    }
-                    slots = slots.min(headroom.0 / PACK_LOCATION_BYTES);
+                    let avail = if self.segmented {
+                        // v2 manifests only carry segment refs + pack_locations,
+                        // never the inline inode tree; serializing the full
+                        // monolithic tree here burns seconds in data_ms and
+                        // overflows max_bytes, disabling short-base packing.
+                        let est_segs = full
+                            .metadata
+                            .tree
+                            .inodes
+                            .len()
+                            .div_ceil(self.segment_inodes.max(1))
+                            .max(1);
+                        let manifest_base = est_segs
+                            .saturating_mul(256)
+                            .saturating_add(4096);
+                        self.max_bytes.saturating_sub(reserved.saturating_add(manifest_base))
+                    } else {
+                        let mut headroom =
+                            CheckpointHeadroom(self.max_bytes.saturating_sub(reserved));
+                        if serde_json::to_writer(&mut headroom, &full.metadata).is_err() {
+                            return Ok(short);
+                        }
+                        headroom.0
+                    };
+                    slots = slots.min(avail / PACK_LOCATION_BYTES);
                     if slots == 0 {
                         return Ok(short);
                     }
@@ -1343,6 +1363,7 @@ impl PreparedCheckpoint {
                 |id| self.chunks.persist_with_limit(id, object_limit),
             )?;
         }
+        self.chunks.backend().flush_data_barrier()?;
         Ok(())
     }
     fn persist_pending<T: Send>(
@@ -2164,6 +2185,10 @@ pub struct Fs {
     /// monotonic generation check that refuses to move the root backwards.
     fence: Arc<fencing::RootFencer>,
     durable_chunks: DurableChunks,
+    /// Per-call write mtime policy (0.1.5): threaded around commit sites under
+    /// `&mut Fs` so delayed writeback (`KEEP_MTIME` / `SET_MTIME`) never
+    /// clobbers explicit `utimensat` or client write timestamps.
+    active_write_mtime: crate::model::WriteMtime,
     /// D11-A incremental persist: mono epoch and per-inode-range stamp
     /// (`range_gen[ino / segment_inodes] = range_epoch` at the last touch).
     range_epoch: u64,
@@ -2292,6 +2317,7 @@ impl Fs {
             durable_generation: 0,
             fence,
             durable_chunks: DurableChunks::default(),
+            active_write_mtime: crate::model::WriteMtime::Now,
             range_epoch: 0,
             range_gen: Vec::new(),
             published_segments: None,
@@ -3310,8 +3336,8 @@ impl Fs {
             .logical_file_bytes
             .checked_add(Self::logical_size(&inode))
             .ok_or_else(|| Error::new(libc::EOVERFLOW, "logical size overflow"))?;
-        if stat.size != 0 {
-            self.invalidate_subtree_quota_validation();
+        if stat.size != 0 && self.dir_has_ancestor_quota(parent)? {
+            self.debit_or_invalidate_subtree_quota_headroom(stat.size);
         }
         self.tree.next_ino = next;
         self.tree.inodes.insert(ino, Arc::new(inode));
@@ -3332,8 +3358,22 @@ impl Fs {
     /// `INO_LEASE(41)` (`R1`). Allocated compactly from `self.tree.next_ino`
     /// so segmented checkpoint range stamps remain dense in memory.
     pub fn lease_inodes(&mut self, requested: u32) -> Result<(u64, u32)> {
-        let count = requested.clamp(1, 65_536);
-        let base = self.tree.next_ino.max(2);
+        self.lease_inodes_from(requested, 0)
+    }
+
+    /// Allocate a contiguous inode lease `[base, base + count)` starting at or
+    /// above `min_base` (client-observed inode high-water mark so an unclean
+    /// server restart whose checkpoint rewound `tree.next_ino` never re-issues
+    /// inode numbers still live in a reconnecting client's icache). Also
+    /// enforces `limits.max_inodes` synchronously before issuing new leases.
+    pub fn lease_inodes_from(&mut self, requested: u32, min_base: u64) -> Result<(u64, u32)> {
+        let live = self.tree.inodes.len();
+        if live >= self.limits.max_inodes {
+            return Err(Error::new(libc::ENOSPC, "inode quota exceeded"));
+        }
+        let remaining = (self.limits.max_inodes - live).min(u32::MAX as usize) as u32;
+        let count = requested.clamp(1, 65_536).min(remaining);
+        let base = self.tree.next_ino.max(min_base).max(2);
         let next = base
             .checked_add(count as u64)
             .ok_or_else(|| Error::new(libc::ENOSPC, "inode space exhausted"))?;
@@ -3447,8 +3487,8 @@ impl Fs {
             .logical_file_bytes
             .checked_add(Self::logical_size(&inode))
             .ok_or_else(|| Error::new(libc::EOVERFLOW, "logical size overflow"))?;
-        if inode.stat.size != 0 {
-            self.invalidate_subtree_quota_validation();
+        if inode.stat.size != 0 && self.dir_has_ancestor_quota(dir_ino)? {
+            self.debit_or_invalidate_subtree_quota_headroom(inode.stat.size);
         }
         if ino >= self.tree.next_ino {
             self.tree.next_ino = ino.saturating_add(1);
@@ -3586,13 +3626,13 @@ impl Fs {
             return Err(Error::new(libc::ENOSPC, "inode quota exceeded"));
         }
         let is_dir = self.inode(ino)?.stat.kind == Kind::Dir;
-        if is_dir && self.subtree(ino)?.contains(&new_dir) {
+        if is_dir && self.is_dir_ancestor(ino, new_dir)? {
             return Err(Error::new(libc::EINVAL, "rename directory into itself"));
         }
         if let Some(d) = nde {
             let n = self.inode(d)?;
             if flags & 2 != 0 {
-                if n.stat.kind == Kind::Dir && self.subtree(d)?.contains(&old_dir) {
+                if n.stat.kind == Kind::Dir && self.is_dir_ancestor(d, old_dir)? {
                     return Err(Error::new(libc::EINVAL, "exchange creates cycle"));
                 }
             } else {
@@ -3607,7 +3647,7 @@ impl Fs {
                 }
             }
         }
-        if old_dir != new_dir {
+        if old_dir != new_dir && self.dirs_cross_quota_boundary(old_dir, new_dir)? {
             self.invalidate_subtree_quota_validation();
         }
         if is_dir {
@@ -3708,7 +3748,10 @@ impl Fs {
                 "journal link conflict",
             ));
         }
-        self.invalidate_subtree_quota_validation();
+        let link_size = self.inode(ino)?.stat.size;
+        if link_size != 0 && self.dir_has_ancestor_quota(dir_ino)? {
+            self.debit_or_invalidate_subtree_quota_headroom(link_size);
+        }
         let p = self.mutable(dir_ino)?;
         p.dirent_cookie_assign(name)?;
         Arc::make_mut(&mut p.children).insert(name.to_owned(), ino);
@@ -4569,10 +4612,138 @@ impl Fs {
         }
         Ok(seen)
     }
-    fn subtree_bytes(&self, inodes: &BTreeSet<u64>) -> Option<u64> {
-        inodes.iter().try_fold(0u64, |total, ino| {
-            total.checked_add(self.tree.inodes[ino].stat.size)
+    /// Returns true when directory `ancestor` is `desc` itself or an ancestor of
+    /// directory `desc`, walking directory `.parent` backlinks in O(depth).
+    fn is_dir_ancestor(&self, ancestor: u64, mut desc: u64) -> Result<bool> {
+        let limit = self.tree.inodes.len();
+        for _ in 0..=limit {
+            if desc == ancestor {
+                return Ok(true);
+            }
+            if desc == self.tree.root {
+                return Ok(false);
+            }
+            let node = self.inode(desc)?;
+            if node.stat.kind != Kind::Dir
+                || node.stat.nlink == 0
+                || node.parent == 0
+                || node.parent == desc
+            {
+                return Ok(false);
+            }
+            desc = node.parent;
+        }
+        Err(Error::new(libc::EIO, "directory ancestry cycle"))
+    }
+
+    /// Collects the quota-root ancestors enclosing `dir` (including `dir`
+    /// itself) in bottom-up order, or `None` when ancestry passes through a
+    /// detached or non-directory node.
+    fn dir_ancestor_quotas(&self, mut dir: u64) -> Result<Option<Vec<u64>>> {
+        if self.quotas.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut out = Vec::new();
+        let limit = self.tree.inodes.len();
+        for _ in 0..=limit {
+            let node = self.inode(dir)?;
+            if node.stat.kind != Kind::Dir {
+                return Ok(None);
+            }
+            if dir != self.tree.root && node.stat.nlink == 0 {
+                return Ok(None);
+            }
+            if self.quotas.contains_key(&dir) {
+                out.push(dir);
+            }
+            if dir == self.tree.root {
+                return Ok(Some(out));
+            }
+            if node.parent == 0 || node.parent == dir {
+                return Ok(None);
+            }
+            dir = node.parent;
+        }
+        Err(Error::new(libc::EIO, "directory ancestry cycle"))
+    }
+
+    /// True when `dir` is enclosed by at least one quota root (or when its
+    /// ancestry is detached/unknown and must be treated conservatively).
+    fn dir_has_ancestor_quota(&self, mut dir: u64) -> Result<bool> {
+        if self.quotas.is_empty() {
+            return Ok(false);
+        }
+        let limit = self.tree.inodes.len();
+        for _ in 0..=limit {
+            let node = self.inode(dir)?;
+            if node.stat.kind != Kind::Dir {
+                return Ok(true);
+            }
+            if dir != self.tree.root && node.stat.nlink == 0 {
+                return Ok(true);
+            }
+            if self.quotas.contains_key(&dir) {
+                return Ok(true);
+            }
+            if dir == self.tree.root {
+                return Ok(false);
+            }
+            if node.parent == 0 || node.parent == dir {
+                return Ok(true);
+            }
+            dir = node.parent;
+        }
+        Err(Error::new(libc::EIO, "directory ancestry cycle"))
+    }
+
+    /// True when moving entries between `old_dir` and `new_dir` crosses a
+    /// subtree quota boundary (their enclosing quota-root sets differ or are
+    /// indeterminate). Intra-quota renames preserve every quota's byte usage.
+    fn dirs_cross_quota_boundary(&self, old_dir: u64, new_dir: u64) -> Result<bool> {
+        if self.quotas.is_empty() || old_dir == new_dir {
+            return Ok(false);
+        }
+        Ok(match (
+            self.dir_ancestor_quotas(old_dir)?,
+            self.dir_ancestor_quotas(new_dir)?,
+        ) {
+            (Some(old_q), Some(new_q)) => old_q != new_q,
+            _ => true,
         })
+    }
+
+    /// Single-pass DFS summing `stat.size` over the subtree rooted at `root`
+    /// (deduplicating hardlinked non-directories) and testing whether `target`
+    /// is reachable under `root`, without allocating a `BTreeSet` for
+    /// single-link inodes.
+    fn subtree_usage_and_contains(
+        &self,
+        root: u64,
+        target: Option<u64>,
+    ) -> Result<(Option<u64>, bool)> {
+        let mut todo = vec![root];
+        let mut seen_multi = HashSet::<u64>::new();
+        let mut visited = 0usize;
+        let mut total = Some(0u64);
+        let mut found = false;
+        while let Some(ino) = todo.pop() {
+            let node = self.inode(ino)?;
+            if node.stat.kind != Kind::Dir && node.stat.nlink > 1 && !seen_multi.insert(ino) {
+                continue;
+            }
+            visited += 1;
+            if visited > self.limits.max_inodes {
+                return Err(Error::new(libc::EOVERFLOW, "subtree too large"));
+            }
+            if target == Some(ino) {
+                found = true;
+            }
+            total = total.and_then(|acc| acc.checked_add(node.stat.size));
+            if node.stat.kind == Kind::Dir {
+                todo.extend(node.children.values().copied());
+            }
+        }
+        Ok((total, found))
     }
 
     pub(crate) fn known_subtree_quota_headroom(&self) -> Option<u64> {
@@ -4598,6 +4769,22 @@ impl Fs {
         }
     }
 
+    /// Conservatively accounts for unchecked namespace byte growth (symlink or
+    /// hardlink inside a quota subtree). Debits certified headroom in O(1) when
+    /// it can absorb `bytes`; invalidates only when `bytes` could exceed a
+    /// quota limit.
+    fn debit_or_invalidate_subtree_quota_headroom(&mut self, bytes: u64) {
+        if bytes == 0 || self.quotas.is_empty() {
+            return;
+        }
+        let headroom = self.subtree_quota_headroom.get_mut();
+        if *headroom != UNKNOWN_SUBTREE_QUOTA_HEADROOM {
+            *headroom = headroom
+                .checked_sub(bytes)
+                .unwrap_or(UNKNOWN_SUBTREE_QUOTA_HEADROOM);
+        }
+    }
+
     fn check_subtree_quota(&self, ino: u64, extra: u64, error: &'static str) -> Result<()> {
         if self
             .known_subtree_quota_headroom()
@@ -4606,15 +4793,12 @@ impl Fs {
             return Ok(());
         }
         let mut minimum = Some(UNKNOWN_SUBTREE_QUOTA_HEADROOM - 1);
-        for (root, limit) in &self.quotas {
-            let tree = self.subtree(*root)?;
-            let affected = tree.contains(&ino);
+        for (&root, &limit) in &self.quotas {
+            let (used, affected) = self.subtree_usage_and_contains(root, Some(ino))?;
             if !affected && minimum.is_none() {
                 continue;
             }
-            let headroom = self
-                .subtree_bytes(&tree)
-                .and_then(|used| limit.checked_sub(used));
+            let headroom = used.and_then(|used| limit.checked_sub(used));
             if affected && headroom.is_none_or(|headroom| extra > headroom) {
                 return Err(Error::new(libc::EDQUOT, error));
             }
@@ -4768,6 +4952,7 @@ impl Fs {
         len: usize,
         additional: usize,
     ) -> Result<()> {
+        let write_mtime = self.active_write_mtime;
         let inode = self.mutable(ino)?;
         let groups = Arc::make_mut(&mut inode.overlay_groups);
         let mut removed = 0;
@@ -4775,7 +4960,7 @@ impl Fs {
             removed += usize::from(groups.remove(&key).is_some());
         }
         groups.insert(group, hash);
-        inode.touched();
+        inode.touched_with_mtime(write_mtime);
         self.group_entries = self.group_entries + additional - removed;
         self.changed();
         if additional != 0 {
@@ -5081,6 +5266,7 @@ impl Fs {
         layout: Option<PageLayoutUpdate>,
     ) -> Result<()> {
         let key = page_key(offset);
+        let write_mtime = self.active_write_mtime;
         let inode = self.mutable(ino)?;
         let layout_usage = layout.map(|update| {
             if let Some(base) = update.new_base {
@@ -5097,7 +5283,7 @@ impl Fs {
             groups.remove(&group);
         }
         groups.insert(key, hash);
-        inode.touched();
+        inode.touched_with_mtime(write_mtime);
         let linked = inode.stat.nlink != 0;
         self.group_entries = self.group_entries + additional - removed;
         if let Some((logical_file_bytes, growth)) = layout_usage {
@@ -5548,6 +5734,17 @@ impl Fs {
         Ok(())
     }
 
+    pub fn with_write_mtime<T>(
+        &mut self,
+        mtime: crate::model::WriteMtime,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let prev = std::mem::replace(&mut self.active_write_mtime, mtime);
+        let out = f(self);
+        self.active_write_mtime = prev;
+        out
+    }
+
     pub fn write(
         &mut self,
         ino: u64,
@@ -5646,9 +5843,10 @@ impl Fs {
                 data,
             )? {
                 let hash = self.store_overwrite_pack(&n.chunks, pack)?;
+                let write_mtime = self.active_write_mtime;
                 let inode = self.mutable(ino)?;
                 Arc::make_mut(&mut inode.overlays).insert(first_index, hash);
-                inode.touched();
+                inode.touched_with_mtime(write_mtime);
                 self.changed();
                 return Ok(data.len());
             }
@@ -5695,6 +5893,7 @@ impl Fs {
             map.insert(index, hash);
             pos += take;
         }
+        let write_mtime = self.active_write_mtime;
         let n = self.mutable(ino)?;
         n.chunks = Arc::new(map);
         let last_index = (end - 1) / CHUNK as u64;
@@ -5706,7 +5905,7 @@ impl Fs {
         }
         let removed = remove_groups(&mut n.overlay_groups, first_index, last_index);
         n.stat.size = size;
-        n.touched();
+        n.touched_with_mtime(write_mtime);
         self.group_entries -= removed;
         self.logical_file_bytes = logical_file_bytes;
         self.charge_subtree_quota_growth(growth);
@@ -5842,6 +6041,7 @@ impl Fs {
         hash: String,
     ) -> Result<usize> {
         let index = offset / CHUNK as u64;
+        let write_mtime = self.active_write_mtime;
         let inode = self.mutable(ino)?;
         let growth = size.saturating_sub(inode.stat.size);
         Arc::make_mut(&mut inode.chunks).insert(index, hash);
@@ -5850,7 +6050,7 @@ impl Fs {
         }
         let removed = remove_groups(&mut inode.overlay_groups, index, index);
         inode.stat.size = size;
-        inode.touched();
+        inode.touched_with_mtime(write_mtime);
         self.group_entries -= removed;
         self.logical_file_bytes = logical_file_bytes;
         self.charge_subtree_quota_growth(growth);
@@ -6022,7 +6222,10 @@ impl Fs {
         if self.inode(p)?.children.contains_key(&name) {
             return Err(Error::new(libc::EEXIST, "target exists"));
         }
-        self.invalidate_subtree_quota_validation();
+        let link_size = self.inode(source)?.stat.size;
+        if link_size != 0 && self.dir_has_ancestor_quota(p)? {
+            self.debit_or_invalidate_subtree_quota_headroom(link_size);
+        }
         let parent_node = self.mutable(p)?;
         parent_node.dirent_cookie_assign(&name)?;
         Arc::make_mut(&mut parent_node.children).insert(name, source);
@@ -6067,14 +6270,14 @@ impl Fs {
             return Err(Error::new(libc::ENOENT, "exchange target missing"));
         }
         let is_dir = self.inode(ino)?.stat.kind == Kind::Dir;
-        if is_dir && self.subtree(ino)?.contains(&tp) {
+        if is_dir && self.is_dir_ancestor(ino, tp)? {
             return Err(Error::new(libc::EINVAL, "rename directory into itself"));
         }
         if let Some(d) = dest {
             self.sticky(tp, d, id)?;
             let n = self.inode(d)?;
             if flags & 2 != 0 {
-                if n.stat.kind == Kind::Dir && self.subtree(d)?.contains(&sp) {
+                if n.stat.kind == Kind::Dir && self.is_dir_ancestor(d, sp)? {
                     return Err(Error::new(libc::EINVAL, "exchange creates cycle"));
                 }
             } else {
@@ -6089,8 +6292,8 @@ impl Fs {
                 }
             }
         }
-        // Cross-parent moves can increase the reachable bytes of a quota.
-        if sp != tp {
+        // Only cross-quota-boundary moves can increase the reachable bytes of a quota.
+        if sp != tp && self.dirs_cross_quota_boundary(sp, tp)? {
             self.invalidate_subtree_quota_validation();
         }
         // Update directory backlinks alongside the atomic dentry mutation.
@@ -6853,6 +7056,18 @@ impl Fs {
         }))
     }
     pub fn finish_checkpoint(&mut self, generation: u64, success: bool) {
+        let _ = self.finish_checkpoint_defer_drop(generation, success);
+    }
+
+    /// Close a checkpoint window and return any large replaced in-memory sets
+    /// (e.g. the previous `DurableChunks` full set) so the caller can drop them
+    /// after releasing the exclusive `Fs` write lock.
+    pub fn finish_checkpoint_defer_drop(
+        &mut self,
+        generation: u64,
+        success: bool,
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        let mut deferred_drop: Option<Box<dyn std::any::Any + Send>> = None;
         // Admission v2 tier 1: the persist is over (published or failed);
         // release the in-flight accounting before anything else so waiting
         // writers are admitted as soon as the capture is no longer pending.
@@ -6898,7 +7113,11 @@ impl Fs {
             match capture {
                 CheckpointCapture::Full => {
                     if !deferred_missing {
-                        self.durable_chunks = DurableChunks::from_full(completed);
+                        let old = std::mem::replace(
+                            &mut self.durable_chunks,
+                            DurableChunks::from_full(completed),
+                        );
+                        deferred_drop = Some(Box::new(old));
                         self.sparse_folds = 0;
                     }
                 }
@@ -6926,6 +7145,7 @@ impl Fs {
             // The failed capture and subsequent writes now share the last durable base.
             self.page_edits = None;
         }
+        deferred_drop
     }
     /// Format of the last decoded checkpoint root: 0 unknown, 1 v1, 2 v2.
     pub fn checkpoint_read_format(&self) -> u64 {
@@ -7699,7 +7919,8 @@ impl Fs {
         }
         let ino = self.resolve(path, id)?;
         let headroom = self
-            .subtree_bytes(&self.subtree(ino)?)
+            .subtree_usage_and_contains(ino, None)?
+            .0
             .and_then(|used| bytes.checked_sub(used))
             .filter(|_| bytes <= self.limits.logical_bytes)
             .ok_or_else(|| Error::new(libc::EDQUOT, "invalid quota capacity"))?;
@@ -7717,10 +7938,9 @@ impl Fs {
     pub fn quota_get(&self, path: &str, id: &Identity) -> Result<(u64, u64)> {
         let ino = self.resolve(path, id)?;
         let used = self
-            .subtree(ino)?
-            .iter()
-            .map(|i| self.tree.inodes[i].stat.size)
-            .sum::<u64>();
+            .subtree_usage_and_contains(ino, None)?
+            .0
+            .ok_or_else(|| Error::new(libc::EOVERFLOW, "subtree size overflow"))?;
         Ok((
             self.quotas
                 .get(&ino)
@@ -7869,6 +8089,23 @@ impl Fs {
     }
     pub fn gc(&self) -> Result<u64> {
         self.gc_with_staged(std::iter::empty())
+    }
+    /// All backend data object keys (`chunks/<id>` and `group-packs/<pack>`)
+    /// currently reachable from the live tree, snapshots, durable root,
+    /// in-flight checkpoints, open handles, and read leases.
+    pub fn live_backend_data_keys(&self) -> Result<BTreeSet<String>> {
+        let mut digests = self.checkpoint_chunks().0;
+        self.extend_live_pins(&mut digests);
+        self.durable_chunks.extend_into(&mut digests);
+        let packs = self.chunks.pack_locations(&digests)?;
+        let mut keys = BTreeSet::new();
+        for id in &digests {
+            keys.insert(format!("chunks/{id}"));
+        }
+        for loc in packs.values() {
+            keys.insert(format!("group-packs/{}", loc.pack));
+        }
+        Ok(keys)
     }
     fn store_short_base(
         &self,

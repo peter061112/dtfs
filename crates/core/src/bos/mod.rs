@@ -238,22 +238,64 @@ impl Backend for MultiBucketBackend {
     }
 
     fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
-        // A prefix may span buckets (e.g. "chunks/"); merge listings.
-        let mut out = Vec::new();
-        for (index, entry) in self.buckets.iter().enumerate() {
-            match entry.backend.list_prefix(prefix) {
-                Ok(keys) if self.fixed => {
-                    for key in keys {
-                        if self.route_index(&key)? != index {
-                            return Err(Error::new(libc::EIO, "object in unexpected shard"));
+        // A prefix may span buckets (e.g. "chunks/"); list shards in parallel
+        // and merge deterministically.
+        let shard_lists: Vec<Result<Vec<String>>> = if self.buckets.len() <= 1 {
+            self.buckets
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| match entry.backend.list_prefix(prefix) {
+                    Ok(keys) if self.fixed => {
+                        for key in &keys {
+                            if self.route_index(key)? != index {
+                                return Err(Error::new(libc::EIO, "object in unexpected shard"));
+                            }
                         }
-                        out.push(key);
+                        Ok(keys)
                     }
-                }
-                Ok(mut keys) => out.append(&mut keys),
-                Err(e) if !self.fixed && e.code == libc::ENOSYS => {}
-                Err(e) => return Err(e),
-            }
+                    Ok(keys) => Ok(keys),
+                    Err(e) if !self.fixed && e.code == libc::ENOSYS => Ok(Vec::new()),
+                    Err(e) => Err(e),
+                })
+                .collect()
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = self
+                    .buckets
+                    .iter()
+                    .enumerate()
+                    .map(|(index, entry)| {
+                        scope.spawn(move || match entry.backend.list_prefix(prefix) {
+                            Ok(keys) if self.fixed => {
+                                for key in &keys {
+                                    if self.route_index(key)? != index {
+                                        return Err(Error::new(
+                                            libc::EIO,
+                                            "object in unexpected shard",
+                                        ));
+                                    }
+                                }
+                                Ok(keys)
+                            }
+                            Ok(keys) => Ok(keys),
+                            Err(e) if !self.fixed && e.code == libc::ENOSYS => Ok(Vec::new()),
+                            Err(e) => Err(e),
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .map_err(|_| Error::new(libc::EIO, "bucket list thread panicked"))?
+                    })
+                    .collect()
+            })
+        };
+        let mut out = Vec::new();
+        for res in shard_lists {
+            out.append(&mut res?);
         }
         out.sort();
         out.dedup();
@@ -264,31 +306,80 @@ impl Backend for MultiBucketBackend {
         &self,
         prefix: &str,
     ) -> Result<Vec<crate::storage::ListedObject>> {
+        let shard_items: Vec<Result<Vec<crate::storage::ListedObject>>> = if self.buckets.len() <= 1
+        {
+            self.buckets
+                .iter()
+                .enumerate()
+                .map(
+                    |(index, entry)| match entry.backend.list_prefix_meta(prefix) {
+                        Ok(items) if self.fixed => {
+                            for item in &items {
+                                if self.route_index(&item.key)? != index {
+                                    return Err(Error::new(
+                                        libc::EIO,
+                                        "object in unexpected shard",
+                                    ));
+                                }
+                            }
+                            Ok(items)
+                        }
+                        Ok(items) => Ok(items),
+                        Err(e) if !self.fixed && e.code == libc::ENOSYS => Ok(Vec::new()),
+                        Err(e) => Err(e),
+                    },
+                )
+                .collect()
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = self
+                    .buckets
+                    .iter()
+                    .enumerate()
+                    .map(|(index, entry)| {
+                        scope.spawn(move || match entry.backend.list_prefix_meta(prefix) {
+                            Ok(items) if self.fixed => {
+                                for item in &items {
+                                    if self.route_index(&item.key)? != index {
+                                        return Err(Error::new(
+                                            libc::EIO,
+                                            "object in unexpected shard",
+                                        ));
+                                    }
+                                }
+                                Ok(items)
+                            }
+                            Ok(items) => Ok(items),
+                            Err(e) if !self.fixed && e.code == libc::ENOSYS => Ok(Vec::new()),
+                            Err(e) => Err(e),
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().map_err(|_| {
+                            Error::new(libc::EIO, "bucket list_meta thread panicked")
+                        })?
+                    })
+                    .collect()
+            })
+        };
         let mut by_key: std::collections::BTreeMap<String, crate::storage::ListedObject> =
             std::collections::BTreeMap::new();
-        for (index, entry) in self.buckets.iter().enumerate() {
-            match entry.backend.list_prefix_meta(prefix) {
-                Ok(items) if self.fixed => {
-                    for item in items {
-                        if self.route_index(&item.key)? != index {
-                            return Err(Error::new(libc::EIO, "object in unexpected shard"));
-                        }
-                        by_key.insert(item.key.clone(), item);
-                    }
+        for res in shard_items {
+            for item in res? {
+                if self.fixed {
+                    by_key.insert(item.key.clone(), item);
+                } else {
+                    by_key
+                        .entry(item.key.clone())
+                        .and_modify(|prev| {
+                            prev.size = prev.size.max(item.size);
+                            prev.mtime_ns = prev.mtime_ns.max(item.mtime_ns);
+                        })
+                        .or_insert(item);
                 }
-                Ok(items) => {
-                    for item in items {
-                        by_key
-                            .entry(item.key.clone())
-                            .and_modify(|prev| {
-                                prev.size = prev.size.max(item.size);
-                                prev.mtime_ns = prev.mtime_ns.max(item.mtime_ns);
-                            })
-                            .or_insert(item);
-                    }
-                }
-                Err(e) if !self.fixed && e.code == libc::ENOSYS => {}
-                Err(e) => return Err(e),
             }
         }
         Ok(by_key.into_values().collect())
@@ -308,11 +399,36 @@ impl Backend for MultiBucketBackend {
             let index = self.route_index(key)?;
             groups[index].push(key.clone());
         }
-        for (index, batch) in groups.into_iter().enumerate() {
-            if batch.is_empty() {
-                continue;
+        let non_empty: Vec<(usize, Vec<String>)> = groups
+            .into_iter()
+            .enumerate()
+            .filter(|(_, batch)| !batch.is_empty())
+            .collect();
+        if non_empty.len() <= 1 {
+            for (index, batch) in non_empty {
+                self.buckets[index].backend.delete_batch(&batch)?;
             }
-            self.buckets[index].backend.delete_batch(&batch)?;
+            return Ok(());
+        }
+        let results: Vec<Result<()>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = non_empty
+                .into_iter()
+                .map(|(index, batch)| {
+                    let backend = &self.buckets[index].backend;
+                    scope.spawn(move || backend.delete_batch(&batch))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .map_err(|_| Error::new(libc::EIO, "bucket delete thread panicked"))?
+                })
+                .collect()
+        });
+        for res in results {
+            res?;
         }
         Ok(())
     }
@@ -595,6 +711,54 @@ mod tests {
         )
         .unwrap();
         assert!(chunks.backend_is_remote());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_bucket_parallel_list_meta_and_delete_across_five_shards() {
+        let dir = std::env::temp_dir().join(format!(
+            "dtfs-mb-5shard-par-{}-{}",
+            std::process::id(),
+            crate::now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut entries = vec![BucketEntry {
+            role: BucketRole::MetadataData,
+            prefix: "dtfs/shard-0".into(),
+            backend: backend(&dir, "s0"),
+        }];
+        for i in 1..5 {
+            entries.push(BucketEntry {
+                role: BucketRole::Data,
+                prefix: format!("dtfs/shard-{i}"),
+                backend: backend(&dir, &format!("s{i}")),
+            });
+        }
+        let mb = MultiBucketBackend::with_layout(entries, true).unwrap();
+        let mut expected_keys = Vec::new();
+        let mut shards_hit = std::collections::BTreeSet::new();
+        for i in 0u64..50 {
+            let body = format!("shard-payload-{i:04}").into_bytes();
+            let h = crate::storage::digest(&body);
+            let key = format!("chunks/{h}");
+            shards_hit.insert(mb.route_index(&key).unwrap());
+            mb.put(&key, &body).unwrap();
+            expected_keys.push(key);
+        }
+        expected_keys.sort();
+        assert_eq!(shards_hit.len(), 5, "test keys must span all 5 shards");
+
+        let listed = mb.list_prefix("chunks/").unwrap();
+        assert_eq!(listed, expected_keys);
+
+        let listed_meta = mb.list_prefix_meta("chunks/").unwrap();
+        let meta_keys: Vec<String> = listed_meta.iter().map(|m| m.key.clone()).collect();
+        assert_eq!(meta_keys, expected_keys);
+        assert!(listed_meta.iter().all(|m| m.size == 18));
+
+        mb.delete_batch(&expected_keys).unwrap();
+        assert!(mb.list_prefix_meta("chunks/").unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

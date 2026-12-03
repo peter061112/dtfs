@@ -191,12 +191,13 @@ pub fn read(state: &State, body: &[u8], id: &Identity, deadline: Instant) -> Res
 pub fn write(
     state: &State,
     body: &[u8],
+    mtime: dtfs_core::model::WriteMtime,
     id: &Identity,
     mount: u64,
     deadline: Instant,
 ) -> Result<Vec<u8>> {
     let items = parse_write(body)?;
-    Ok(execute_write(state, &items, id, mount, deadline))
+    Ok(execute_write(state, &items, mtime, id, mount, deadline))
 }
 
 fn execute_read(state: &State, items: &[Item], id: &Identity, deadline: Instant) -> Vec<u8> {
@@ -275,6 +276,7 @@ fn pipeline_write(
     state: &State,
     item: Item,
     data: &[u8],
+    mtime: dtfs_core::model::WriteMtime,
     id: &Identity,
     mount: u64,
 ) -> Result<usize> {
@@ -284,7 +286,7 @@ fn pipeline_write(
         let fs = state.fs.read()?;
         lock(&state.claims)?.enforce_strict(&*fs, id.uid, mount, &[item.ino])?;
     }
-    super::raw_io::write(
+    super::raw_io::write_with_mtime(
         super::raw_io::DataRequest {
             operation: super::raw_io::Operation::Write,
             inode: item.ino,
@@ -293,6 +295,7 @@ fn pipeline_write(
             size: data.len(),
         },
         data.to_vec(),
+        mtime,
         id,
         &state.timings,
         None,
@@ -310,6 +313,7 @@ pub(crate) fn write_single(
     fh: u64,
     offset: u64,
     body: &[u8],
+    mtime: dtfs_core::model::WriteMtime,
     id: &Identity,
     mount: u64,
 ) -> Result<Vec<u8>> {
@@ -319,13 +323,14 @@ pub(crate) fn write_single(
         offset,
         size: body.len(),
     };
-    let written = pipeline_write(state, item, body, id, mount)?;
+    let written = pipeline_write(state, item, body, mtime, id, mount)?;
     Ok((written as u64).to_be_bytes().to_vec())
 }
 
 fn execute_write(
     state: &State,
     items: &[WriteItem<'_>],
+    mtime: dtfs_core::model::WriteMtime,
     id: &Identity,
     mount: u64,
     deadline: Instant,
@@ -341,7 +346,7 @@ fn execute_write(
             }
             break;
         }
-        match pipeline_write(state, item.item, item.data, id, mount) {
+        match pipeline_write(state, item.item, item.data, mtime, id, mount) {
             Ok(written) if written <= item.data.len() => {
                 set_record(&mut out, slot, 0, written);
                 state
@@ -621,7 +626,15 @@ mod tests {
             (fixture.target, fixture.handle, 2, b"cde"),
             (fixture.target, 0, 6, b"!"),
         ]);
-        let reply = write(&fixture.state, &frame, &user, 1, deadline()).unwrap();
+        let reply = write(
+            &fixture.state,
+            &frame,
+            dtfs_core::model::WriteMtime::Now,
+            &user,
+            1,
+            deadline(),
+        )
+        .unwrap();
         assert_eq!(
             records(&reply),
             vec![
@@ -652,7 +665,15 @@ mod tests {
             .collect();
         items.push((fixture.denied, 0, 0, b"x"));
         let frame = write_frame(&items);
-        let reply = write(&fixture.state, &frame, &root, 1, deadline()).unwrap();
+        let reply = write(
+            &fixture.state,
+            &frame,
+            dtfs_core::model::WriteMtime::Now,
+            &root,
+            1,
+            deadline(),
+        )
+        .unwrap();
         let mut expected = vec![(0u32, 4096u32); pages.len()];
         expected.push((0, 1));
         assert_eq!(records(&reply), expected);
@@ -670,7 +691,15 @@ mod tests {
         let root = Identity::root();
         let before = fixture.state.fs.lock().unwrap().tree().generation;
         let frame = write_frame(&[(fixture.target, 0, 0, b"zz")]);
-        let reply = write(&fixture.state, &frame, &root, 1, Instant::now()).unwrap();
+        let reply = write(
+            &fixture.state,
+            &frame,
+            dtfs_core::model::WriteMtime::Now,
+            &root,
+            1,
+            Instant::now(),
+        )
+        .unwrap();
         assert_eq!(records(&reply), vec![(libc::ETIMEDOUT as u32, 0)]);
         assert_eq!(fixture.state.fs.lock().unwrap().tree().generation, before);
     }
@@ -699,10 +728,26 @@ mod tests {
                 .unwrap();
         }
         let frame = write_frame(&[(fixture.target, 0, 0, b"zz")]);
-        let reply = write(&fixture.state, &frame, &Identity::root(), 8, deadline()).unwrap();
+        let reply = write(
+            &fixture.state,
+            &frame,
+            dtfs_core::model::WriteMtime::Now,
+            &Identity::root(),
+            8,
+            deadline(),
+        )
+        .unwrap();
         assert_eq!(records(&reply), vec![(libc::EACCES as u32, 0)]);
         // The claim owner may still write.
-        let reply = write(&fixture.state, &frame, &Identity::root(), 7, deadline()).unwrap();
+        let reply = write(
+            &fixture.state,
+            &frame,
+            dtfs_core::model::WriteMtime::Now,
+            &Identity::root(),
+            7,
+            deadline(),
+        )
+        .unwrap();
         assert_eq!(records(&reply), vec![(0, 2)]);
     }
 

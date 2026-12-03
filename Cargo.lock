@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "dtfs-cli"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "dtfs-client",
@@ -321,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "dtfs-client"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "dtfs-core"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "dtfs-csi"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "h2",
@@ -386,7 +386,7 @@ dependencies = [
 
 [[package]]
 name = "dtfs-csi-operator"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "libc",
  "reqwest",
@@ -397,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "dtfs-fuse"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "dtfs-client",
@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "dtfs-gitcache"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "libc",
  "reqwest",
@@ -426,14 +426,14 @@ dependencies = [
 
 [[package]]
 name = "dtfs-gitworktree"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "dtfs-kep-exporter"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "dtfs-core",
  "hex",
@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "dtfs-server"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "dtfs-client",

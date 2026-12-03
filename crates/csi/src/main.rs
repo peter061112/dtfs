@@ -106,15 +106,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
         }
     };
+    if let Some(raw_profiles) = std::env::var("DTFS_CSI_BIND_PROFILES")
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        driver = driver.with_bind_profiles(dtfs_csi::parse_bind_profiles(&raw_profiles)?);
+    }
     match (
         std::env::var("DTFS_KERNEL_SERVER").ok(),
         std::env::var_os("DTFS_KERNEL_GUARD_BINARY"),
     ) {
         (Some(server), Some(guard)) => {
-            driver = driver.with_kernel_mount(dtfs_csi::kernel::KernelMount::new(
-                &server,
-                PathBuf::from(guard),
-            )?);
+            let allowed_prefixes = match std::env::var("DTFS_KERNEL_ALLOWED_PREFIXES")
+                .ok()
+                .filter(|value| !value.is_empty())
+            {
+                Some(raw) => dtfs_csi::kernel::parse_allowed_prefixes(&raw)?,
+                None => dtfs_csi::kernel::default_allowed_prefixes(),
+            };
+            let node_policy = match std::env::var("DTFS_KERNEL_NODE_POLICY")
+                .ok()
+                .filter(|value| !value.is_empty())
+            {
+                Some(raw) => dtfs_csi::kernel::KernelNodePolicy::parse(&raw)?,
+                None => dtfs_csi::kernel::KernelNodePolicy::default(),
+            };
+            driver = driver.with_kernel_mount(
+                dtfs_csi::kernel::KernelMount::new(&server, PathBuf::from(guard))?
+                    .with_policy(allowed_prefixes, node_policy)?,
+            );
         }
         (None, None) => {}
         _ => return Err(

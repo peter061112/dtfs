@@ -3595,7 +3595,7 @@ fn quota_set_cannot_certify_overflowing_subtree_bytes() {
     let root = Identity::root();
     f.fs.create("/v", Kind::Dir, 0o755, &root, None).unwrap();
     let first =
-        f.fs.create("/v/first", Kind::Symlink, 0o777, &root, Some("x"))
+        f.fs.create("/v/first", Kind::File, 0o644, &root, None)
             .unwrap()
             .ino;
     f.fs.create("/v/second", Kind::Symlink, 0o777, &root, Some("y"))
@@ -9202,4 +9202,127 @@ fn zombie_reap_stays_o1_with_50k_live_handles_and_500_zombies() {
     f.fs.unlink("/busy", false, &root).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(10));
     assert_eq!(f.fs.reap_expired_zombies(std::time::Instant::now()), 1);
+}
+
+#[test]
+fn commit_data_batch_distinguishes_reaped_unlinked_inode_from_pending_create() {
+    use crate::direct::{DirectCommitBatchRequest, DirectMtimeMode, DirectWriteCommit};
+
+    let mut f = Fixture::new();
+    let root = Identity::root();
+    let ino = f.file("/ephemeral-writeback");
+    let data = vec![0x77u8; 4096];
+    let dg = crate::storage::digest(&data);
+
+    // Unlink and reap the inode (zombie_grace == 0 in default Fixture removes immediately).
+    f.fs.unlink("/ephemeral-writeback", false, &root).unwrap();
+    assert!(f.fs.inode(ino).is_err());
+
+    let never_created_ino = 9_999_999_999u64;
+    let req = DirectCommitBatchRequest {
+        mount_id: 1,
+        claim_epoch: 0,
+        lease_id: None,
+        packs: Vec::new(),
+        standalone_digests: vec![dg.clone()],
+        writes: vec![
+            DirectWriteCommit {
+                ino,
+                chunk_index: 0,
+                chunk_len: data.len() as u32,
+                file_size: data.len() as u64,
+                exact_size: false,
+                digest: dg.clone(),
+                mtime_mode: DirectMtimeMode::Now,
+                mtime_ns: 0,
+            },
+            DirectWriteCommit {
+                ino: never_created_ino,
+                chunk_index: 0,
+                chunk_len: data.len() as u32,
+                file_size: data.len() as u64,
+                exact_size: false,
+                digest: dg,
+                mtime_mode: DirectMtimeMode::Now,
+                mtime_ns: 0,
+            },
+        ],
+    };
+    let reply = f.fs.commit_data_batch(&req, &root).unwrap();
+    assert_eq!(reply.results.len(), 2);
+    // Reaped inode: `errno == ENOENT`, `unlinked == true`, NOT counted as an error (`failed`).
+    assert_eq!(reply.results[0].ino, ino);
+    assert_eq!(reply.results[0].errno, libc::ENOENT);
+    assert!(reply.results[0].unlinked);
+    // Never-created inode (J_CREATE race): `errno == ENOENT`, `unlinked == false`, counted in `failed`.
+    assert_eq!(reply.results[1].ino, never_created_ino);
+    assert_eq!(reply.results[1].errno, libc::ENOENT);
+    assert!(!reply.results[1].unlinked);
+    assert_eq!(reply.failed, 1);
+}
+
+#[test]
+fn wave5_reap_expired_zombies_bounded_chunks_and_o1_idle_check() {
+    let mut limits = Limits::default();
+    limits.max_inodes = 16_000;
+    limits.zombie_grace_ms = 60_000;
+    let mut f = Fixture::with_limits(limits);
+    let root = Identity::root();
+
+    let mut inos = Vec::with_capacity(2_000);
+    for i in 0..2_000 {
+        let path = format!("/wz-{i:04}");
+        let ino = f.file(&path);
+        f.fs.unlink(&path, false, &root).unwrap();
+        inos.push(ino);
+    }
+    assert_eq!(f.fs.zombie_active(), 2_000);
+
+    // Unexpired clock: O(1) pre-check returns false and bounded reap does no work.
+    let now = std::time::Instant::now();
+    assert!(!f.fs.has_expired_zombies(now));
+    let (reaped, has_more, dropped) = f.fs.reap_expired_zombies_bounded(now, 256);
+    assert_eq!(reaped, 0);
+    assert!(!has_more);
+    assert!(dropped.is_empty());
+    assert_eq!(f.fs.zombie_active(), 2_000);
+
+    // Pin one zombie with a graced open; it must be skipped without looping infinitely.
+    let pinned_ino = inos[0];
+    let pinned_fh = f.fs.open(pinned_ino, libc::O_RDONLY, &root).unwrap();
+
+    // Advance synthetic clock past grace: bounded reap drains exact 256-inode chunks.
+    let future = now + Duration::from_secs(61);
+    assert!(f.fs.has_expired_zombies(future));
+    let mut total_reaped = 0usize;
+    let mut chunks = 0usize;
+    loop {
+        let (reaped, more, dropped) = f.fs.reap_expired_zombies_bounded(future, 256);
+        assert!(reaped <= 256);
+        assert_eq!(dropped.len(), reaped);
+        total_reaped += reaped;
+        chunks += 1;
+        if !more {
+            break;
+        }
+        assert!(chunks <= 16, "bounded reap should finish in ~8 chunks, got {chunks}");
+    }
+    assert_eq!(total_reaped, 1_999);
+    assert_eq!(chunks, 8);
+    assert_eq!(f.fs.zombie_active(), 1);
+    assert!(!f.fs.has_expired_zombies(future));
+    assert!(f.fs.inode(pinned_ino).is_ok());
+
+    // Closing the graced handle re-enqueues the pinned zombie (synthetic clock
+    // hasn't elapsed in wall time yet), so the next sweep reaps it cleanly.
+    f.fs.close(pinned_fh, &root).unwrap();
+    assert_eq!(f.fs.zombie_active(), 1);
+    assert!(f.fs.has_expired_zombies(future));
+    let (reaped, more, dropped) = f.fs.reap_expired_zombies_bounded(future, 256);
+    assert_eq!(reaped, 1);
+    assert!(!more);
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(f.fs.zombie_active(), 0);
+    assert!(f.fs.inode(pinned_ino).is_err());
+    assert_eq!(f.fs.zombie_reaped(), 2_000);
 }

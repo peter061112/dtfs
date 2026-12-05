@@ -338,7 +338,7 @@ impl Peer {
         results
             .try_reserve_exact(requests.len())
             .map_err(|_| Error::new(libc::ENOMEM, "peer read plan batch replies"))?;
-        let fs = fs.lock()?;
+        let fs = fs.read()?;
         self.plan_batches.fetch_add(1, Ordering::Relaxed);
         for request in requests {
             let reply = match request.plan(&fs, identity) {

@@ -46,10 +46,8 @@ struct dts_bp_ctx {
 DECLARE_PER_CPU(struct dts_bp_ctx, dts_bp_ctx);
 static inline void dts_bp_ctx_set(u16 op, u64 target)
 {
-	struct dts_bp_ctx *ctx = this_cpu_ptr(&dts_bp_ctx);
-
-	ctx->op = op;
-	ctx->target = target;
+	this_cpu_write(dts_bp_ctx.op, op);
+	this_cpu_write(dts_bp_ctx.target, target);
 }
 static inline u32 dts_bp_op(void)
 {
@@ -612,6 +610,8 @@ struct dts_inode *dts_inode_get(u64 ino);
 struct dts_inode *dts_inode_get_locked(u64 ino);	/* ns_lock held */
 void dts_inode_put(struct dts_inode *inode);
 void dts_inode_put_locked(struct dts_inode *inode);	/* ns_lock write held */
+void dts_put(struct dts_inode *inode);
+void dts_put2(struct dts_inode *a, struct dts_inode *b);
 void dts_inode_touch(struct dts_inode *inode, bool mtime);
 void dts_stat_fill(struct dtfs_stat *stat, const struct dts_inode *inode);
 struct dts_dirent *dts_dirent_find(struct dts_inode *dir, const char *name, u32 len);
@@ -729,7 +729,7 @@ void dts_drop_conns(void);
  * （import 回滚传 tombstone=false，且 park 期间直接拒绝）。 */
 void dts_conns_drop_mount(u64 mount_id);
 int dts_mount_heartbeat(u64 mount_id);
-int dts_claim(struct dts_mount *mount, u64 root_ino, u32 flags,
+int dts_claim(u64 mount_id, u64 root_ino, u32 flags,
 	      struct dtfs_claim_reply *reply);
 /* test_hooks module parameter (core.c); gates the destructive test-only
  * control files/ioctls. */
@@ -852,9 +852,10 @@ void dts_server_stop(void);
 /* A13 H3 handover transport helpers (proto.c). */
 struct dts_conn;
 struct dts_conn *dts_conn_adopt(struct socket *sock, u64 mount_id, u32 uid,
-				bool authed, bool mid_frame, u32 head_have,
-				u32 payload_len, u32 payload_have,
-				const u8 *head, const u8 *payload);
+				bool authed, u32 caps_granted, bool mid_frame,
+				u32 head_have, u32 payload_len,
+				u32 payload_have, const u8 *head,
+				const u8 *payload);
 int dts_server_activate_adopted(void);
 void dts_server_open_gate(void);
 void dts_server_detach_all(void);
@@ -867,6 +868,7 @@ struct dts_conn_env_snap {
 	u64 mount_id;
 	u32 uid;
 	bool authed;
+	u32 caps_granted;
 	bool mid_frame;
 	u32 head_have;
 	u32 payload_len;

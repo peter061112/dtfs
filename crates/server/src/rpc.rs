@@ -1,6 +1,6 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use dtfs_core::{
-    fs::Fs,
+    fs::{Fs, RemoveTreeProgress},
     model::{Acl, Identity, Kind, Stat},
     Error, Result,
 };
@@ -32,6 +32,58 @@ fn inode(fs: &Fs, a: &Value, id: &Identity, write: bool) -> Result<u64> {
 }
 pub fn stat(fs: &Fs, args: &Value, id: &Identity) -> Result<Stat> {
     fs.stat(inode(fs, args, id, false)?)
+}
+
+/// Read only already-stored xattr bytes under `&Fs` without ever triggering
+/// server-side BOS data reads (`compute_lazy_sha256_digest`). Used for
+/// non-digest xattrs and for `user.sha256` when `metadata_only=true`.
+pub(crate) fn stored_xattr(fs: &Fs, ino: u64, name: &str, id: &Identity) -> Result<Vec<u8>> {
+    let n = fs.inode(ino)?;
+    if id.uid != n.stat.uid {
+        n.acl.check(id, 4)?;
+    }
+    n.xattrs
+        .get(name)
+        .cloned()
+        .ok_or_else(|| Error::new(libc::ENODATA, "attribute missing"))
+}
+
+pub(crate) fn stored_xattr_get(fs: &Fs, args: &Value, id: &Identity) -> Result<Value> {
+    let ino = inode(fs, args, id, false)?;
+    let data = stored_xattr(fs, ino, string(args, "name")?, id)?;
+    Ok(json!({"data": STANDARD.encode(data)}))
+}
+
+pub(crate) fn status_json(fs: &Fs, extras: Option<&StatusExtras>) -> Value {
+    let mut status = json!({
+        "backend": fs.chunks.backend().name(),
+        "generation": fs.tree().generation,
+        "durable_generation": fs.durable_generation(),
+        "inodes": fs.tree().inodes.len(),
+        "logical_bytes": fs.logical_used(),
+        "hot_bytes": fs.chunks.hot_used(),
+        "disk_bytes": fs.chunks.disk_used(),
+        "metadata_authority": "single",
+        "native_transport_protocol": "DTF1",
+        "raw_http_io": true,
+        "native_kernel_verified": false,
+    });
+    let fencing = fs.fencing().status();
+    status["fencing"] = json!({
+        "capability": fencing.capability.map(|capability| capability.as_str()),
+        "publish_conflicts": fencing.conflicts,
+        "publish_fenced": fencing.fenced,
+        "publish_fallback_unconditional": fencing.fallback_unconditional,
+        "publish_fencing_violations": fencing.violations,
+    });
+    if let Some(cache) = crate::read_cache::status_json() {
+        status["read_cache"] = cache;
+    }
+    if let Some(extras) = extras {
+        status["fsync_policy"] = json!(extras.fsync_policy);
+        status["capabilities"] = json!(extras.capabilities);
+    }
+    status
 }
 pub fn read(fs: &Fs, args: &Value, id: &Identity) -> Result<Vec<u8>> {
     let ino = inode(fs, args, id, false)?;
@@ -129,6 +181,39 @@ fn reserved_root_guard(op: &str, a: &Value) -> Result<()> {
         "unlink" | "rmdir" | "remove_tree" => guard_reserved_root(op, &[string(a, "path")?]),
         "rename" => guard_reserved_root(op, &[string(a, "source")?, string(a, "target")?]),
         _ => Ok(()),
+    }
+}
+
+/// Maximum leaves/empty directories unlinked per `fs.lock()` acquisition in
+/// [`remove_tree_chunked`]. Keeps each exclusive hold sub-5ms even for 50k+
+/// file subtrees.
+pub(crate) const REMOVE_TREE_CHUNK_OPS: usize = 512;
+
+/// Remove a subtree in bounded `REMOVE_TREE_CHUNK_OPS` chunks, releasing
+/// `state.fs.lock()` and yielding between chunks so large `remove_tree` calls
+/// never stall concurrent gRPC / HTTP metadata RPCs.
+pub(crate) fn remove_tree_chunked(
+    state: &crate::State,
+    a: &Value,
+    id: &Identity,
+) -> Result<Value> {
+    reserved_root_guard("remove_tree", a)?;
+    let path = string(a, "path")?;
+    let (root_ino, parent_ino, name) = {
+        let fs = state.fs.read()?;
+        fs.resolve_remove_tree(path, id)?
+    };
+    loop {
+        let progress = {
+            let mut fs = state.fs.lock()?;
+            fs.remove_tree_chunk(root_ino, parent_ino, &name, REMOVE_TREE_CHUNK_OPS, id)?
+        };
+        match progress {
+            RemoveTreeProgress::Done { .. } => return Ok(json!({})),
+            RemoveTreeProgress::InProgress { .. } => {
+                std::thread::yield_now();
+            }
+        }
     }
 }
 
@@ -369,10 +454,10 @@ pub fn dispatch_with(
   "quota_set"=>{fs.quota_set(string(a,"path")?,number(a,"bytes")?,id)?;Ok(json!({}))},
   "quota_get"=>{let(bytes,used)=fs.quota_get(string(a,"path")?,id)?;Ok(json!({"bytes":bytes,"used":used}))},
   "remove_tree"=>{fs.remove_tree(string(a,"path")?,id)?;Ok(json!({}))},
-  "fallocate"=>{fs.fallocate(inode(fs,a,id,true)?,number(a,"offset")?,number(a,"length")?,a.get("mode").and_then(Value::as_i64).unwrap_or(0)as i32,id)?;Ok(json!({}))},
+  "fallocate"=>{let fh=a.get("fh").and_then(Value::as_u64).filter(|v|*v!=0);fs.fallocate_with_handle(inode(fs,a,id,true)?,number(a,"offset")?,number(a,"length")?,a.get("mode").and_then(Value::as_i64).unwrap_or(0)as i32,id,fh)?;Ok(json!({}))},
   "lseek"=>Ok(json!({"offset":fs.lseek(inode(fs,a,id,false)?,number(a,"offset")?,number(a,"whence")?as i32)?})),
   "probe_content"=>{let expected=string(a,"digest")?;let i=match fs.resolve(string(a,"path")?,id){Ok(i)=>i,Err(e)if e.code==libc::ENOENT=>return Ok(json!({"match":false})),Err(e)=>return Err(e)};fs.inode(i)?.acl.check(id,6)?;let stat=fs.stat(i)?;if stat.kind!=Kind::File||stat.size!=number(a,"size")?{return Ok(json!({"match":false}));}let mut hash=Sha256::new();let mut pos=0;while pos<stat.size{let b=fs.read(i,pos,(stat.size-pos).min(1<<20)as usize,id,false)?;hash.update(&b);pos+=b.len()as u64;}Ok(json!({"match":hex::encode(hash.finalize())==expected}))},
-  "status"=>{let mut status=json!({"backend":fs.chunks.backend().name(),"generation":fs.tree().generation,"durable_generation":fs.durable_generation(),"inodes":fs.tree().inodes.len(),"logical_bytes":fs.logical_used(),"hot_bytes":fs.chunks.hot_used(),"disk_bytes":fs.chunks.disk_used(),"metadata_authority":"single","native_transport_protocol":"DTF1","raw_http_io":true,"native_kernel_verified":false});let fencing=fs.fencing().status();status["fencing"]=json!({"capability":fencing.capability.map(|capability|capability.as_str()),"publish_conflicts":fencing.conflicts,"publish_fenced":fencing.fenced,"publish_fallback_unconditional":fencing.fallback_unconditional,"publish_fencing_violations":fencing.violations});if let Some(cache)=crate::read_cache::status_json(){status["read_cache"]=cache;}if let Some(extras)=extras{status["fsync_policy"]=json!(extras.fsync_policy);status["capabilities"]=json!(extras.capabilities);}Ok(status)},
+  "status"=>Ok(status_json(fs,extras)),
   "gc"=>{if id.uid!=0{return Err(Error::new(libc::EPERM,"admin required"));}Ok(json!({"reclaimed":fs.gc()?}))},
   _=>Err(Error::new(libc::ENOSYS,format!("unsupported operation {op}")))
  }

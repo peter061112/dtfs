@@ -27,18 +27,34 @@ storage.
   remounts, and invalidated authoritatively by the server before any mutation
   acknowledgement—cutting cold-start read traffic by **97.3%** and beating even
   cold local NVMe `ext4` by up to **1.495x** on an 83,680-file Bazel workspace.
-- **Userspace FUSE3 Fallback (`dtfs-fuse`)**:
-  Full POSIX FUSE3 client with `compatible`, `isolated-cache`, and
-  `isolated-writeback` profiles when kernel modules are unavailable.
+- **Client-Direct Object Storage Bypass (`dtfs-clientd`) & Pure-Metadata Server**:
+  Splits data-plane I/O directly to S3-compatible multi-bucket object storage
+  with zero-copy flush pools, fused pack hashing, client-side SHA-256
+  deduplication, CAS write admission, and pure-metadata server authority
+  (`metadata_only`, `direct_bos`) featuring COW `InodeMap`, 104B `InodeMeta`
+  RSS compaction, lock-free `CoherenceHub`, sub-10ms checkpoint locks, and
+  bounded chunked zombie reaping.
+- **High-Performance Userspace FUSE v2 (`dtfs-fuse`)**:
+  Linux 6.x userspace FUSE v2 client with `/dev/fuse` `io_uring` transport,
+  `splice` zero-copy, embedded Direct-S3/BOS data plane, adaptive coherence
+  streaming with recall flush, inline sync fast-paths, `KILLPRIV_V2`, and
+  zero-JSON gRPC metadata—requiring no kernel headers or `.ko` module loading
+  while keeping v1 fallback profiles (`compatible`, `isolated-cache`,
+  `isolated-writeback`).
+- **Unified Standard S3 Gateway (`dtfs-s3`)**:
+  S3-compatible gateway backed by the same DTFS namespace and Direct-S3 data
+  plane with cross-client coherence across Kernel, FUSE v2, and S3 clients,
+  multi-cloud SDK compatibility, and hardened >=20 GiB multipart transfers.
 - **S3 / Multi-Bucket Checkpoints, CoW Clones & Lock-Free Data GC**:
   Segmented compressed checkpoints, content-addressed deduplication, copy-on-write
   directory clones (`FICLONE` / RPC `clone`), durable snapshots, lock-free
   two-phase data GC with parallel multi-bucket list/delete, and hardened
   post-restart `ESTALE` / OOM resilience across server and kernel layers.
-- **Kubernetes CSI Driver & Operator (`dtfs-csi`, `dtfs-csi-operator`)**:
-  CSI v1.9 implementation with volume provisioning, cloning, snapshots,
-  `VOLUME_MOUNT_GROUP` with O(1) root `fsGroup` enforcement, and declarative
-  manifest rendering/supervision.
+- **Kubernetes CSI Driver, Operator & Selective Helm Chart (`dtfs-csi`, `dtfs-csi-operator`, `charts/dtfs-csi`)**:
+  CSI v1.9 implementation with selective `kernel` / `fuse` / `both` DaemonSet
+  installation, node-wide shared host mounts, per-StorageClass cache/rate/cgroup
+  v2 CPU limits, volume cloning, snapshots, `VOLUME_MOUNT_GROUP` with O(1) root
+  `fsGroup` enforcement, and declarative manifest rendering/supervision.
 - **Git Mirror Accelerator (`dtfs-gitcached`, `dtfs-git`, `dtfs-git-worktree`)**:
   Node-local bare mirror daemon with `insteadOf` interception and fast worktree
   provisioning.
@@ -56,8 +72,8 @@ DTFS maintains both a **Kernel client (`dtfs.ko`)** and a **FUSE client (`dtfs-f
 - **Kernel Client (`dtfs.ko`) — Maximum Application Compatibility & Peak Performance**
   - Built for high-intensity production workloads and specialized kernel VFS semantics: runs directly inside Linux VFS over the binary DTF1 TCP protocol with zero FUSE userspace copies or context switches on the hot path.
   - Supports `--report-fstype ext4` (as well as `xfs`/`btrfs`) to present a native `ext4` `statfs` `SUPER_MAGIC` and stable `f_fsid`, along with VFS primitives including `O_TMPFILE`, `RENAME_WHITEOUT` / `RENAME_EXCHANGE`, `trusted.overlay.*` negative probe caching, and 64-bit `FILEID_INO64_GEN` file handles—reliably supporting **Docker `overlay2` / `overlayfs`**, high-concurrency CI/CD runners, and large Bazel monorepos.
-- **FUSE Client (`dtfs-fuse`) — Broadest Client OS Compatibility & Zero-Kernel-Build Access**
-  - Built for heterogeneous environments and general-purpose low-to-medium workloads: runs purely in userspace on standard `libfuse3` (gRPC metadata plane + HTTP data plane).
+- **FUSE Client (`dtfs-fuse` v2 / v1) — Broadest Client OS Compatibility & Zero-Kernel-Build Access**
+  - Built for heterogeneous environments and general-purpose to high-throughput userspace workloads: runs purely in userspace on standard `/dev/fuse` (v2 adds Linux 6.x `io_uring` `/dev/fuse` transport, `splice` zero-copy, embedded Direct-S3/BOS bypass, and adaptive coherence streaming; v1 retains `libfuse3` compatibility).
   - **Requires no kernel rebuilds, no matching `linux-headers`, and no `.ko` module loading**, offering out-of-the-box compatibility across Linux distributions, kernel versions, and unprivileged or restricted nodes.
 
 ### Feature & Scenario Comparison
@@ -67,8 +83,8 @@ DTFS maintains both a **Kernel client (`dtfs.ko`)** and a **FUSE client (`dtfs-f
 | **Core Positioning** | **Maximum application compatibility + peak performance** (production workhorse & specialized workloads) | **Broadest client OS compatibility + universal entry point** (general workloads & zero-kernel-build access) |
 | **Compatibility Focus** | **Application / workload layer**: aligns tightly with Linux VFS and local filesystem semantics for frameworks and container runtimes | **Client OS layer**: decoupled from kernel ABI and headers; drop-in deployment across distros and kernel versions |
 | **Filesystem Masquerading & Special Workloads** | Supports `--report-fstype ext4\|xfs\|btrfs` (`statfs` type & `f_fsid`), `O_TMPFILE`, `RENAME_WHITEOUT`/`RENAME_EXCHANGE`, `trusted.overlay.*` negative cache, and 64-bit `export_ops` handles; runs **Docker `overlay2` / `overlayfs`** and `dpkg`/`apt` unpacking | Standard POSIX file/directory I/O; does not provide kernel-level `ext4` masquerading or deep `overlayfs` upper/lower integration; not recommended for Docker `overlay2` |
-| **Data Plane & Transport** | Native VFS → kernel page cache → binary DTF1 over TCP (`dtfs-server` / `dtfs_srv.ko`), zero FUSE userspace copies on the hot path | VFS → `/dev/fuse` → userspace `dtfs-fuse` (`libfuse3`) → gRPC metadata + HTTP data, with kernel/userspace transition overhead |
-| **Performance & Acceleration** | **Peak performance**: kernel page-cache writeback, batched RPCs (`READ_BATCH` / `WRITE_BATCH` / `META_BATCH` / `LOOKUP_BATCH`), local-disk read cache, `MOUNT_PREFETCH`, and lazy `user.sha256` xattr for Bazel cold starts | **Steady low-to-medium throughput**: three cache profiles (`compatible`, `isolated-cache`, `isolated-writeback`) covering everyday read/write workloads |
+| **Data Plane & Transport** | Native VFS → kernel page cache → binary DTF1 over TCP (`dtfs-server` / `dtfs-clientd` Direct-S3 / `dtfs_srv.ko`), zero FUSE userspace copies on the hot path | VFS → `/dev/fuse` (`io_uring` + `splice` in v2, or `libfuse3` in v1) → userspace `dtfs-fuse` → gRPC metadata + embedded Direct-S3/BOS or HTTP data |
+| **Performance & Acceleration** | **Peak performance**: kernel page-cache writeback, fresh-inode zero-RMW, batched RPCs (`READ_BATCH` / `WRITE_BATCH` / `META_BATCH` / `LOOKUP_BATCH`), local-disk read cache, `MOUNT_PREFETCH`, and lazy `user.sha256` xattr for Bazel cold starts | **High userspace throughput (v2) & broad fallback (v1)**: v2 brings `/dev/fuse` `io_uring`, `splice`, Direct-S3/BOS bypass, inline sync fast-paths, and adaptive coherence; v1 offers `compatible`, `isolated-cache`, and `isolated-writeback` profiles |
 | **Client OS & Kernel Dependencies** | Coupled to kernel ABI: requires Linux 6.8+, matching `linux-headers` and compiler, and host privilege (`insmod`) to load `.ko` modules | Minimal OS dependency: standard `libfuse3` runtime and userspace binary only—**no kernel rebuild, no `linux-headers`, no module loading** |
 | **Operations & Delivery** | Built and maintained per host kernel (`kbuild` / `vermagic`); ideal for managed cluster fleets | Single userspace binary; crashes cannot affect the host kernel; ideal for fast rollout across diverse environments |
 | **Typical Use Cases** | High-concurrency CI/CD runners (e.g., GitLab Runner); large Monorepo / Bazel workspaces; Docker `overlay2` / container image builds; high-performance Kubernetes CSI volumes | Low-load file access, config/artifact reads, and daily sharing; heterogeneous client OSes, older/custom kernels, or nodes where loading `.ko` modules is prohibited; quick onboarding, dev/test, and fallback when kernel modules are unavailable |
@@ -114,13 +130,16 @@ Read the complete design, consistency protocol, and full benchmark tables in
 | `crates/core` | Filesystem state machine, CoW tree, S3/multi-bucket persistence, checkpoints, GC, lazy SHA-256 |
 | `crates/server` | `dtfs-server` HTTP/JSON RPC, gRPC FUSE metadata service, native DTF1 listener, Prometheus metrics |
 | `crates/client` | Rust client library (HTTP RPC, gRPC metadata, batching, retry, local disk cache, peer reads) |
-| `crates/fuse` | `libfuse3` filesystem daemon with writeback queue and local snapshot overlay |
+| `crates/clientd` | `dtfs-clientd` node-local Client-Direct S3/BOS bypass data-plane daemon (zero-copy flush pool, dedup, spill cache) |
+| `crates/fuse` | Userspace FUSE v2 (Linux 6.x `io_uring`/Direct-S3/adaptive coherence) and FUSE3 v1 client |
+| `crates/s3` | `dtfs-s3` unified S3-compatible gateway sharing DTFS namespace, Direct-S3 data plane, and coherence |
 | `crates/cli` | `dtfs` CLI for mounting (kernel/FUSE), `du`/`df`, clone, snapshots, uploads, and admin ops |
-| `crates/csi` | Kubernetes CSI v1.9 driver (`csi.dtfs.io`) |
+| `crates/csi` | Kubernetes CSI v1.9 driver (`csi.dtfs.io`) with selective kernel/fuse modes and node-wide shared mounts |
 | `crates/csi-operator` | Declarative CSI stack manifest renderer and controller/node process supervisor |
 | `crates/gitcache` | `dtfs-gitcached` & `dtfs-git` local Git mirror accelerator |
 | `crates/gitworktree` | `dtfs-git-worktree` fast worktree provisioning utility |
 | `crates/kep-exporter` | Kernel export persistence (`KEP`) exporter daemon |
+| `charts/dtfs-csi/` | Helm chart for selective `kernel` / `fuse` / `both` CSI DaemonSet deployment |
 | `kernel/` | Native Linux 6.8+ client module (`dtfs.ko`) and kernel server module (`dtfs_srv.ko`) |
 | `proto/` | Shared gRPC protobuf definitions (`fuse.proto`) |
 | `web/` | Optional React + MUI web NAS frontend |
@@ -157,14 +176,14 @@ Specific targets:
 
 ```bash
 # Userspace binaries only (no kernel headers required)
-bazel build //:dtfs-server //:dtfs //:dtfs-csi //:dtfs-csi-operator \
+bazel build //:dtfs-server //:dtfs-clientd //:dtfs-s3 //:dtfs //:dtfs-csi //:dtfs-csi-operator \
             //:dtfs-gitcached //:dtfs-git //:dtfs-git-worktree //:dtfs-kep-exporter
 
 # Linux 6.8+ kernel modules (static compilation only; never loads modules)
 bazel build //:dtfs-kernel //:dtfs-srv-kernel
 
-# Digest xattr & cache parameter C unit tests
-bazel test //:digest-xattr-unit-test //:cache-disk-params-test
+# Host C unit tests (digest xattr, cache parameters, v0.2.1 kernel hardening)
+bazel test //:digest-xattr-unit-test //:cache-disk-params-test //:kcli-v021-hardening-test
 ```
 
 ### Mirror / Offline Downloads (`--downloader_config`)

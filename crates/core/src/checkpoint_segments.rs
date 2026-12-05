@@ -5,7 +5,7 @@
 //! manifest for v2.1 (see prd/checkpoint-segmented-v2.md). The manifest is
 //! published through the same content-addressed root + pointer path as v1,
 //! so publication ordering and the delta chain are unchanged.
-use crate::model::{Inode, Snapshot};
+use crate::model::{Inode, InodeMap, Snapshot};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -70,7 +70,7 @@ pub(crate) struct TreeSegmentView<'a> {
     pub v: u8,
     pub minor: u8,
     pub first_ino: u64,
-    pub inodes: &'a BTreeMap<u64, Arc<Inode>>,
+    pub inodes: &'a InodeMap,
     /// Exclusive end of the inode range serialized from `inodes`.
     pub end_ino: u64,
 }
@@ -78,7 +78,7 @@ pub(crate) struct TreeSegmentView<'a> {
 /// `inodes` member of [`TreeSegmentView`]: the `[first_ino, end_ino)` slice
 /// of the frozen inode map, serialized as a JSON object in BTreeMap order.
 struct InodeRange<'a> {
-    inodes: &'a BTreeMap<u64, Arc<Inode>>,
+    inodes: &'a InodeMap,
     first_ino: u64,
     end_ino: u64,
 }
@@ -191,7 +191,7 @@ mod tests {
     #[test]
     fn tree_segment_view_matches_owned_encoding_and_range() {
         let identity = Identity::root();
-        let mut inodes: BTreeMap<u64, Arc<Inode>> = BTreeMap::new();
+        let mut inodes = InodeMap::new();
         for ino in 0..40u64 {
             let mut inode = Inode::new(ino + 1, Kind::File, 0o644, &identity);
             inode.name = format!("e{ino:03}");

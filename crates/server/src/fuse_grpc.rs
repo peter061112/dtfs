@@ -9,8 +9,7 @@
 //! Error model (proto/README.md): business errnos travel in `reply.errno` +
 //! `reply.message`; gRPC status codes are reserved for transport/auth failures.
 //! EAGAIN/EBUSY remain retryable backpressure for the client.
-use super::{account_headers, claim_release_rpc, claim_rpc, flush, rpc, State};
-use base64::{engine::general_purpose::STANDARD, Engine};
+use super::{claim_release_rpc, claim_rpc, flush, rpc, State};
 use dtfs_core::{
     fs::Fs,
     model::{Acl, Identity, Kind},
@@ -18,7 +17,7 @@ use dtfs_core::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -36,6 +35,8 @@ use pb::fuse_server::Fuse;
 
 const DEFAULT_LIST_BYTES: usize = 64 * 1024;
 const MAX_LIST_BYTES: usize = 1 << 20;
+const DEFAULT_LIST_COOKIE_LIMIT: usize = 1024;
+const MAX_LIST_COOKIE_LIMIT: usize = 4096;
 /// gRPC calls wait at most this long for the shared fsync lane before the
 /// client receives EBUSY (retryable backpressure), matching native FSYNC.
 #[cfg(not(test))]
@@ -75,6 +76,60 @@ impl tokio_stream::Stream for NoDelayIncoming {
     }
 }
 
+struct PermittedTcpStream {
+    inner: tokio::net::TcpStream,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl tonic::transport::server::Connected for PermittedTcpStream {
+    type ConnectInfo = tonic::transport::server::TcpConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.inner.connect_info()
+    }
+}
+
+impl tokio::io::AsyncRead for PermittedTcpStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for PermittedTcpStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+pub(crate) fn runtime_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .clamp(4, 16)
+}
+
 /// Start the gRPC listener on `addr` (config `fuse_listen`). Independent from
 /// the HTTP and native listeners; returns immediately after spawning.
 pub fn start(addr: &str, state: Arc<State>, max_connections: usize) -> Result<()> {
@@ -87,7 +142,7 @@ pub fn start(addr: &str, state: Arc<State>, max_connections: usize) -> Result<()
     let listener = crate::bind_listener(addr, max_connections)?;
     listener.set_nonblocking(true)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
+        .worker_threads(runtime_worker_threads())
         .max_blocking_threads(256)
         .enable_all()
         .build()?;
@@ -100,9 +155,47 @@ pub fn start(addr: &str, state: Arc<State>, max_connections: usize) -> Result<()
                     Ok(listener) => listener,
                     Err(_) => return,
                 };
-                let incoming = NoDelayIncoming { inner: listener };
+                let mut base_incoming = NoDelayIncoming { inner: listener };
+                // Enforce active connection cap via Semaphore permits held for the
+                // lifetime of each accepted connection, plus per-connection RPC concurrency cap.
+                let conn_sem = Arc::new(tokio::sync::Semaphore::new(max_connections));
+                let (tx, rx) =
+                    tokio::sync::mpsc::channel::<std::io::Result<PermittedTcpStream>>(128);
+                tokio::spawn(async move {
+                    use tokio_stream::StreamExt as _;
+                    loop {
+                        let Ok(permit) = Arc::clone(&conn_sem).acquire_owned().await else {
+                            break;
+                        };
+                        match base_incoming.next().await {
+                            Some(Ok(stream)) => {
+                                let wrapped = PermittedTcpStream {
+                                    inner: stream,
+                                    _permit: permit,
+                                };
+                                if tx.send(Ok(wrapped)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Err(err)) => {
+                                drop(permit);
+                                if tx.send(Err(err)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                });
+                let incoming = ReceiverStream::new(rx);
                 let service = pb::fuse_server::FuseServer::new(FuseService::new(state));
+                // NOTE: intentionally omit `http2_adaptive_window(Some(true))` because
+                // tonic 0.11 / hyper 0.14 applies adaptive_window after initial_*_window_size
+                // and silently resets both windows back down to 65,535 bytes.
                 let _ = tonic::transport::Server::builder()
+                    .initial_connection_window_size(Some(16 * 1024 * 1024))
+                    .initial_stream_window_size(Some(4 * 1024 * 1024))
+                    .concurrency_limit_per_connection(256)
                     .add_service(service)
                     .serve_with_incoming(incoming)
                     .await;
@@ -111,21 +204,63 @@ pub fn start(addr: &str, state: Arc<State>, max_connections: usize) -> Result<()
     Ok(())
 }
 
-/// Bearer auth from per-call metadata. Identity semantics match HTTP: the same
-/// account token table and session table are consulted via `account_headers`.
-fn authenticate(
-    state: &State,
-    metadata: &MetadataMap,
-) -> std::result::Result<super::Account, Status> {
-    let token = metadata
+fn bearer_token(metadata: &MetadataMap) -> std::result::Result<&str, Status> {
+    metadata
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .filter(|token| !token.is_empty())
-        .ok_or_else(|| Status::unauthenticated("authentication required"))?;
-    let mut headers = BTreeMap::new();
-    headers.insert("authorization".to_string(), format!("Bearer {token}"));
-    account_headers(state, &headers).map_err(|error| Status::unauthenticated(error.message))
+        .ok_or_else(|| Status::unauthenticated("authentication required"))
+}
+
+/// Bearer auth from per-call metadata. Identity semantics match HTTP: the same
+/// account token table and session table are consulted without heap-allocating
+/// a temporary header map or formatted `"Bearer ..."` string.
+fn authenticate(
+    state: &State,
+    metadata: &MetadataMap,
+) -> std::result::Result<super::Account, Status> {
+    let token = bearer_token(metadata)?;
+    super::authenticate_bearer(state, token).map_err(|error| Status::unauthenticated(error.message))
+}
+
+/// Zero-alloc Bearer auth returning only the caller's `Identity`.
+fn authenticate_id(
+    state: &State,
+    metadata: &MetadataMap,
+) -> std::result::Result<Identity, Status> {
+    let token = bearer_token(metadata)?;
+    super::authenticate_bearer_id(state, token)
+        .map_err(|error| Status::unauthenticated(error.message))
+}
+
+/// Zero-alloc Bearer auth verification for RPCs that do not inspect identity.
+fn authenticate_check(state: &State, metadata: &MetadataMap) -> std::result::Result<(), Status> {
+    let token = bearer_token(metadata)?;
+    super::authenticate_bearer_check(state, token)
+        .map_err(|error| Status::unauthenticated(error.message))
+}
+
+/// Optional per-mount claim identity attached by `FuseClient` via
+/// `x-dtfs-mount`. Absent or malformed headers default to `0` (unclaimed).
+fn request_mount(metadata: &MetadataMap) -> u64 {
+    metadata
+        .get("x-dtfs-mount")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Optional caller `(uid, gid)` forwarded via gRPC metadata headers
+/// `x-dtfs-uid` / `x-dtfs-gid` for multi-UID `allow_other` mounts.
+fn request_uid_gid(metadata: &MetadataMap) -> (Option<u32>, Option<u32>) {
+    let parse = |key: &str| {
+        metadata
+            .get(key)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u32>().ok())
+    };
+    (parse("x-dtfs-uid"), parse("x-dtfs-gid"))
 }
 
 fn wire_errno(error: &Error) -> i32 {
@@ -189,6 +324,7 @@ impl_reply!(
     pb::ClaimReply,
     pb::ClaimReleaseReply,
     pb::AdminRpcReply,
+    pb::ListCookieReply,
 );
 
 /// Business errors become reply.errno; the shared error counter matches the
@@ -263,8 +399,25 @@ impl Drop for GrpcInflight<'_> {
 enum GrpcOp {
     Stat,
     Lookup,
+    Readlink,
+    Access,
+    GetXattr,
+    ListXattr,
+    ListCookie,
     CreateOpen,
     Unlink,
+    SetAttr,
+    Truncate,
+    Mkdir,
+    Mknod,
+    Symlink,
+    Open,
+    Close,
+    Rename,
+    Link,
+    Fallocate,
+    SetXattr,
+    RemoveXattr,
     MetadataBatch,
 }
 
@@ -276,6 +429,23 @@ fn record_grpc(state: &State, op: GrpcOp, elapsed: std::time::Duration) {
         GrpcOp::CreateOpen => timings.grpc_create_open.record(elapsed),
         GrpcOp::Unlink => timings.grpc_unlink.record(elapsed),
         GrpcOp::MetadataBatch => timings.grpc_meta_batch.record(elapsed),
+        GrpcOp::Readlink
+        | GrpcOp::Access
+        | GrpcOp::GetXattr
+        | GrpcOp::ListXattr
+        | GrpcOp::ListCookie
+        | GrpcOp::SetAttr
+        | GrpcOp::Truncate
+        | GrpcOp::Mkdir
+        | GrpcOp::Mknod
+        | GrpcOp::Symlink
+        | GrpcOp::Open
+        | GrpcOp::Close
+        | GrpcOp::Rename
+        | GrpcOp::Link
+        | GrpcOp::Fallocate
+        | GrpcOp::SetXattr
+        | GrpcOp::RemoveXattr => {}
     }
     timings.grpc_tbt.record(elapsed);
 }
@@ -333,20 +503,113 @@ async fn read_rpc<T: Send + 'static>(
     Ok(out)
 }
 
-/// Mutating RPC: always runs on the blocking pool under the write guard.
+/// Coherence mutation captured under `&mut Fs` and emitted strictly AFTER
+/// releasing `state.fs.lock()` so `coherence.inner` is never contended inside
+/// the exclusive filesystem lock.
+enum PendingCoherenceEvent {
+    EntryChanged {
+        mount: u64,
+        parent_ino: u64,
+        ino: u64,
+        replaced_ino: Option<u64>,
+        name: Option<String>,
+        new_gen: u64,
+        dir_gen: u64,
+    },
+    DataChanged {
+        mount: u64,
+        ino: u64,
+        new_gen: u64,
+    },
+    AttrChanged {
+        mount: u64,
+        ino: u64,
+        new_gen: u64,
+    },
+}
+
+fn emit_pending_coherence(state: &State, events: Vec<PendingCoherenceEvent>) {
+    for ev in events {
+        match ev {
+            PendingCoherenceEvent::EntryChanged {
+                mount,
+                parent_ino,
+                ino,
+                replaced_ino,
+                name,
+                new_gen,
+                dir_gen,
+            } => {
+                state.coherence.emit_entry_changed(
+                    mount,
+                    parent_ino,
+                    ino,
+                    replaced_ino,
+                    name,
+                    new_gen,
+                    dir_gen,
+                );
+            }
+            PendingCoherenceEvent::DataChanged {
+                mount,
+                ino,
+                new_gen,
+            } => {
+                state.coherence.emit_data_changed(mount, ino, new_gen);
+            }
+            PendingCoherenceEvent::AttrChanged {
+                mount,
+                ino,
+                new_gen,
+            } => {
+                state.coherence.emit_attr_changed(mount, ino, new_gen);
+            }
+        }
+    }
+}
+
+enum PendingHandleOp {
+    Insert { fh: u64, mount: u64 },
+    Remove(u64),
+}
+
+/// Mutating RPC: an uncontended exclusive lock executes inline (no blocking
+/// pool hop), contended writes fall back to the blocking pool. Any collected
+/// `PendingCoherenceEvent`s are emitted strictly AFTER releasing `fs.lock()`.
 async fn write_rpc<T: Send + 'static>(
     state: Arc<State>,
     op: GrpcOp,
-    work: impl FnOnce(&mut Fs) -> Result<T> + Send + 'static,
+    work: impl FnOnce(&mut Fs, &mut Vec<PendingCoherenceEvent>) -> Result<T> + Send + 'static,
 ) -> std::result::Result<Result<T>, Status> {
     let started = std::time::Instant::now();
+    let lock_started = std::time::Instant::now();
+    match state.fs.try_lock() {
+        Ok(mut fs) => {
+            state.timings.grpc_lock_wait.record(lock_started.elapsed());
+            let _inflight = GrpcInflight::new(&state);
+            let mut pending = Vec::new();
+            let result = work(&mut fs, &mut pending);
+            drop(fs);
+            emit_pending_coherence(&state, pending);
+            record_grpc(&state, op, started.elapsed());
+            return Ok(result);
+        }
+        Err(std::sync::TryLockError::Poisoned(_)) => {
+            return Ok(Err(Error::new(libc::EIO, "metadata lock poisoned")))
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {}
+    }
     let state2 = Arc::clone(&state);
     let out = tokio::task::spawn_blocking(move || -> Result<T> {
         let _inflight = GrpcInflight::new(&state2);
         let lock_started = std::time::Instant::now();
-        let mut fs = state2.fs.lock()?;
-        state2.timings.grpc_lock_wait.record(lock_started.elapsed());
-        let result = work(&mut fs);
+        let mut pending = Vec::new();
+        let result = {
+            let mut fs = state2.fs.lock()?;
+            state2.timings.grpc_lock_wait.record(lock_started.elapsed());
+            work(&mut fs, &mut pending)
+        };
+        emit_pending_coherence(&state2, pending);
         record_grpc(&state2, op, started.elapsed());
         result
     })
@@ -367,10 +630,8 @@ fn kind_code(kind: &Kind) -> u32 {
     }
 }
 
-fn stat_message(fs: &Fs, ino: u64) -> Result<pb::Stat> {
-    let node = fs.inode(ino)?;
-    let stat = &node.stat;
-    Ok(pb::Stat {
+fn stat_from_parts(stat: &dtfs_core::model::Stat, generation: u64, xattr_hint: u8) -> pb::Stat {
+    pb::Stat {
         ino: stat.ino,
         size: stat.size,
         mode: stat.mode,
@@ -382,8 +643,15 @@ fn stat_message(fs: &Fs, ino: u64) -> Result<pb::Stat> {
         atime_ns: stat.atime_ns,
         mtime_ns: stat.mtime_ns,
         ctime_ns: stat.ctime_ns,
-        generation: node.generation,
-    })
+        generation,
+        xattr_hint: xattr_hint as u32,
+    }
+}
+
+fn stat_message(fs: &Fs, ino: u64) -> Result<pb::Stat> {
+    let node = fs.inode(ino)?;
+    let xattr_hint = if node.xattrs.is_empty() { 1 } else { 2 };
+    Ok(stat_from_parts(&node.stat, node.generation, xattr_hint))
 }
 
 fn stat_from_value(fs: &Fs, value: &Value) -> Result<pb::Stat> {
@@ -448,65 +716,667 @@ fn child_path(fs: &Fs, parent: u64, name_bytes: &[u8], id: &Identity) -> Result<
 const META_BATCH_MAX_ITEMS: usize = 64;
 const META_BATCH_MAX_BYTES: usize = 256 * 1024;
 
-/// One frozen additive-v1 metadata batch. Batch-level limit violations are
-/// business errors on the whole reply (gRPC status stays transport/auth only);
-/// per-item failures stay inside their own result.
-fn execute_metadata_batch(
+#[allow(clippy::too_many_arguments)]
+fn execute_metadata_batch_locked(
     state: &State,
+    fs: &mut Fs,
     id: &Identity,
+    mount: u64,
+    hdr_uid: Option<u32>,
+    hdr_gid: Option<u32>,
     request: &pb::MetadataBatchRequest,
-    encoded: usize,
-) -> Result<pb::MetadataBatchReply> {
-    if request.ops.len() > META_BATCH_MAX_ITEMS {
-        return Err(Error::new(libc::E2BIG, "metadata batch exceeds 64 items"));
-    }
-    if encoded > META_BATCH_MAX_BYTES {
-        return Err(Error::new(libc::E2BIG, "metadata batch exceeds 256 KiB"));
-    }
-    state.meta_batch_requests.fetch_add(1, Ordering::Relaxed);
+    pending_coherence: &mut Vec<PendingCoherenceEvent>,
+    pending_handles: &mut Vec<PendingHandleOp>,
+) -> (Vec<pb::MetadataOpResult>, u64) {
     let mut results = Vec::with_capacity(request.ops.len());
     let mut item_errors = 0u64;
-    // One authority window for the whole metadata batch; no item performs I/O.
-    {
-        let mut fs = state.fs.lock()?;
-        for op in &request.ops {
-            let started = std::time::Instant::now();
-            let result = run_metadata_op(state, &mut fs, id, op);
-            state.timings.grpc_meta_batch_item.record(started.elapsed());
-            match result {
-                Ok(result) => results.push(result),
-                Err(error) => {
-                    item_errors += 1;
-                    results.push(pb::MetadataOpResult {
-                        errno: wire_errno(&error),
-                        message: error.message,
-                        ..Default::default()
-                    });
+    for op in &request.ops {
+        let started = std::time::Instant::now();
+        let result = run_metadata_op(
+            state,
+            fs,
+            id,
+            mount,
+            hdr_uid,
+            hdr_gid,
+            op,
+            pending_coherence,
+            pending_handles,
+        );
+        state.timings.grpc_meta_batch_item.record(started.elapsed());
+        match result {
+            Ok(result) => results.push(result),
+            Err(error) => {
+                item_errors += 1;
+                results.push(pb::MetadataOpResult {
+                    errno: wire_errno(&error),
+                    message: error.message,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    (results, item_errors)
+}
+
+fn finish_metadata_batch_outside_lock(
+    state: &State,
+    id: &Identity,
+    ops_len: usize,
+    results: Vec<pb::MetadataOpResult>,
+    item_errors: u64,
+    pending_handles: Vec<PendingHandleOp>,
+    pending_coherence: Vec<PendingCoherenceEvent>,
+) -> pb::MetadataBatchReply {
+    if !pending_handles.is_empty() {
+        if let Ok(mut handles) = crate::lock(&state.grpc_handles) {
+            for op in pending_handles {
+                match op {
+                    PendingHandleOp::Insert { fh, mount } => {
+                        handles.insert(fh, (mount, id.clone()));
+                    }
+                    PendingHandleOp::Remove(fh) => {
+                        handles.remove(&fh);
+                    }
                 }
             }
         }
     }
+    emit_pending_coherence(state, pending_coherence);
     state
         .meta_batch_items
-        .fetch_add(request.ops.len() as u64, Ordering::Relaxed);
+        .fetch_add(ops_len as u64, Ordering::Relaxed);
     state
         .meta_batch_meta_items
-        .fetch_add(request.ops.len() as u64, Ordering::Relaxed);
+        .fetch_add(ops_len as u64, Ordering::Relaxed);
     state
         .meta_batch_item_errors
         .fetch_add(item_errors, Ordering::Relaxed);
-    Ok(pb::MetadataBatchReply {
+    pb::MetadataBatchReply {
         errno: 0,
         message: String::new(),
         results,
+    }
+}
+
+/// O(1) reserved-root guard equivalent to `rpc::guard_reserved_root` without
+/// constructing canonical path strings.
+fn guard_reserved_root_at(fs: &Fs, op: &str, parent: u64, entry_name: &str) -> Result<()> {
+    if parent == fs.tree().root && entry_name == ".csidata" {
+        return Err(Error::new(
+            libc::EPERM,
+            format!("{op} may not touch reserved root /.csidata"),
+        ));
+    }
+    Ok(())
+}
+
+/// Typed claim target resolution mirroring `super::inode_target` without
+/// allocating a `serde_json::Value`.
+fn typed_inode_target(fs: &Fs, ino: u64, fh: Option<u64>, id: &Identity) -> Option<u64> {
+    if let Some(fh) = fh {
+        if let Ok(i) = fs.handle_inode(fh, id, true) {
+            return Some(i);
+        }
+        if let Ok(i) = fs.handle_inode(fh, id, false) {
+            return Some(i);
+        }
+    }
+    (ino != 0).then_some(ino)
+}
+
+/// Typed inode/handle validation mirroring `rpc::inode` without JSON args.
+fn resolve_typed_ino(
+    fs: &Fs,
+    ino: u64,
+    fh: Option<u64>,
+    id: &Identity,
+    write: bool,
+) -> Result<u64> {
+    if let Some(fh) = fh {
+        let i = fs.handle_inode(fh, id, write)?;
+        if ino != i {
+            return Err(Error::new(libc::EBADF, "inode/handle mismatch"));
+        }
+        Ok(i)
+    } else {
+        fs.inode(ino)?;
+        Ok(ino)
+    }
+}
+
+fn execute_create_open(
+    state: &State,
+    fs: &mut Fs,
+    id: &Identity,
+    lease_mount: u64,
+    req: &pb::CreateOpenRequest,
+    pending: &mut Vec<PendingCoherenceEvent>,
+) -> Result<pb::CreateOpenReply> {
+    let entry_name = name(&req.name)?;
+    // Validate parent directory in O(1) without walking ancestors before
+    // running dirty-age write admission and strict exclusive-claim checks.
+    let existing = {
+        let p = fs.inode(req.parent)?;
+        if p.stat.kind != Kind::Dir {
+            return Err(Error::new(libc::ENOTDIR, "not directory"));
+        }
+        p.children.get(&entry_name).copied()
+    };
+    let flags_i32 = req.flags as i32;
+    let write_access = matches!(flags_i32 & libc::O_ACCMODE, libc::O_WRONLY | libc::O_RDWR);
+    let truncating = (flags_i32 & libc::O_TRUNC) != 0 && write_access;
+    super::admit_write(state, fs, "create_open", req.parent)?;
+    if let Some(child_ino) = existing.filter(|&c| truncating && c != 0 && c != req.parent) {
+        super::transport_claim_gate_for(state, fs, id, lease_mount, &[req.parent, child_ino])?;
+    } else {
+        super::transport_claim_gate_for(state, fs, id, lease_mount, &[req.parent])?;
+    }
+    let owner_override = (id.uid == 0).then_some((req.uid as u32, req.gid as u32));
+    let (core_stat, fh, created) = fs.create_open_at_ino(
+        req.parent,
+        &entry_name,
+        req.mode,
+        req.flags,
+        id,
+        owner_override,
+    )?;
+    let stat = stat_message(&*fs, core_stat.ino)?;
+    if state.coherence.should_emit_mutation(lease_mount) {
+        if created {
+            let dir_gen = fs.inode(req.parent).map(|n| n.generation).unwrap_or(0);
+            pending.push(PendingCoherenceEvent::EntryChanged {
+                mount: lease_mount,
+                parent_ino: req.parent,
+                ino: stat.ino,
+                replaced_ino: None,
+                name: Some(entry_name),
+                new_gen: stat.generation,
+                dir_gen,
+            });
+        } else if truncating {
+            pending.push(PendingCoherenceEvent::DataChanged {
+                mount: lease_mount,
+                ino: stat.ino,
+                new_gen: stat.generation,
+            });
+        }
+    }
+    Ok(pb::CreateOpenReply {
+        stat: Some(stat),
+        fh,
+        created,
+        ..Default::default()
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn finish_create_node(
+    state: &State,
+    fs: &mut Fs,
+    id: &Identity,
+    mount: u64,
+    parent: u64,
+    entry_name: String,
+    kind: Kind,
+    mode: u32,
+    rdev: u64,
+    owner_override: Option<(u32, u32)>,
+    target: Option<&str>,
+    pending: &mut Vec<PendingCoherenceEvent>,
+) -> Result<pb::Stat> {
+    let stat = fs.create_node_at(
+        parent,
+        &entry_name,
+        kind,
+        mode,
+        rdev,
+        target,
+        id,
+        owner_override,
+    )?;
+    let pb_stat = stat_message(&*fs, stat.ino)?;
+    if state.coherence.should_emit_mutation(mount) {
+        let dir_gen = fs.inode(parent).map(|n| n.generation).unwrap_or(0);
+        pending.push(PendingCoherenceEvent::EntryChanged {
+            mount,
+            parent_ino: parent,
+            ino: pb_stat.ino,
+            replaced_ino: None,
+            name: Some(entry_name),
+            new_gen: pb_stat.generation,
+            dir_gen,
+        });
+    }
+    Ok(pb_stat)
+}
+
+fn execute_mkdir(
+    state: &State,
+    fs: &mut Fs,
+    id: &Identity,
+    mount: u64,
+    req: &pb::MkdirRequest,
+    pending: &mut Vec<PendingCoherenceEvent>,
+) -> Result<pb::Stat> {
+    let entry_name = name(&req.name)?;
+    if fs.inode(req.parent)?.stat.kind != Kind::Dir {
+        return Err(Error::new(libc::ENOTDIR, "not directory"));
+    }
+    super::admit_write(state, fs, "mkdir", req.parent)?;
+    super::transport_claim_gate_for(state, fs, id, mount, &[req.parent])?;
+    let owner_override = (id.uid == 0).then_some((req.uid as u32, req.gid as u32));
+    finish_create_node(
+        state,
+        fs,
+        id,
+        mount,
+        req.parent,
+        entry_name,
+        Kind::Dir,
+        req.mode,
+        0,
+        owner_override,
+        None,
+        pending,
+    )
+}
+
+fn execute_mknod(
+    state: &State,
+    fs: &mut Fs,
+    id: &Identity,
+    mount: u64,
+    req: &pb::MknodRequest,
+    hdr_uid: Option<u32>,
+    hdr_gid: Option<u32>,
+    pending: &mut Vec<PendingCoherenceEvent>,
+) -> Result<pb::Stat> {
+    let entry_name = name(&req.name)?;
+    if fs.inode(req.parent)?.stat.kind != Kind::Dir {
+        return Err(Error::new(libc::ENOTDIR, "not directory"));
+    }
+    super::admit_write(state, fs, "mknod", req.parent)?;
+    super::transport_claim_gate_for(state, fs, id, mount, &[req.parent])?;
+    let kind = match req.mode & libc::S_IFMT {
+        libc::S_IFIFO => Kind::Fifo,
+        libc::S_IFSOCK => Kind::Socket,
+        libc::S_IFCHR => Kind::Char,
+        libc::S_IFBLK => Kind::Block,
+        libc::S_IFREG | 0 => Kind::File,
+        _ => return Err(Error::new(libc::EOPNOTSUPP, "unsupported node type")),
+    };
+    let owner_override = if id.uid == 0 {
+        if req.set_owner {
+            Some((req.uid as u32, req.gid as u32))
+        } else {
+            Some((hdr_uid.unwrap_or(0), hdr_gid.unwrap_or(0)))
+        }
+    } else {
+        None
+    };
+    finish_create_node(
+        state,
+        fs,
+        id,
+        mount,
+        req.parent,
+        entry_name,
+        kind,
+        req.mode,
+        req.rdev,
+        owner_override,
+        None,
+        pending,
+    )
+}
+
+fn execute_symlink(
+    state: &State,
+    fs: &mut Fs,
+    id: &Identity,
+    mount: u64,
+    req: &pb::SymlinkRequest,
+    hdr_uid: Option<u32>,
+    hdr_gid: Option<u32>,
+    pending: &mut Vec<PendingCoherenceEvent>,
+) -> Result<pb::Stat> {
+    let entry_name = name(&req.name)?;
+    if fs.inode(req.parent)?.stat.kind != Kind::Dir {
+        return Err(Error::new(libc::ENOTDIR, "not directory"));
+    }
+    let target = utf8(&req.target, "symlink target")?;
+    super::admit_write(state, fs, "symlink", req.parent)?;
+    super::transport_claim_gate_for(state, fs, id, mount, &[req.parent])?;
+    let owner_override = if id.uid == 0 {
+        if req.set_owner {
+            Some((req.uid as u32, req.gid as u32))
+        } else {
+            Some((hdr_uid.unwrap_or(0), hdr_gid.unwrap_or(0)))
+        }
+    } else {
+        None
+    };
+    // Linux symlinks are always 0777 (matching `rpc::dispatch_with` and native).
+    finish_create_node(
+        state,
+        fs,
+        id,
+        mount,
+        req.parent,
+        entry_name,
+        Kind::Symlink,
+        0o777,
+        0,
+        owner_override,
+        Some(&target),
+        pending,
+    )
+}
+
+fn execute_unlink(
+    state: &State,
+    fs: &mut Fs,
+    id: &Identity,
+    mount: u64,
+    req: &pb::UnlinkRequest,
+    pending: &mut Vec<PendingCoherenceEvent>,
+) -> Result<()> {
+    let entry_name = name(&req.name)?;
+    let old_ino = {
+        let p = fs.inode(req.parent)?;
+        if p.stat.kind != Kind::Dir {
+            return Err(Error::new(libc::ENOTDIR, "not directory"));
+        }
+        p.children.get(&entry_name).copied().unwrap_or(0)
+    };
+    let op = if req.directory { "rmdir" } else { "unlink" };
+    // A3-7: same gate as `dispatch` — dirty-age write admission (EBUSY) and
+    // strict exclusive-claim enforcement (EACCES) covering both the parent
+    // directory and the target inode (if present), without path walks or JSON.
+    super::admit_write(state, fs, op, req.parent)?;
+    if old_ino != 0 && old_ino != req.parent {
+        super::transport_claim_gate_for(state, fs, id, mount, &[req.parent, old_ino])?;
+    } else {
+        super::transport_claim_gate_for(state, fs, id, mount, &[req.parent])?;
+    }
+    guard_reserved_root_at(fs, op, req.parent, &entry_name)?;
+    fs.unlink_at(req.parent, &entry_name, req.directory, id)?;
+    if state.coherence.should_emit_mutation(mount) {
+        let dir_gen = fs.inode(req.parent).map(|n| n.generation).unwrap_or(0);
+        pending.push(PendingCoherenceEvent::EntryChanged {
+            mount,
+            parent_ino: req.parent,
+            ino: old_ino,
+            replaced_ino: (old_ino != 0).then_some(old_ino),
+            name: Some(entry_name),
+            new_gen: 0,
+            dir_gen,
+        });
+    }
+    Ok(())
+}
+
+fn execute_rename(
+    state: &State,
+    fs: &mut Fs,
+    id: &Identity,
+    mount: u64,
+    req: &pb::RenameRequest,
+    pending: &mut Vec<PendingCoherenceEvent>,
+) -> Result<()> {
+    let old_name = name(&req.old_name)?;
+    let new_name = name(&req.new_name)?;
+    let src_ino = {
+        let p = fs.inode(req.old_parent)?;
+        if p.stat.kind != Kind::Dir {
+            return Err(Error::new(libc::ENOTDIR, "not directory"));
+        }
+        p.children.get(&old_name).copied()
+    };
+    let dst_replaced = {
+        let p = fs.inode(req.new_parent)?;
+        if p.stat.kind != Kind::Dir {
+            return Err(Error::new(libc::ENOTDIR, "not directory"));
+        }
+        p.children.get(&new_name).copied()
+    };
+    let mut targets = [0u64; 4];
+    let mut n_targets = 0usize;
+    for ino in [
+        Some(req.old_parent),
+        src_ino,
+        Some(req.new_parent),
+        dst_replaced,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if ino != 0 && !targets[..n_targets].contains(&ino) {
+            targets[n_targets] = ino;
+            n_targets += 1;
+        }
+    }
+    super::admit_write(state, fs, "rename", req.old_parent)?;
+    super::transport_claim_gate_for(state, fs, id, mount, &targets[..n_targets])?;
+    guard_reserved_root_at(fs, "rename", req.old_parent, &old_name)?;
+    guard_reserved_root_at(fs, "rename", req.new_parent, &new_name)?;
+    fs.rename_at(
+        req.old_parent,
+        &old_name,
+        req.new_parent,
+        &new_name,
+        req.flags,
+        id,
+    )?;
+    if !state.coherence.should_emit_mutation(mount) {
+        return Ok(());
+    }
+    let moved_ino = src_ino.unwrap_or(0);
+    let moved_gen = if moved_ino != 0 {
+        fs.inode(moved_ino).map(|n| n.generation).unwrap_or(0)
+    } else {
+        0
+    };
+    let src_dir_gen = fs.inode(req.old_parent).map(|n| n.generation).unwrap_or(0);
+    let dst_dir_gen = fs.inode(req.new_parent).map(|n| n.generation).unwrap_or(0);
+    if (req.flags & 2) != 0 {
+        // RENAME_EXCHANGE: `dst_replaced` moved to `old_name` (not deleted),
+        // and `moved_ino` moved to `new_name`.
+        let swapped_ino = dst_replaced.unwrap_or(0);
+        let swapped_gen = if swapped_ino != 0 {
+            fs.inode(swapped_ino).map(|n| n.generation).unwrap_or(0)
+        } else {
+            0
+        };
+        pending.push(PendingCoherenceEvent::EntryChanged {
+            mount,
+            parent_ino: req.old_parent,
+            ino: swapped_ino,
+            replaced_ino: None,
+            name: Some(old_name),
+            new_gen: swapped_gen,
+            dir_gen: src_dir_gen,
+        });
+        pending.push(PendingCoherenceEvent::EntryChanged {
+            mount,
+            parent_ino: req.new_parent,
+            ino: moved_ino,
+            replaced_ino: None,
+            name: Some(new_name),
+            new_gen: moved_gen,
+            dir_gen: dst_dir_gen,
+        });
+    } else if (req.flags & 4) != 0 {
+        // RENAME_WHITEOUT: `old_name` now holds a newly created char 0:0 whiteout
+        // inode while `moved_ino` moved to `new_name`.
+        let whiteout_ino = fs
+            .inode(req.old_parent)
+            .ok()
+            .and_then(|n| n.children.get(&old_name).copied())
+            .unwrap_or(0);
+        let whiteout_gen = if whiteout_ino != 0 {
+            fs.inode(whiteout_ino).map(|n| n.generation).unwrap_or(0)
+        } else {
+            0
+        };
+        pending.push(PendingCoherenceEvent::EntryChanged {
+            mount,
+            parent_ino: req.old_parent,
+            ino: whiteout_ino,
+            replaced_ino: None,
+            name: Some(old_name),
+            new_gen: whiteout_gen,
+            dir_gen: src_dir_gen,
+        });
+        pending.push(PendingCoherenceEvent::EntryChanged {
+            mount,
+            parent_ino: req.new_parent,
+            ino: moved_ino,
+            replaced_ino: dst_replaced,
+            name: Some(new_name),
+            new_gen: moved_gen,
+            dir_gen: dst_dir_gen,
+        });
+    } else {
+        pending.push(PendingCoherenceEvent::EntryChanged {
+            mount,
+            parent_ino: req.old_parent,
+            ino: moved_ino,
+            replaced_ino: None,
+            name: Some(old_name),
+            new_gen: moved_gen,
+            dir_gen: src_dir_gen,
+        });
+        pending.push(PendingCoherenceEvent::EntryChanged {
+            mount,
+            parent_ino: req.new_parent,
+            ino: moved_ino,
+            replaced_ino: dst_replaced,
+            name: Some(new_name),
+            new_gen: moved_gen,
+            dir_gen: dst_dir_gen,
+        });
+    }
+    Ok(())
+}
+
+fn execute_link(
+    state: &State,
+    fs: &mut Fs,
+    id: &Identity,
+    mount: u64,
+    req: &pb::LinkRequest,
+    pending: &mut Vec<PendingCoherenceEvent>,
+) -> Result<pb::Stat> {
+    let entry_name = name(&req.new_name)?;
+    if fs.inode(req.new_parent)?.stat.kind != Kind::Dir {
+        return Err(Error::new(libc::ENOTDIR, "not directory"));
+    }
+    super::admit_write(state, fs, "link", req.ino)?;
+    if req.ino != 0 && req.ino != req.new_parent {
+        super::transport_claim_gate_for(state, fs, id, mount, &[req.ino, req.new_parent])?;
+    } else {
+        super::transport_claim_gate_for(state, fs, id, mount, &[req.new_parent])?;
+    }
+    let stat = fs.link_at(req.ino, req.new_parent, &entry_name, id)?;
+    let pb_stat = stat_message(&*fs, stat.ino)?;
+    if state.coherence.should_emit_mutation(mount) {
+        let dir_gen = fs.inode(req.new_parent).map(|n| n.generation).unwrap_or(0);
+        pending.push(PendingCoherenceEvent::EntryChanged {
+            mount,
+            parent_ino: req.new_parent,
+            ino: pb_stat.ino,
+            replaced_ino: None,
+            name: Some(entry_name),
+            new_gen: pb_stat.generation,
+            dir_gen,
+        });
+    }
+    Ok(pb_stat)
+}
+
+/// Zero-JSON typed `setattr` mirroring `pre_dispatch` + `rpc::dispatch("setattr")`
+/// + `collect_grpc_mutation` byte-for-byte.
+fn execute_setattr(
+    state: &State,
+    fs: &mut Fs,
+    id: &Identity,
+    mount: u64,
+    req: &pb::SetAttrRequest,
+    pending: &mut Vec<PendingCoherenceEvent>,
+) -> Result<pb::Stat> {
+    if req.valid & !63 != 0 {
+        return Err(Error::new(libc::EINVAL, "setattr mask"));
+    }
+    let fh = (req.fh != 0).then_some(req.fh);
+    let mode = (req.valid & 1 != 0).then_some(req.mode);
+    let uid = (req.valid & 2 != 0).then_some(req.uid);
+    let gid = (req.valid & 4 != 0).then_some(req.gid);
+    let size = (req.valid & 8 != 0).then_some(req.size);
+    let atime = (req.valid & 16 != 0).then_some(req.atime_ns);
+    let mtime = (req.valid & 32 != 0).then_some(req.mtime_ns);
+    // Preserve `writeback_mtime_flush` bypass: mtime-only flush (with optional fh)
+    // is allowed to drain under data backpressure when `raw_write_budget` is configured.
+    let timestamp_drain = state.raw_write_budget.is_some() && req.valid == 32;
+    if !timestamp_drain {
+        super::admit_write(state, fs, "setattr", req.ino)?;
+    }
+    if let Some(target) = typed_inode_target(fs, req.ino, fh, id) {
+        super::transport_claim_gate_for(state, fs, id, mount, &[target])?;
+    }
+    // Linux FUSE writeback can flush timestamps through a write-only handle.
+    let timestamps_only = size.is_none()
+        && mode.is_none()
+        && uid.is_none()
+        && gid.is_none()
+        && (atime.is_some() || mtime.is_some());
+    let ino = if timestamps_only && fh.is_some() {
+        resolve_typed_ino(fs, req.ino, fh, id, false).or_else(|error| {
+            if error.code == libc::EBADF {
+                resolve_typed_ino(fs, req.ino, fh, id, true)
+            } else {
+                Err(error)
+            }
+        })?
+    } else {
+        resolve_typed_ino(fs, req.ino, fh, id, size.is_some())?
+    };
+    fs.validate_setattr(ino, mode, uid, gid, atime, mtime, id)?;
+    if let Some(size) = size {
+        fs.truncate_with_handle(ino, size, id, fh)?;
+    }
+    fs.setattr(ino, mode, uid, gid, atime, mtime, id)?;
+    let stat = stat_message(&*fs, ino)?;
+    if state.coherence.should_emit_mutation(mount) {
+        if size.is_some() {
+            pending.push(PendingCoherenceEvent::DataChanged {
+                mount,
+                ino,
+                new_gen: stat.generation,
+            });
+        } else {
+            pending.push(PendingCoherenceEvent::AttrChanged {
+                mount,
+                ino,
+                new_gen: stat.generation,
+            });
+        }
+    }
+    Ok(stat)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_metadata_op(
     state: &State,
     fs: &mut Fs,
     id: &Identity,
+    mount: u64,
+    hdr_uid: Option<u32>,
+    hdr_gid: Option<u32>,
     op: &pb::MetadataOp,
+    pending_coherence: &mut Vec<PendingCoherenceEvent>,
+    pending_handles: &mut Vec<PendingHandleOp>,
 ) -> Result<pb::MetadataOpResult> {
     use pb::metadata_op::Op;
     let kind = op
@@ -516,119 +1386,83 @@ fn run_metadata_op(
     let mut out = pb::MetadataOpResult::default();
     match kind {
         Op::CreateOpen(req) => {
-            let path = child_path(fs, req.parent, &req.name, id)?;
-            let args = json!({
-                "path": path,
-                "flags": req.flags,
-                "mode": req.mode,
-                "umask": 0,
-                "uid": req.uid,
-                "gid": req.gid,
-            });
-            let value = dispatch(state, fs, "create_open", &args, id)?;
-            let ino = value
-                .get("stat")
-                .and_then(|stat| stat.get("ino"))
-                .and_then(Value::as_u64)
-                .ok_or_else(|| Error::new(libc::EIO, "create_open reply missing stat"))?;
-            out.stat = Some(stat_message(&*fs, ino)?);
-            out.fh = value.get("fh").and_then(Value::as_u64).unwrap_or(0);
-            // A3-26: lease the created handle to the caller's claim mount.
-            if out.fh != 0 && req.mount != 0 {
-                if let Ok(mut handles) = crate::lock(&state.grpc_handles) {
-                    handles.insert(out.fh, (req.mount, id.clone()));
-                }
+            let lease_mount = if req.mount != 0 { req.mount } else { mount };
+            let reply =
+                execute_create_open(state, fs, id, lease_mount, req, pending_coherence)?;
+            out.stat = reply.stat;
+            out.fh = reply.fh;
+            out.created = reply.created;
+            // A3-26: defer handle lease update until after releasing `fs.lock()`.
+            if out.fh != 0 && lease_mount != 0 {
+                pending_handles.push(PendingHandleOp::Insert {
+                    fh: out.fh,
+                    mount: lease_mount,
+                });
             }
         }
         Op::Mkdir(req) => {
-            let path = child_path(fs, req.parent, &req.name, id)?;
-            let value = dispatch(
+            out.stat = Some(execute_mkdir(
                 state,
                 fs,
-                "mkdir",
-                &json!({"path": path, "mode": req.mode, "uid": req.uid, "gid": req.gid}),
                 id,
-            )?;
-            out.stat = Some(stat_from_value(fs, &value)?);
+                mount,
+                req,
+                pending_coherence,
+            )?);
         }
         Op::Mknod(req) => {
-            let path = child_path(fs, req.parent, &req.name, id)?;
-            let value = dispatch(
+            out.stat = Some(execute_mknod(
                 state,
                 fs,
-                "mknod",
-                &json!({"path": path, "mode": req.mode, "rdev": req.rdev}),
                 id,
-            )?;
-            out.stat = Some(stat_from_value(fs, &value)?);
+                mount,
+                req,
+                hdr_uid,
+                hdr_gid,
+                pending_coherence,
+            )?);
         }
         Op::Symlink(req) => {
-            let path = child_path(fs, req.parent, &req.name, id)?;
-            let target = utf8(&req.target, "symlink target")?;
-            let value = dispatch(
+            out.stat = Some(execute_symlink(
                 state,
                 fs,
-                "symlink",
-                &json!({"path": path, "target": target}),
                 id,
-            )?;
-            out.stat = Some(stat_from_value(fs, &value)?);
+                mount,
+                req,
+                hdr_uid,
+                hdr_gid,
+                pending_coherence,
+            )?);
         }
         Op::Unlink(req) => {
-            let path = child_path(fs, req.parent, &req.name, id)?;
-            let op = if req.directory { "rmdir" } else { "unlink" };
-            dispatch(state, fs, op, &json!({"path": path}), id)?;
+            execute_unlink(state, fs, id, mount, req, pending_coherence)?;
         }
         Op::Rename(req) => {
-            let source = child_path(fs, req.old_parent, &req.old_name, id)?;
-            let target = child_path(fs, req.new_parent, &req.new_name, id)?;
-            dispatch(
-                state,
-                fs,
-                "rename",
-                &json!({"source": source, "target": target, "flags": req.flags}),
-                id,
-            )?;
+            execute_rename(state, fs, id, mount, req, pending_coherence)?;
         }
         Op::Link(req) => {
-            let target = child_path(fs, req.new_parent, &req.new_name, id)?;
-            let value = dispatch(
+            out.stat = Some(execute_link(
                 state,
                 fs,
-                "link",
-                &json!({"ino": req.ino, "target": target}),
                 id,
-            )?;
-            out.stat = Some(stat_from_value(fs, &value)?);
+                mount,
+                req,
+                pending_coherence,
+            )?);
         }
         Op::SetAttr(req) => {
-            if req.valid & !63 != 0 {
-                return Err(Error::new(libc::EINVAL, "setattr mask"));
-            }
-            let mut args = with_fh(json!({"ino": req.ino}), req.fh);
-            if req.valid & 1 != 0 {
-                args["mode"] = json!(req.mode);
-            }
-            if req.valid & 2 != 0 {
-                args["uid"] = json!(req.uid);
-            }
-            if req.valid & 4 != 0 {
-                args["gid"] = json!(req.gid);
-            }
-            if req.valid & 8 != 0 {
-                args["size"] = json!(req.size);
-            }
-            if req.valid & 16 != 0 {
-                args["atime_ns"] = json!(req.atime_ns);
-            }
-            if req.valid & 32 != 0 {
-                args["mtime_ns"] = json!(req.mtime_ns);
-            }
-            let value = dispatch(state, fs, "setattr", &args, id)?;
-            out.stat = Some(stat_from_value(fs, &value)?);
+            out.stat = Some(execute_setattr(
+                state,
+                fs,
+                id,
+                mount,
+                req,
+                pending_coherence,
+            )?);
         }
         Op::Close(req) => {
-            dispatch(state, fs, "close", &json!({"fh": req.fh}), id)?;
+            fs.close(req.fh, id)?;
+            pending_handles.push(PendingHandleOp::Remove(req.fh));
         }
     }
     Ok(out)
@@ -636,25 +1470,375 @@ fn run_metadata_op(
 /// Pre-dispatch gate shared with the JSON transport: write admission (dirty
 /// age EBUSY) plus strict exclusive-claim enforcement, using the exact same
 /// op names/args as `rpc::dispatch`.
-fn pre_dispatch(state: &State, fs: &Fs, op: &str, args: &Value, id: &Identity) -> Result<()> {
+fn pre_dispatch(
+    state: &State,
+    fs: &Fs,
+    op: &str,
+    args: &Value,
+    id: &Identity,
+    mount: u64,
+) -> Result<()> {
     if super::mutating(op) {
         let timestamp_drain =
             state.raw_write_budget.is_some() && super::writeback_mtime_flush(op, args);
         if !timestamp_drain {
-            super::admit_write(state, fs, op, args.get("ino").and_then(serde_json::Value::as_u64).unwrap_or(0))?;
+            super::admit_write(
+                state,
+                fs,
+                op,
+                args.get("ino")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+            )?;
         }
-        super::rpc_claim_gate(state, fs, id, op, args)?;
+        super::rpc_claim_gate_for(state, fs, id, mount, op, args)?;
     }
     Ok(())
 }
 
+/// Non-blocking coherence gate for async Tonic gRPC point/child handlers:
+/// - Fast path (~2 ns): when no `SingleWriter` or non-root `SharedCoherent`
+///   repromotion candidate is active, records external activity (for root
+///   sessions only) and returns immediately.
+/// - Contended path: asynchronously recalls intersecting `SingleWriter` leases held
+///   by other mounts (`mount_id != mount`) without blocking any OS thread or holding `fs`.
+async fn ensure_grpc_coherence(state: &State, mount: u64, target_ino: u64) -> Result<()> {
+    if !state.coherence.needs_access_check() {
+        state.coherence.note_external_activity(mount);
+        return Ok(());
+    }
+    let ino = if target_ino == 0 { 1 } else { target_ino };
+    state
+        .coherence
+        .ensure_coherent_access_async(&state.fs, mount, ino)
+        .await
+}
+
+/// Tree-wide / destructive variant (`rename`, `clone`, `snapshot`) using
+/// bidirectional subtree ancestry intersection.
+async fn ensure_grpc_coherence_tree(state: &State, mount: u64, target_ino: u64) -> Result<()> {
+    if !state.coherence.needs_access_check() {
+        state.coherence.note_external_activity(mount);
+        return Ok(());
+    }
+    let ino = if target_ino == 0 { 1 } else { target_ino };
+    state
+        .coherence
+        .ensure_coherent_access_tree_async(&state.fs, mount, ino)
+        .await
+}
+
+macro_rules! grpc_coherence_gate {
+    ($state:expr, $mount:expr, $ino:expr) => {
+        if let Err(error) = ensure_grpc_coherence($state, $mount, $ino).await {
+            return Ok(Response::new(finish($state, Err(error))));
+        }
+    };
+}
+
+macro_rules! grpc_coherence_tree_gate {
+    ($state:expr, $mount:expr, $ino:expr) => {
+        if let Err(error) = ensure_grpc_coherence_tree($state, $mount, $ino).await {
+            return Ok(Response::new(finish($state, Err(error))));
+        }
+    };
+}
+
+/// Resolve `(parent_ino, leaf_name, existing_child_ino)` under an already-held `Fs` lock.
+fn resolve_parent_and_child_locked(fs: &Fs, path: &str) -> (u64, Option<String>, Option<u64>) {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" {
+        let root = fs.tree().root;
+        return (root, None, Some(root));
+    }
+    let parts: Vec<&str> = trimmed
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if parts.is_empty() {
+        let root = fs.tree().root;
+        return (root, None, Some(root));
+    }
+    let mut parent = fs.tree().root;
+    for part in &parts[..parts.len() - 1] {
+        let Ok(node) = fs.inode(parent) else {
+            return (parent, None, None);
+        };
+        let Some(&next) = node.children.get(*part) else {
+            return (parent, None, None);
+        };
+        parent = next;
+    }
+    let leaf = parts[parts.len() - 1];
+    let existing = fs
+        .inode(parent)
+        .ok()
+        .and_then(|node| node.children.get(leaf).copied());
+    (parent, Some(leaf.to_owned()), existing)
+}
+
+/// Capture `PendingCoherenceEvent`s for a completed mutating RPC under `&Fs`
+/// so callers can emit them strictly AFTER releasing `state.fs.lock()`.
+#[allow(clippy::too_many_arguments)]
+fn collect_grpc_mutation(
+    state: &State,
+    fs: &Fs,
+    op: &str,
+    args: &Value,
+    val: &Value,
+    mount: u64,
+    pre_unlink: Option<(u64, Option<String>, Option<u64>)>,
+    pre_rename: Option<(
+        (u64, Option<String>, Option<u64>),
+        (u64, Option<String>, Option<u64>),
+    )>,
+    pending: &mut Vec<PendingCoherenceEvent>,
+) {
+    if !(super::mutating(op) || matches!(op, "clone" | "write_commit")) {
+        return;
+    }
+    if !state.coherence.should_emit_mutation(mount) {
+        return;
+    }
+    let ino = val
+        .get("ino")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            val.get("stat")
+                .and_then(|s| s.get("ino"))
+                .and_then(Value::as_u64)
+        })
+        .or_else(|| args.get("ino").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let new_gen = if ino != 0 {
+        fs.inode(ino).map(|n| n.generation).unwrap_or(0)
+    } else {
+        0
+    };
+    match op {
+        "write" | "truncate" | "fallocate" | "write_commit" => {
+            pending.push(PendingCoherenceEvent::DataChanged {
+                mount,
+                ino,
+                new_gen,
+            });
+        }
+        "setattr" if args.get("size").is_some() => {
+            pending.push(PendingCoherenceEvent::DataChanged {
+                mount,
+                ino,
+                new_gen,
+            });
+        }
+        "setattr" | "acl_set" | "xattr_set" | "xattr_remove" => {
+            pending.push(PendingCoherenceEvent::AttrChanged {
+                mount,
+                ino,
+                new_gen,
+            });
+        }
+        "unlink" | "rmdir" => {
+            if let Some((parent_ino, name, old_ino)) = pre_unlink {
+                let dir_gen = fs.inode(parent_ino).map(|n| n.generation).unwrap_or(0);
+                let removed = old_ino.unwrap_or(ino);
+                pending.push(PendingCoherenceEvent::EntryChanged {
+                    mount,
+                    parent_ino,
+                    ino: removed,
+                    replaced_ino: (removed != 0).then_some(removed),
+                    name,
+                    new_gen: 0,
+                    dir_gen,
+                });
+            }
+        }
+        "rename" => {
+            if let Some(((src_parent, src_name, src_ino), (dst_parent, dst_name, dst_replaced))) =
+                pre_rename
+            {
+                let flags = args.get("flags").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let moved_ino = src_ino.unwrap_or(0);
+                let moved_gen = if moved_ino != 0 {
+                    fs.inode(moved_ino).map(|n| n.generation).unwrap_or(0)
+                } else {
+                    0
+                };
+                let src_dir_gen = fs.inode(src_parent).map(|n| n.generation).unwrap_or(0);
+                let dst_dir_gen = fs.inode(dst_parent).map(|n| n.generation).unwrap_or(0);
+                if (flags & 2) != 0 {
+                    // RENAME_EXCHANGE: `dst_replaced` moved to `src_name` (not deleted!),
+                    // and `moved_ino` moved to `dst_name`.
+                    let swapped_ino = dst_replaced.unwrap_or(0);
+                    let swapped_gen = if swapped_ino != 0 {
+                        fs.inode(swapped_ino).map(|n| n.generation).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    pending.push(PendingCoherenceEvent::EntryChanged {
+                        mount,
+                        parent_ino: src_parent,
+                        ino: swapped_ino,
+                        replaced_ino: None,
+                        name: src_name,
+                        new_gen: swapped_gen,
+                        dir_gen: src_dir_gen,
+                    });
+                    pending.push(PendingCoherenceEvent::EntryChanged {
+                        mount,
+                        parent_ino: dst_parent,
+                        ino: moved_ino,
+                        replaced_ino: None,
+                        name: dst_name,
+                        new_gen: moved_gen,
+                        dir_gen: dst_dir_gen,
+                    });
+                } else if (flags & 4) != 0 {
+                    // RENAME_WHITEOUT: `src_name` now holds a newly created char 0:0 whiteout
+                    // inode while `moved_ino` moved to `dst_name`.
+                    let whiteout_ino = src_name
+                        .as_deref()
+                        .and_then(|n| fs.inode(src_parent).ok()?.children.get(n).copied())
+                        .unwrap_or(0);
+                    let whiteout_gen = if whiteout_ino != 0 {
+                        fs.inode(whiteout_ino).map(|n| n.generation).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    pending.push(PendingCoherenceEvent::EntryChanged {
+                        mount,
+                        parent_ino: src_parent,
+                        ino: whiteout_ino,
+                        replaced_ino: None,
+                        name: src_name,
+                        new_gen: whiteout_gen,
+                        dir_gen: src_dir_gen,
+                    });
+                    pending.push(PendingCoherenceEvent::EntryChanged {
+                        mount,
+                        parent_ino: dst_parent,
+                        ino: moved_ino,
+                        replaced_ino: dst_replaced,
+                        name: dst_name,
+                        new_gen: moved_gen,
+                        dir_gen: dst_dir_gen,
+                    });
+                } else {
+                    pending.push(PendingCoherenceEvent::EntryChanged {
+                        mount,
+                        parent_ino: src_parent,
+                        ino: moved_ino,
+                        replaced_ino: None,
+                        name: src_name,
+                        new_gen: moved_gen,
+                        dir_gen: src_dir_gen,
+                    });
+                    pending.push(PendingCoherenceEvent::EntryChanged {
+                        mount,
+                        parent_ino: dst_parent,
+                        ino: moved_ino,
+                        replaced_ino: dst_replaced,
+                        name: dst_name,
+                        new_gen: moved_gen,
+                        dir_gen: dst_dir_gen,
+                    });
+                }
+            }
+        }
+        "create_open" => {
+            let created = val.get("created").and_then(Value::as_bool).unwrap_or(true);
+            if created {
+                let (parent_ino, name) = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(|p| {
+                        let (parent, leaf, _) = resolve_parent_and_child_locked(fs, p);
+                        (parent, leaf)
+                    })
+                    .unwrap_or((1, None));
+                let dir_gen = fs.inode(parent_ino).map(|n| n.generation).unwrap_or(0);
+                pending.push(PendingCoherenceEvent::EntryChanged {
+                    mount,
+                    parent_ino,
+                    ino,
+                    replaced_ino: None,
+                    name,
+                    new_gen,
+                    dir_gen,
+                });
+            } else if (args.get("flags").and_then(Value::as_i64).unwrap_or(0) as i32
+                & libc::O_TRUNC)
+                != 0
+            {
+                pending.push(PendingCoherenceEvent::DataChanged {
+                    mount,
+                    ino,
+                    new_gen,
+                });
+            }
+        }
+        _ => {
+            let (parent_ino, name) = args
+                .get("path")
+                .or_else(|| args.get("target"))
+                .and_then(Value::as_str)
+                .map(|p| {
+                    let (parent, leaf, _) = resolve_parent_and_child_locked(fs, p);
+                    (parent, leaf)
+                })
+                .unwrap_or((1, None));
+            let dir_gen = fs.inode(parent_ino).map(|n| n.generation).unwrap_or(0);
+            pending.push(PendingCoherenceEvent::EntryChanged {
+                mount,
+                parent_ino,
+                ino,
+                replaced_ino: None,
+                name,
+                new_gen,
+                dir_gen,
+            });
+        }
+    }
+}
+
 /// Dispatch one JSON-shaped op under the gates, then map its Value.
-fn dispatch(state: &State, fs: &mut Fs, op: &str, args: &Value, id: &Identity) -> Result<Value> {
-    pre_dispatch(state, fs, op, args, id)?;
+fn dispatch(
+    state: &State,
+    fs: &mut Fs,
+    op: &str,
+    args: &Value,
+    id: &Identity,
+    mount: u64,
+    pending: &mut Vec<PendingCoherenceEvent>,
+) -> Result<Value> {
+    pre_dispatch(state, fs, op, args, id, mount)?;
+    let pre_unlink = if matches!(op, "unlink" | "rmdir") {
+        args.get("path")
+            .and_then(Value::as_str)
+            .map(|p| resolve_parent_and_child_locked(fs, p))
+    } else {
+        None
+    };
+    let pre_rename = if op == "rename" {
+        let s = args
+            .get("source")
+            .and_then(Value::as_str)
+            .map(|p| resolve_parent_and_child_locked(fs, p));
+        let t = args
+            .get("target")
+            .and_then(Value::as_str)
+            .map(|p| resolve_parent_and_child_locked(fs, p));
+        s.zip(t)
+    } else {
+        None
+    };
     let result = match crate::snap_registry::dispatch_if_snapshot_op(state, fs, op, args, id) {
         Some(result) => result,
         None => rpc::dispatch_with(fs, op, args, id, Some(&crate::status_extras(state))),
     };
+    if let Ok(ref val) = result {
+        collect_grpc_mutation(state, fs, op, args, val, mount, pre_unlink, pre_rename, pending);
+    }
     if op == "open"
         && result
             .as_ref()
@@ -669,22 +1853,17 @@ fn dispatch(state: &State, fs: &mut Fs, op: &str, args: &Value, id: &Identity) -
     result
 }
 
-fn with_fh(mut args: Value, fh: u64) -> Value {
-    if fh != 0 {
-        args["fh"] = json!(fh);
-    }
-    args
-}
-
 #[tonic::async_trait]
 impl Fuse for FuseService {
     async fn stat(
         &self,
         request: Request<pb::StatRequest>,
     ) -> std::result::Result<Response<pb::StatReply>, Status> {
-        let _account = authenticate(&self.state, request.metadata())?;
+        authenticate_check(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
+        grpc_coherence_gate!(&state, mount, req.ino);
         // `follow` is not part of the JSON stat contract; the daemon resolves
         // symlinks itself (VFS semantics), so it is ignored like JSON stat.
         let result = read_rpc(Arc::clone(&state), GrpcOp::Stat, move |fs| {
@@ -702,16 +1881,17 @@ impl Fuse for FuseService {
         &self,
         request: Request<pb::LookupRequest>,
     ) -> std::result::Result<Response<pb::LookupReply>, Status> {
-        let account = authenticate(&self.state, request.metadata())?;
+        let id = authenticate_id(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         let state = Arc::clone(&self.state);
-        let cache = Arc::clone(&state.meta_cache);
         let req = request.into_inner();
-        // Single name-resolution RPC; never lists the parent directory. The
-        // version-compared metadata cache answers repeat resolutions without
-        // re-walking the child map; the ACL check still runs on every hit.
+        grpc_coherence_gate!(&state, mount, req.parent);
+        // Direct BTreeMap child lookup under `&Fs` read guard — identical ACL,
+        // parent-dir, and ENOENT semantics as `MetaCache::lookup` without
+        // contending on `MetaCache`'s global mutex.
         let result = read_rpc(Arc::clone(&state), GrpcOp::Lookup, move |fs| {
             let entry = name(&req.name)?;
-            let stat = cache.lookup(fs, req.parent, &entry, &account.id)?;
+            let stat = fs.lookup_child(req.parent, &entry, &id)?;
             Ok(pb::LookupReply {
                 stat: Some(stat_message(fs, stat.ino)?),
                 ..Default::default()
@@ -725,10 +1905,12 @@ impl Fuse for FuseService {
         &self,
         request: Request<pb::ListRequest>,
     ) -> std::result::Result<Response<pb::ListReply>, Status> {
-        let account = authenticate(&self.state, request.metadata())?;
+        let id = authenticate_id(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         let state = Arc::clone(&self.state);
         let cache = Arc::clone(&state.meta_cache);
         let req = request.into_inner();
+        grpc_coherence_gate!(&state, mount, req.ino);
         let reply = run_blocking(Arc::clone(&state), move || {
             let result = (|| -> Result<pb::ListReply> {
                 let fs = state.fs.read()?;
@@ -742,7 +1924,7 @@ impl Fuse for FuseService {
                 // directory larger than the listing cache never rebuilds its
                 // full listing per page (sequential pages resume from a
                 // cursor, so one full readdir is O(N), not O(N^2)).
-                let page = cache.list_page(&fs, req.ino, req.offset, bound, &account.id)?;
+                let page = cache.list_page(&fs, req.ino, req.offset, bound, &id)?;
                 let mut entries = Vec::new();
                 for (name, stat) in page {
                     entries.push(pb::DirEntry {
@@ -765,45 +1947,18 @@ impl Fuse for FuseService {
         &self,
         request: Request<pb::CreateOpenRequest>,
     ) -> std::result::Result<Response<pb::CreateOpenReply>, Status> {
-        let account = authenticate(&self.state, request.metadata())?;
+        let id = authenticate_id(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         self.state.meta_single_ops.fetch_add(1, Ordering::Relaxed);
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
-        // Typed call into the same `rpc::create_open_at` implementation the
-        // JSON transport uses; no serde Value construction on this path.
-        let lease_mount = req.mount;
-        let owner = account.id.clone();
+        let lease_mount = if req.mount != 0 { req.mount } else { mount };
+        grpc_coherence_gate!(&state, lease_mount, req.parent);
+        // Direct-by-inode create_open without path walks or serde Value construction.
+        let owner = id.clone();
         let gate_state = Arc::clone(&state);
-        let result = write_rpc(Arc::clone(&state), GrpcOp::CreateOpen, move |fs| {
-            let path = fs.child_path(req.parent, &name(&req.name)?, &account.id)?;
-            // A3-7: the typed hot path takes the same pre-dispatch gate as
-            // every mutating op routed through `dispatch` — dirty-age write
-            // admission (EBUSY) and the strict exclusive-claim check
-            // (EACCES) — before it creates/opens. Lock order stays
-            // fs -> claims, exactly like dispatch.
-            pre_dispatch(
-                &gate_state,
-                fs,
-                "create_open",
-                &json!({"path": &path}),
-                &account.id,
-            )?;
-            let opened = rpc::create_open_at(
-                fs,
-                &path,
-                req.flags as i32,
-                req.mode,
-                0,
-                req.uid as u32,
-                req.gid as u32,
-                &account.id,
-            )?;
-            Ok(pb::CreateOpenReply {
-                stat: Some(stat_message(&*fs, opened.stat.ino)?),
-                fh: opened.fh,
-                created: opened.created,
-                ..Default::default()
-            })
+        let result = write_rpc(Arc::clone(&state), GrpcOp::CreateOpen, move |fs, pending| {
+            execute_create_open(&gate_state, fs, &id, lease_mount, &req, pending)
         })
         .await?;
         // A3-26: lease the created handle to the caller's claim mount.
@@ -821,270 +1976,288 @@ impl Fuse for FuseService {
         &self,
         request: Request<pb::MkdirRequest>,
     ) -> std::result::Result<Response<pb::MkdirReply>, Status> {
-        let account = authenticate(&self.state, request.metadata())?;
+        let id = authenticate_id(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         self.state.meta_single_ops.fetch_add(1, Ordering::Relaxed);
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
-        let reply = run_blocking(Arc::clone(&state), move || {
-            let result = (|| -> Result<pb::MkdirReply> {
-                let mut fs = state.fs.lock()?;
-                let path = child_path(&fs, req.parent, &req.name, &account.id)?;
-                let args = json!({
-                    "path": path,
-                    "mode": req.mode,
-                    "uid": req.uid,
-                    "gid": req.gid,
-                });
-                let value = dispatch(&state, &mut fs, "mkdir", &args, &account.id)?;
-                Ok(pb::MkdirReply {
-                    stat: Some(stat_from_value(&fs, &value)?),
-                    ..Default::default()
-                })
-            })();
-            finish(&state, result)
+        grpc_coherence_gate!(&state, mount, req.parent);
+        let gate_state = Arc::clone(&state);
+        let result = write_rpc(Arc::clone(&state), GrpcOp::Mkdir, move |fs, pending| {
+            let stat = execute_mkdir(&gate_state, fs, &id, mount, &req, pending)?;
+            Ok(pb::MkdirReply {
+                stat: Some(stat),
+                ..Default::default()
+            })
         })
         .await?;
-        Ok(Response::new(reply))
+        Ok(Response::new(finish(&state, result)))
     }
 
     async fn mknod(
         &self,
         request: Request<pb::MknodRequest>,
     ) -> std::result::Result<Response<pb::MknodReply>, Status> {
-        let account = authenticate(&self.state, request.metadata())?;
+        let id = authenticate_id(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
+        let (req_uid, req_gid) = request_uid_gid(request.metadata());
         self.state.meta_single_ops.fetch_add(1, Ordering::Relaxed);
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
-        let reply = run_blocking(Arc::clone(&state), move || {
-            let result = (|| -> Result<pb::MknodReply> {
-                let mut fs = state.fs.lock()?;
-                let path = child_path(&fs, req.parent, &req.name, &account.id)?;
-                // `rdev` is the encoded dev_t for Char/Block nodes (char 0:0
-                // is the overlayfs whiteout); other kinds must carry zero.
-                let args = json!({"path": path, "mode": req.mode, "rdev": req.rdev});
-                let value = dispatch(&state, &mut fs, "mknod", &args, &account.id)?;
-                Ok(pb::MknodReply {
-                    stat: Some(stat_from_value(&fs, &value)?),
-                    ..Default::default()
-                })
-            })();
-            finish(&state, result)
+        grpc_coherence_gate!(&state, mount, req.parent);
+        let gate_state = Arc::clone(&state);
+        let result = write_rpc(Arc::clone(&state), GrpcOp::Mknod, move |fs, pending| {
+            let stat = execute_mknod(
+                &gate_state,
+                fs,
+                &id,
+                mount,
+                &req,
+                req_uid,
+                req_gid,
+                pending,
+            )?;
+            Ok(pb::MknodReply {
+                stat: Some(stat),
+                ..Default::default()
+            })
         })
         .await?;
-        Ok(Response::new(reply))
+        Ok(Response::new(finish(&state, result)))
     }
 
     async fn symlink(
         &self,
         request: Request<pb::SymlinkRequest>,
     ) -> std::result::Result<Response<pb::SymlinkReply>, Status> {
-        let account = authenticate(&self.state, request.metadata())?;
+        let id = authenticate_id(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
+        let (req_uid, req_gid) = request_uid_gid(request.metadata());
         self.state.meta_single_ops.fetch_add(1, Ordering::Relaxed);
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
-        let reply = run_blocking(Arc::clone(&state), move || {
-            let result = (|| -> Result<pb::SymlinkReply> {
-                let mut fs = state.fs.lock()?;
-                let path = child_path(&fs, req.parent, &req.name, &account.id)?;
-                let target = utf8(&req.target, "symlink target")?;
-                let args = json!({"path": path, "target": target});
-                let value = dispatch(&state, &mut fs, "symlink", &args, &account.id)?;
-                Ok(pb::SymlinkReply {
-                    stat: Some(stat_from_value(&fs, &value)?),
-                    ..Default::default()
-                })
-            })();
-            finish(&state, result)
+        grpc_coherence_gate!(&state, mount, req.parent);
+        let gate_state = Arc::clone(&state);
+        let result = write_rpc(Arc::clone(&state), GrpcOp::Symlink, move |fs, pending| {
+            let stat = execute_symlink(
+                &gate_state,
+                fs,
+                &id,
+                mount,
+                &req,
+                req_uid,
+                req_gid,
+                pending,
+            )?;
+            Ok(pb::SymlinkReply {
+                stat: Some(stat),
+                ..Default::default()
+            })
         })
         .await?;
-        Ok(Response::new(reply))
+        Ok(Response::new(finish(&state, result)))
     }
 
     async fn readlink(
         &self,
         request: Request<pb::ReadlinkRequest>,
     ) -> std::result::Result<Response<pb::ReadlinkReply>, Status> {
-        let account = authenticate(&self.state, request.metadata())?;
+        authenticate_check(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
-        let reply = run_blocking(Arc::clone(&state), move || {
-            let result = (|| -> Result<pb::ReadlinkReply> {
-                let mut fs = state.fs.lock()?;
-                let value = dispatch(
-                    &state,
-                    &mut fs,
-                    "readlink",
-                    &json!({"ino": req.ino}),
-                    &account.id,
-                )?;
-                Ok(pb::ReadlinkReply {
-                    target: value["target"].as_str().unwrap_or("").as_bytes().to_vec(),
-                    ..Default::default()
-                })
-            })();
-            finish(&state, result)
+        grpc_coherence_gate!(&state, mount, req.ino);
+        let result = read_rpc(Arc::clone(&state), GrpcOp::Readlink, move |fs| {
+            let node = fs.inode(req.ino)?;
+            if node.stat.kind != Kind::Symlink {
+                return Err(Error::new(libc::EINVAL, "not symlink"));
+            }
+            Ok(pb::ReadlinkReply {
+                target: node.target.as_bytes().to_vec(),
+                ..Default::default()
+            })
         })
         .await?;
-        Ok(Response::new(reply))
+        Ok(Response::new(finish(&state, result)))
     }
 
     async fn open(
         &self,
         request: Request<pb::OpenRequest>,
     ) -> std::result::Result<Response<pb::OpenReply>, Status> {
-        let account = authenticate(&self.state, request.metadata())?;
+        let id = authenticate_id(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
-        let reply = run_blocking(Arc::clone(&state), move || {
-            let result = (|| -> Result<pb::OpenReply> {
-                let value = {
-                    let mut fs = state.fs.lock()?;
-                    // `writeback` selects an internal daemon handle; the JSON open
-                    // contract carries only ino+flags, so it does not alter the
-                    // server-side open (the daemon's raw data path owns writeback).
-                    dispatch(
-                        &state,
-                        &mut fs,
-                        "open",
-                        &json!({"ino": req.ino, "flags": req.flags}),
-                        &account.id,
-                    )?
-                };
-                let fh = value["fh"].as_u64().unwrap_or(0);
-                // A3-26: lease the handle to the caller's claim mount.
-                if fh != 0 && req.mount != 0 {
-                    crate::lock(&state.grpc_handles)?
-                        .insert(fh, (req.mount, account.id.clone()));
-                }
-                Ok(pb::OpenReply {
-                    fh,
-                    ..Default::default()
-                })
-            })();
-            finish(&state, result)
+        let lease_mount = if req.mount != 0 { req.mount } else { mount };
+        grpc_coherence_gate!(&state, lease_mount, req.ino);
+        let owner = id.clone();
+        let gate_state = Arc::clone(&state);
+        let result = write_rpc(Arc::clone(&state), GrpcOp::Open, move |fs, pending| {
+            let flags_i32 = req.flags as i32;
+            let access = match flags_i32 & libc::O_ACCMODE {
+                libc::O_RDONLY => 4,
+                libc::O_WRONLY => 2,
+                _ => 6,
+            };
+            let is_trunc = (flags_i32 & libc::O_TRUNC) != 0 && (access & 2) != 0;
+            if is_trunc {
+                // `Fs::open()` truncates the inode to 0 when O_TRUNC is combined
+                // with write access: enforce write admission + exclusive claim gate
+                // under `lease_mount` BEFORE truncating!
+                super::admit_write(&gate_state, fs, "open_trunc", req.ino)?;
+                super::transport_claim_gate_for(
+                    &gate_state,
+                    fs,
+                    &id,
+                    lease_mount,
+                    &[req.ino],
+                )?;
+            }
+            // `writeback` selects an internal daemon handle; the server open
+            // contract carries only ino+flags (the daemon's raw data path owns writeback).
+            let opened = fs.open(req.ino, flags_i32, &id);
+            if opened
+                .as_ref()
+                .is_err_and(|error| error.code == libc::ENOENT)
+            {
+                crate::note_open_ino_enoent_locked(&gate_state, fs, req.ino);
+            }
+            let fh = opened?;
+            if is_trunc && gate_state.coherence.should_emit_mutation(lease_mount) {
+                let new_gen = fs.inode(req.ino).map(|n| n.generation).unwrap_or(0);
+                pending.push(PendingCoherenceEvent::DataChanged {
+                    mount: lease_mount,
+                    ino: req.ino,
+                    new_gen,
+                });
+            }
+            Ok(pb::OpenReply {
+                fh,
+                ..Default::default()
+            })
         })
         .await?;
-        Ok(Response::new(reply))
+        let result = match result {
+            Ok(reply) => {
+                // A3-26: lease the handle to the caller's claim mount.
+                if reply.fh != 0 && lease_mount != 0 {
+                    match crate::lock(&state.grpc_handles) {
+                        Ok(mut handles) => {
+                            handles.insert(reply.fh, (lease_mount, owner));
+                            Ok(reply)
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    Ok(reply)
+                }
+            }
+            Err(error) => Err(error),
+        };
+        Ok(Response::new(finish(&state, result)))
     }
 
     async fn close(
         &self,
         request: Request<pb::CloseRequest>,
     ) -> std::result::Result<Response<pb::CloseReply>, Status> {
-        let account = authenticate(&self.state, request.metadata())?;
+        let id = authenticate_id(&self.state, request.metadata())?;
         self.state.meta_single_ops.fetch_add(1, Ordering::Relaxed);
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
-        let reply = run_blocking(Arc::clone(&state), move || {
-            let result = (|| -> Result<pb::CloseReply> {
-                {
-                    let mut fs = state.fs.lock()?;
-                    dispatch(
-                        &state,
-                        &mut fs,
-                        "close",
-                        &json!({"fh": req.fh}),
-                        &account.id,
-                    )?;
-                }
-                // A3-26: the lease record follows the client close.
-                crate::lock(&state.grpc_handles)?.remove(&req.fh);
-                Ok(pb::CloseReply::default())
-            })();
-            finish(&state, result)
+        let result = write_rpc(Arc::clone(&state), GrpcOp::Close, move |fs, _pending| {
+            fs.close(req.fh, &id)?;
+            Ok(pb::CloseReply::default())
         })
         .await?;
-        Ok(Response::new(reply))
+        let result = match result {
+            Ok(reply) => {
+                // A3-26: the lease record follows the client close.
+                match crate::lock(&state.grpc_handles) {
+                    Ok(mut handles) => {
+                        handles.remove(&req.fh);
+                        Ok(reply)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        Ok(Response::new(finish(&state, result)))
     }
 
     async fn truncate(
         &self,
         request: Request<pb::TruncateRequest>,
     ) -> std::result::Result<Response<pb::TruncateReply>, Status> {
-        let account = authenticate(&self.state, request.metadata())?;
+        let id = authenticate_id(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
-        let reply = run_blocking(Arc::clone(&state), move || {
-            let result = (|| -> Result<pb::TruncateReply> {
-                let mut fs = state.fs.lock()?;
-                let args = with_fh(json!({"ino": req.ino, "size": req.size}), req.fh);
-                let value = dispatch(&state, &mut fs, "setattr", &args, &account.id)?;
-                Ok(pb::TruncateReply {
-                    stat: Some(stat_from_value(&fs, &value)?),
-                    ..Default::default()
-                })
-            })();
-            finish(&state, result)
+        grpc_coherence_gate!(&state, mount, req.ino);
+        let gate_state = Arc::clone(&state);
+        let result = write_rpc(Arc::clone(&state), GrpcOp::Truncate, move |fs, pending| {
+            let setattr_req = pb::SetAttrRequest {
+                ino: req.ino,
+                fh: req.fh,
+                valid: 8,
+                size: req.size,
+                ..Default::default()
+            };
+            let stat = execute_setattr(
+                &gate_state,
+                fs,
+                &id,
+                mount,
+                &setattr_req,
+                pending,
+            )?;
+            Ok(pb::TruncateReply {
+                stat: Some(stat),
+                ..Default::default()
+            })
         })
         .await?;
-        Ok(Response::new(reply))
+        Ok(Response::new(finish(&state, result)))
     }
 
     async fn set_attr(
         &self,
         request: Request<pb::SetAttrRequest>,
     ) -> std::result::Result<Response<pb::SetAttrReply>, Status> {
-        let account = authenticate(&self.state, request.metadata())?;
+        let id = authenticate_id(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         self.state.meta_single_ops.fetch_add(1, Ordering::Relaxed);
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
-        let reply = run_blocking(Arc::clone(&state), move || {
-            let result = (|| -> Result<pb::SetAttrReply> {
-                if req.valid & !63 != 0 {
-                    return Err(Error::new(libc::EINVAL, "setattr mask"));
-                }
-                let mut fs = state.fs.lock()?;
-                let mut args = with_fh(json!({"ino": req.ino}), req.fh);
-                if req.valid & 1 != 0 {
-                    args["mode"] = json!(req.mode);
-                }
-                if req.valid & 2 != 0 {
-                    args["uid"] = json!(req.uid);
-                }
-                if req.valid & 4 != 0 {
-                    args["gid"] = json!(req.gid);
-                }
-                if req.valid & 8 != 0 {
-                    args["size"] = json!(req.size);
-                }
-                if req.valid & 16 != 0 {
-                    args["atime_ns"] = json!(req.atime_ns);
-                }
-                if req.valid & 32 != 0 {
-                    args["mtime_ns"] = json!(req.mtime_ns);
-                }
-                let value = dispatch(&state, &mut fs, "setattr", &args, &account.id)?;
-                Ok(pb::SetAttrReply {
-                    stat: Some(stat_from_value(&fs, &value)?),
-                    ..Default::default()
-                })
-            })();
-            finish(&state, result)
+        grpc_coherence_gate!(&state, mount, req.ino);
+        let gate_state = Arc::clone(&state);
+        let result = write_rpc(Arc::clone(&state), GrpcOp::SetAttr, move |fs, pending| {
+            let stat = execute_setattr(&gate_state, fs, &id, mount, &req, pending)?;
+            Ok(pb::SetAttrReply {
+                stat: Some(stat),
+                ..Default::default()
+            })
         })
         .await?;
-        Ok(Response::new(reply))
+        Ok(Response::new(finish(&state, result)))
     }
 
     async fn unlink(
         &self,
         request: Request<pb::UnlinkRequest>,
     ) -> std::result::Result<Response<pb::UnlinkReply>, Status> {
-        let account = authenticate(&self.state, request.metadata())?;
+        let id = authenticate_id(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         self.state.meta_single_ops.fetch_add(1, Ordering::Relaxed);
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
-        // Direct call into the core operation the JSON `unlink`/`rmdir`
-        // handlers use, without the serde Value round trip.
+        grpc_coherence_gate!(&state, mount, req.parent);
+        // Direct-by-inode zero-JSON call into `Fs::unlink_at`.
         let gate_state = Arc::clone(&state);
-        let result = write_rpc(Arc::clone(&state), GrpcOp::Unlink, move |fs| {
-            let path = fs.child_path(req.parent, &name(&req.name)?, &account.id)?;
-            let op = if req.directory { "rmdir" } else { "unlink" };
-            // A3-7: same gate as `dispatch` would apply — dirty-age write
-            // admission (EBUSY) and the strict exclusive-claim check
-            // (EACCES) — under the same op name as the JSON transport.
-            pre_dispatch(&gate_state, fs, op, &json!({"path": &path}), &account.id)?;
-            crate::rpc::guard_reserved_root(op, &[&path])?;
-            fs.unlink(&path, req.directory, &account.id)?;
+        let result = write_rpc(Arc::clone(&state), GrpcOp::Unlink, move |fs, pending| {
+            execute_unlink(&gate_state, fs, &id, mount, &req, pending)?;
             Ok(pb::UnlinkReply::default())
         })
         .await?;
@@ -1095,65 +2268,200 @@ impl Fuse for FuseService {
         &self,
         request: Request<pb::RenameRequest>,
     ) -> std::result::Result<Response<pb::RenameReply>, Status> {
-        let account = authenticate(&self.state, request.metadata())?;
+        let id = authenticate_id(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         self.state.meta_single_ops.fetch_add(1, Ordering::Relaxed);
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
-        let reply = run_blocking(Arc::clone(&state), move || {
-            let result = (|| -> Result<pb::RenameReply> {
-                let mut fs = state.fs.lock()?;
-                let source = child_path(&fs, req.old_parent, &req.old_name, &account.id)?;
-                let target = child_path(&fs, req.new_parent, &req.new_name, &account.id)?;
-                let args = json!({"source": source, "target": target, "flags": req.flags});
-                dispatch(&state, &mut fs, "rename", &args, &account.id)?;
-                Ok(pb::RenameReply::default())
-            })();
-            finish(&state, result)
+        grpc_coherence_tree_gate!(&state, mount, req.old_parent);
+        if req.new_parent != req.old_parent {
+            grpc_coherence_tree_gate!(&state, mount, req.new_parent);
+        }
+        let gate_state = Arc::clone(&state);
+        let result = write_rpc(Arc::clone(&state), GrpcOp::Rename, move |fs, pending| {
+            execute_rename(&gate_state, fs, &id, mount, &req, pending)?;
+            Ok(pb::RenameReply::default())
         })
         .await?;
-        Ok(Response::new(reply))
+        Ok(Response::new(finish(&state, result)))
     }
 
     async fn link(
         &self,
         request: Request<pb::LinkRequest>,
     ) -> std::result::Result<Response<pb::LinkReply>, Status> {
-        let account = authenticate(&self.state, request.metadata())?;
+        let id = authenticate_id(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         self.state.meta_single_ops.fetch_add(1, Ordering::Relaxed);
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
-        let reply = run_blocking(Arc::clone(&state), move || {
-            let result = (|| -> Result<pb::LinkReply> {
-                let mut fs = state.fs.lock()?;
-                let target = child_path(&fs, req.new_parent, &req.new_name, &account.id)?;
-                let args = json!({"ino": req.ino, "target": target});
-                let value = dispatch(&state, &mut fs, "link", &args, &account.id)?;
-                Ok(pb::LinkReply {
-                    stat: Some(stat_from_value(&fs, &value)?),
-                    ..Default::default()
-                })
-            })();
-            finish(&state, result)
+        grpc_coherence_gate!(&state, mount, req.new_parent);
+        if req.ino != 0 && req.ino != req.new_parent {
+            grpc_coherence_gate!(&state, mount, req.ino);
+        }
+        let gate_state = Arc::clone(&state);
+        let result = write_rpc(Arc::clone(&state), GrpcOp::Link, move |fs, pending| {
+            let stat = execute_link(&gate_state, fs, &id, mount, &req, pending)?;
+            Ok(pb::LinkReply {
+                stat: Some(stat),
+                ..Default::default()
+            })
         })
         .await?;
-        Ok(Response::new(reply))
+        Ok(Response::new(finish(&state, result)))
     }
 
     async fn metadata_batch(
         &self,
         request: Request<pb::MetadataBatchRequest>,
     ) -> std::result::Result<Response<pb::MetadataBatchReply>, Status> {
-        let account = authenticate(&self.state, request.metadata())?;
+        let id = authenticate_id(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
+        let (hdr_uid, hdr_gid) = request_uid_gid(request.metadata());
         let started = std::time::Instant::now();
         let state = Arc::clone(&self.state);
         let request = request.into_inner();
+        if !state.coherence.needs_access_check() {
+            state.coherence.note_external_activity(mount);
+        } else {
+            let mut seen_point: BTreeSet<(u64, u64)> = BTreeSet::new();
+            let mut seen_tree: BTreeSet<(u64, u64)> = BTreeSet::new();
+            for op in &request.ops {
+                if let Some(kind) = op.op.as_ref() {
+                    use pb::metadata_op::Op;
+                    match kind {
+                        Op::CreateOpen(r) => {
+                            let lease_mount = if r.mount != 0 { r.mount } else { mount };
+                            seen_point.insert((lease_mount, r.parent));
+                        }
+                        Op::Mkdir(r) => {
+                            seen_point.insert((mount, r.parent));
+                        }
+                        Op::Mknod(r) => {
+                            seen_point.insert((mount, r.parent));
+                        }
+                        Op::Symlink(r) => {
+                            seen_point.insert((mount, r.parent));
+                        }
+                        Op::Unlink(r) => {
+                            seen_point.insert((mount, r.parent));
+                        }
+                        Op::Rename(r) => {
+                            seen_tree.insert((mount, r.old_parent));
+                            seen_tree.insert((mount, r.new_parent));
+                        }
+                        Op::Link(r) => {
+                            seen_point.insert((mount, r.new_parent));
+                            if r.ino != 0 {
+                                seen_point.insert((mount, r.ino));
+                            }
+                        }
+                        Op::SetAttr(r) => {
+                            seen_point.insert((mount, r.ino));
+                        }
+                        Op::Close(_) => {}
+                    }
+                }
+            }
+            for &(gate_mount, target_ino) in &seen_tree {
+                grpc_coherence_tree_gate!(&state, gate_mount, target_ino);
+            }
+            for (gate_mount, target_ino) in seen_point {
+                if !seen_tree.contains(&(gate_mount, target_ino)) {
+                    grpc_coherence_gate!(&state, gate_mount, target_ino);
+                }
+            }
+        }
         // Frozen additive-v1 contract (arbitrator 2026-11-11): metadata only,
         // <=64 items and <=256 KiB encoded; data never travels here.
         let encoded = prost::Message::encoded_len(&request);
+        if request.ops.len() > META_BATCH_MAX_ITEMS {
+            let reply = finish(
+                &state,
+                Err(Error::new(libc::E2BIG, "metadata batch exceeds 64 items")),
+            );
+            record_grpc(&state, GrpcOp::MetadataBatch, started.elapsed());
+            return Ok(Response::new(reply));
+        }
+        if encoded > META_BATCH_MAX_BYTES {
+            let reply = finish(
+                &state,
+                Err(Error::new(libc::E2BIG, "metadata batch exceeds 256 KiB")),
+            );
+            record_grpc(&state, GrpcOp::MetadataBatch, started.elapsed());
+            return Ok(Response::new(reply));
+        }
+        state.meta_batch_requests.fetch_add(1, Ordering::Relaxed);
+        let lock_started = std::time::Instant::now();
+        match state.fs.try_lock() {
+            Ok(mut fs) => {
+                state.timings.grpc_lock_wait.record(lock_started.elapsed());
+                let _inflight = GrpcInflight::new(&state);
+                let mut pending_coherence = Vec::new();
+                let mut pending_handles = Vec::new();
+                let (results, item_errors) = execute_metadata_batch_locked(
+                    &state,
+                    &mut fs,
+                    &id,
+                    mount,
+                    hdr_uid,
+                    hdr_gid,
+                    &request,
+                    &mut pending_coherence,
+                    &mut pending_handles,
+                );
+                drop(fs);
+                let reply = finish_metadata_batch_outside_lock(
+                    &state,
+                    &id,
+                    request.ops.len(),
+                    results,
+                    item_errors,
+                    pending_handles,
+                    pending_coherence,
+                );
+                record_grpc(&state, GrpcOp::MetadataBatch, started.elapsed());
+                return Ok(Response::new(reply));
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                let reply = finish(&state, Err(Error::new(libc::EIO, "metadata lock poisoned")));
+                record_grpc(&state, GrpcOp::MetadataBatch, started.elapsed());
+                return Ok(Response::new(reply));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
         let worker = Arc::clone(&state);
         let reply = run_blocking(Arc::clone(&state), move || {
-            let result = execute_metadata_batch(&worker, &account.id, &request, encoded);
-            finish(&worker, result)
+            let lock_started = std::time::Instant::now();
+            let mut pending_coherence = Vec::new();
+            let mut pending_handles = Vec::new();
+            let batch_out = (|| -> Result<(Vec<pb::MetadataOpResult>, u64)> {
+                let mut fs = worker.fs.lock()?;
+                worker.timings.grpc_lock_wait.record(lock_started.elapsed());
+                Ok(execute_metadata_batch_locked(
+                    &worker,
+                    &mut fs,
+                    &id,
+                    mount,
+                    hdr_uid,
+                    hdr_gid,
+                    &request,
+                    &mut pending_coherence,
+                    &mut pending_handles,
+                ))
+            })();
+            match batch_out {
+                Ok((results, item_errors)) => finish_metadata_batch_outside_lock(
+                    &worker,
+                    &id,
+                    request.ops.len(),
+                    results,
+                    item_errors,
+                    pending_handles,
+                    pending_coherence,
+                ),
+                Err(error) => finish(&worker, Err(error)),
+            }
         })
         .await?;
         record_grpc(&state, GrpcOp::MetadataBatch, started.elapsed());
@@ -1169,13 +2477,14 @@ impl Fuse for FuseService {
         let req = request.into_inner();
         let reply = run_blocking(Arc::clone(&state), move || {
             let result = (|| -> Result<pb::FlushReply> {
-                let mut fs = state.fs.lock()?;
-                let args = if req.fh != 0 {
-                    json!({"fh": req.fh})
-                } else {
-                    json!({"ino": req.ino})
-                };
-                dispatch(&state, &mut fs, "flush", &args, &account.id)?;
+                let fs = state.fs.read()?;
+                if req.fh != 0 {
+                    let _ = fs
+                        .handle_inode(req.fh, &account.id, true)
+                        .or_else(|_| fs.handle_inode(req.fh, &account.id, false));
+                } else if req.ino != 0 {
+                    let _ = fs.inode(req.ino);
+                }
                 Ok(pb::FlushReply::default())
             })();
             finish(&state, result)
@@ -1217,16 +2526,17 @@ impl Fuse for FuseService {
             let result = (|| -> Result<pb::FsyncReply> {
                 // Same blocking fsync channel as native/HTTP; EBUSY when full.
                 let _gate = state.fsync_gate.acquire(gate_deadline)?;
-                // `data_only` mirrors the server-wide fsync mode choice; the
-                // JSON path has no per-call override either.
+                // `data_only` mirrors the server-wide fsync mode choice; read
+                // generation under shared read lock (matching native.rs:1426).
                 let generation = {
-                    let mut fs = state.fs.lock()?;
-                    let args = if req.fh != 0 {
-                        json!({"fh": req.fh})
-                    } else {
-                        json!({"ino": req.ino})
-                    };
-                    dispatch(&state, &mut fs, "flush", &args, &account.id)?;
+                    let fs = state.fs.read()?;
+                    if req.fh != 0 {
+                        let _ = fs
+                            .handle_inode(req.fh, &account.id, true)
+                            .or_else(|_| fs.handle_inode(req.fh, &account.id, false));
+                    } else if req.ino != 0 {
+                        let _ = fs.inode(req.ino);
+                    }
                     fs.tree().generation
                 };
                 flush::fsync(&state, Some(generation), state.fsync_mode)?;
@@ -1243,27 +2553,38 @@ impl Fuse for FuseService {
         request: Request<pb::FallocateRequest>,
     ) -> std::result::Result<Response<pb::FallocateReply>, Status> {
         let account = authenticate(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
-        let reply = run_blocking(Arc::clone(&state), move || {
-            let result = (|| -> Result<pb::FallocateReply> {
-                let mut fs = state.fs.lock()?;
-                let args = with_fh(
-                    json!({
-                        "ino": req.ino,
-                        "offset": req.offset,
-                        "length": req.length,
-                        "mode": req.mode,
-                    }),
-                    req.fh,
-                );
-                dispatch(&state, &mut fs, "fallocate", &args, &account.id)?;
-                Ok(pb::FallocateReply::default())
-            })();
-            finish(&state, result)
+        grpc_coherence_gate!(&state, mount, req.ino);
+        let gate_state = Arc::clone(&state);
+        let result = write_rpc(Arc::clone(&state), GrpcOp::Fallocate, move |fs, pending| {
+            let fh = (req.fh != 0).then_some(req.fh);
+            super::admit_write(&gate_state, fs, "fallocate", req.ino)?;
+            if let Some(target) = typed_inode_target(fs, req.ino, fh, &account.id) {
+                super::transport_claim_gate_for(&gate_state, fs, &account.id, mount, &[target])?;
+            }
+            let ino = resolve_typed_ino(fs, req.ino, fh, &account.id, true)?;
+            fs.fallocate_with_handle(
+                ino,
+                req.offset,
+                req.length,
+                req.mode as i32,
+                &account.id,
+                fh,
+            )?;
+            if gate_state.coherence.should_emit_mutation(mount) {
+                let new_gen = fs.inode(ino).map(|n| n.generation).unwrap_or(0);
+                pending.push(PendingCoherenceEvent::DataChanged {
+                    mount,
+                    ino,
+                    new_gen,
+                });
+            }
+            Ok(pb::FallocateReply::default())
         })
         .await?;
-        Ok(Response::new(reply))
+        Ok(Response::new(finish(&state, result)))
     }
 
     async fn lseek(
@@ -1271,22 +2592,40 @@ impl Fuse for FuseService {
         request: Request<pb::LseekRequest>,
     ) -> std::result::Result<Response<pb::LseekReply>, Status> {
         let account = authenticate(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
+        let gate_ino = if req.ino != 0 {
+            req.ino
+        } else if req.fh != 0 {
+            state
+                .fs
+                .read()
+                .ok()
+                .and_then(|fs| fs.handle_inode_approved(req.fh, &account.id).ok())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        grpc_coherence_gate!(&state, mount, gate_ino);
         let reply = run_blocking(Arc::clone(&state), move || {
             let result = (|| -> Result<pb::LseekReply> {
-                let mut fs = state.fs.lock()?;
-                let args = with_fh(
-                    json!({
-                        "ino": req.ino,
-                        "offset": req.offset,
-                        "whence": req.whence,
-                    }),
-                    req.fh,
-                );
-                let value = dispatch(&state, &mut fs, "lseek", &args, &account.id)?;
+                let fs = state.fs.read()?;
+                let ino = if req.fh != 0 {
+                    // Use `handle_inode_approved` so `O_WRONLY` handles can still perform
+                    // `SEEK_DATA` / `SEEK_HOLE` per POSIX `lseek(2)`.
+                    let i = fs.handle_inode_approved(req.fh, &account.id)?;
+                    if req.ino != 0 && req.ino != i {
+                        return Err(Error::new(libc::EBADF, "inode/handle mismatch"));
+                    }
+                    i
+                } else {
+                    fs.inode(req.ino)?;
+                    req.ino
+                };
+                let offset = fs.lseek(ino, req.offset, req.whence as i32)?;
                 Ok(pb::LseekReply {
-                    offset: value["offset"].as_u64().unwrap_or(0),
+                    offset,
                     ..Default::default()
                 })
             })();
@@ -1300,43 +2639,42 @@ impl Fuse for FuseService {
         &self,
         request: Request<pb::AccessRequest>,
     ) -> std::result::Result<Response<pb::AccessReply>, Status> {
-        let account = authenticate(&self.state, request.metadata())?;
+        let id = authenticate_id(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
+        let (req_uid, req_gid) = request_uid_gid(request.metadata());
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
-        let reply = run_blocking(Arc::clone(&state), move || {
-            let result = (|| -> Result<pb::AccessReply> {
-                let mut fs = state.fs.lock()?;
-                dispatch(
-                    &state,
-                    &mut fs,
-                    "access",
-                    &json!({"ino": req.ino, "mask": req.mask}),
-                    &account.id,
-                )?;
-                Ok(pb::AccessReply::default())
-            })();
-            finish(&state, result)
+        grpc_coherence_gate!(&state, mount, req.ino);
+        let result = read_rpc(Arc::clone(&state), GrpcOp::Access, move |fs| {
+            let mut who = id;
+            if who.uid == 0 {
+                who.uid = req_uid.unwrap_or(0);
+                who.gid = req_gid.unwrap_or(0);
+            }
+            fs.inode(req.ino)?.acl.check(&who, req.mask as u8)?;
+            Ok(pb::AccessReply::default())
         })
         .await?;
-        Ok(Response::new(reply))
+        Ok(Response::new(finish(&state, result)))
     }
 
     async fn stat_fs(
         &self,
         request: Request<pb::StatFsRequest>,
     ) -> std::result::Result<Response<pb::StatFsReply>, Status> {
-        let account = authenticate(&self.state, request.metadata())?;
+        authenticate_check(&self.state, request.metadata())?;
         let state = Arc::clone(&self.state);
         let reply = run_blocking(Arc::clone(&state), move || {
             let result = (|| -> Result<pb::StatFsReply> {
-                let mut fs = state.fs.lock()?;
-                let value = dispatch(&state, &mut fs, "statfs", &json!({}), &account.id)?;
+                let fs = state.fs.read()?;
+                let used = fs.logical_used();
+                let total = rpc::STATFS_ADVERTISED_BYTES;
                 Ok(pb::StatFsReply {
-                    blocks: value["blocks"].as_u64().unwrap_or(0),
-                    bfree: value["bfree"].as_u64().unwrap_or(0),
-                    bavail: value["bavail"].as_u64().unwrap_or(0),
-                    files: value["files"].as_u64().unwrap_or(0),
-                    ffree: value["ffree"].as_u64().unwrap_or(0),
+                    blocks: total / 4096,
+                    bfree: total.saturating_sub(used) / 4096,
+                    bavail: total.saturating_sub(used) / 4096,
+                    files: fs.limits.max_inodes as u64,
+                    ffree: fs.limits.max_inodes.saturating_sub(fs.tree().inodes.len()) as u64,
                     bsize: 4096,
                     namelen: 255,
                     ..Default::default()
@@ -1352,117 +2690,142 @@ impl Fuse for FuseService {
         &self,
         request: Request<pb::XattrRequest>,
     ) -> std::result::Result<Response<pb::XattrReply>, Status> {
-        let account = authenticate(&self.state, request.metadata())?;
+        let id = authenticate_id(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
-        let reply = run_blocking(Arc::clone(&state), move || {
-            let result = (|| -> Result<pb::XattrReply> {
-                let mut fs = state.fs.lock()?;
-                let name = utf8(&req.name, "xattr name")?;
-                let value = dispatch(
-                    &state,
-                    &mut fs,
-                    "xattr_get",
-                    &json!({"ino": req.ino, "name": name}),
-                    &account.id,
-                )?;
-                let data = value["data"]
-                    .as_str()
-                    .ok_or_else(|| Error::new(libc::EIO, "xattr reply missing data"))?;
+        grpc_coherence_gate!(&state, mount, req.ino);
+        let name = match utf8(&req.name, "xattr name") {
+            Ok(name) => name,
+            Err(error) => return Ok(Response::new(finish(&state, Err(error)))),
+        };
+        let result = if name != dtfs_core::model::DIGEST_XATTR || state.direct.metadata_only {
+            read_rpc(Arc::clone(&state), GrpcOp::GetXattr, move |fs| {
+                let value = rpc::stored_xattr(fs, req.ino, &name, &id)?;
                 Ok(pb::XattrReply {
-                    value: STANDARD
-                        .decode(data)
-                        .map_err(|_| Error::new(libc::EIO, "xattr reply encoding"))?,
+                    value,
                     ..Default::default()
                 })
-            })();
-            finish(&state, result)
-        })
-        .await?;
-        Ok(Response::new(reply))
+            })
+            .await?
+        } else {
+            let worker = Arc::clone(&state);
+            run_blocking(Arc::clone(&state), move || -> Result<pb::XattrReply> {
+                let mut fs = worker.fs.lock()?;
+                let value = fs.xattr_or_lazy_digest(req.ino, &name, &id)?;
+                Ok(pb::XattrReply {
+                    value,
+                    ..Default::default()
+                })
+            })
+            .await?
+        };
+        Ok(Response::new(finish(&state, result)))
     }
 
     async fn set_xattr(
         &self,
         request: Request<pb::XattrSetRequest>,
     ) -> std::result::Result<Response<pb::XattrOpReply>, Status> {
-        let account = authenticate(&self.state, request.metadata())?;
+        let id = authenticate_id(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
-        let reply = run_blocking(Arc::clone(&state), move || {
-            let result = (|| -> Result<pb::XattrOpReply> {
-                let mut fs = state.fs.lock()?;
-                let name = utf8(&req.name, "xattr name")?;
-                let args = json!({
-                    "ino": req.ino,
-                    "name": name,
-                    "data": STANDARD.encode(&req.value),
-                    "flags": req.flags,
+        grpc_coherence_gate!(&state, mount, req.ino);
+        let gate_state = Arc::clone(&state);
+        let result = write_rpc(Arc::clone(&state), GrpcOp::SetXattr, move |fs, pending| {
+            let name = utf8(&req.name, "xattr name")?;
+            super::admit_write(&gate_state, fs, "xattr_set", req.ino)?;
+            if req.ino != 0 {
+                super::transport_claim_gate_for(
+                    &gate_state,
+                    fs,
+                    &id,
+                    mount,
+                    &[req.ino],
+                )?;
+            }
+            if req.value.len() > 65536 {
+                return Err(Error::new(libc::EFBIG, "data exceeds bound"));
+            }
+            fs.inode(req.ino)?;
+            fs.set_xattr(req.ino, &name, Some(req.value), req.flags as i32, &id)?;
+            if gate_state.coherence.should_emit_mutation(mount) {
+                let new_gen = fs.inode(req.ino).map(|n| n.generation).unwrap_or(0);
+                pending.push(PendingCoherenceEvent::AttrChanged {
+                    mount,
+                    ino: req.ino,
+                    new_gen,
                 });
-                dispatch(&state, &mut fs, "xattr_set", &args, &account.id)?;
-                Ok(pb::XattrOpReply::default())
-            })();
-            finish(&state, result)
+            }
+            Ok(pb::XattrOpReply::default())
         })
         .await?;
-        Ok(Response::new(reply))
+        Ok(Response::new(finish(&state, result)))
     }
 
     async fn list_xattr(
         &self,
         request: Request<pb::XattrRequest>,
     ) -> std::result::Result<Response<pb::XattrListReply>, Status> {
-        let account = authenticate(&self.state, request.metadata())?;
+        let id = authenticate_id(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
-        let reply = run_blocking(Arc::clone(&state), move || {
-            let result = (|| -> Result<pb::XattrListReply> {
-                let mut fs = state.fs.lock()?;
-                let value = dispatch(
-                    &state,
-                    &mut fs,
-                    "xattr_list",
-                    &json!({"ino": req.ino}),
-                    &account.id,
-                )?;
-                let mut names = Vec::new();
-                if let Some(list) = value["names"].as_array() {
-                    for name in list {
-                        if let Some(name) = name.as_str() {
-                            names.push(name.as_bytes().to_vec());
-                        }
-                    }
-                }
-                Ok(pb::XattrListReply {
-                    names,
-                    ..Default::default()
-                })
-            })();
-            finish(&state, result)
+        grpc_coherence_gate!(&state, mount, req.ino);
+        let result = read_rpc(Arc::clone(&state), GrpcOp::ListXattr, move |fs| {
+            let node = fs.inode(req.ino)?;
+            node.acl.check(&id, 4)?;
+            let names = node
+                .xattrs
+                .keys()
+                .map(|name| name.as_bytes().to_vec())
+                .collect();
+            Ok(pb::XattrListReply {
+                names,
+                ..Default::default()
+            })
         })
         .await?;
-        Ok(Response::new(reply))
+        Ok(Response::new(finish(&state, result)))
     }
 
     async fn remove_xattr(
         &self,
         request: Request<pb::XattrRequest>,
     ) -> std::result::Result<Response<pb::XattrOpReply>, Status> {
-        let account = authenticate(&self.state, request.metadata())?;
+        let id = authenticate_id(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
-        let reply = run_blocking(Arc::clone(&state), move || {
-            let result = (|| -> Result<pb::XattrOpReply> {
-                let mut fs = state.fs.lock()?;
-                let name = utf8(&req.name, "xattr name")?;
-                let args = json!({"ino": req.ino, "name": name});
-                dispatch(&state, &mut fs, "xattr_remove", &args, &account.id)?;
-                Ok(pb::XattrOpReply::default())
-            })();
-            finish(&state, result)
+        grpc_coherence_gate!(&state, mount, req.ino);
+        let gate_state = Arc::clone(&state);
+        let result = write_rpc(Arc::clone(&state), GrpcOp::RemoveXattr, move |fs, pending| {
+            let name = utf8(&req.name, "xattr name")?;
+            super::admit_write(&gate_state, fs, "xattr_remove", req.ino)?;
+            if req.ino != 0 {
+                super::transport_claim_gate_for(
+                    &gate_state,
+                    fs,
+                    &id,
+                    mount,
+                    &[req.ino],
+                )?;
+            }
+            fs.inode(req.ino)?;
+            fs.set_xattr(req.ino, &name, None, 0, &id)?;
+            if gate_state.coherence.should_emit_mutation(mount) {
+                let new_gen = fs.inode(req.ino).map(|n| n.generation).unwrap_or(0);
+                pending.push(PendingCoherenceEvent::AttrChanged {
+                    mount,
+                    ino: req.ino,
+                    new_gen,
+                });
+            }
+            Ok(pb::XattrOpReply::default())
         })
         .await?;
-        Ok(Response::new(reply))
+        Ok(Response::new(finish(&state, result)))
     }
 
     async fn get_acl(
@@ -1470,20 +2833,17 @@ impl Fuse for FuseService {
         request: Request<pb::AclRequest>,
     ) -> std::result::Result<Response<pb::AclReply>, Status> {
         let account = authenticate(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
+        grpc_coherence_gate!(&state, mount, req.ino);
         let reply = run_blocking(Arc::clone(&state), move || {
             let result = (|| -> Result<pb::AclReply> {
-                let mut fs = state.fs.lock()?;
-                let value = dispatch(
-                    &state,
-                    &mut fs,
-                    "acl_get",
-                    &json!({"ino": req.ino}),
-                    &account.id,
-                )?;
+                let fs = state.fs.read()?;
+                let node = fs.inode(req.ino)?;
+                node.acl.check(&account.id, 4)?;
                 Ok(pb::AclReply {
-                    policy_json: serde_json::to_vec(&value)?,
+                    policy_json: serde_json::to_vec(&node.acl)?,
                     ..Default::default()
                 })
             })();
@@ -1498,21 +2858,29 @@ impl Fuse for FuseService {
         request: Request<pb::AclSetRequest>,
     ) -> std::result::Result<Response<pb::AclReply>, Status> {
         let account = authenticate(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
+        grpc_coherence_gate!(&state, mount, req.ino);
         let reply = run_blocking(Arc::clone(&state), move || {
             let result = (|| -> Result<pb::AclReply> {
                 let acl: Acl = serde_json::from_slice(&req.policy_json)?;
-                let mut fs = state.fs.lock()?;
-                let args = json!({"ino": req.ino, "acl": acl});
-                dispatch(&state, &mut fs, "acl_set", &args, &account.id)?;
-                let canonical = dispatch(
-                    &state,
-                    &mut fs,
-                    "acl_get",
-                    &json!({"ino": req.ino}),
-                    &account.id,
-                )?;
+                let mut pending = Vec::new();
+                let canonical = {
+                    let mut fs = state.fs.lock()?;
+                    let args = json!({"ino": req.ino, "acl": acl});
+                    dispatch(&state, &mut fs, "acl_set", &args, &account.id, mount, &mut pending)?;
+                    dispatch(
+                        &state,
+                        &mut fs,
+                        "acl_get",
+                        &json!({"ino": req.ino}),
+                        &account.id,
+                        mount,
+                        &mut pending,
+                    )?
+                };
+                emit_pending_coherence(&state, pending);
                 Ok(pb::AclReply {
                     policy_json: serde_json::to_vec(&canonical)?,
                     ..Default::default()
@@ -1529,8 +2897,54 @@ impl Fuse for FuseService {
         request: Request<pb::AdminRpcRequest>,
     ) -> std::result::Result<Response<pb::AdminRpcReply>, Status> {
         let account = authenticate(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
+        // Recall intersecting SingleWriter leases before `clone` / `snapshot_*` so they
+        // never observe stale pre-flush client writeback state.
+        if matches!(
+            req.op.as_str(),
+            "clone"
+                | "snapshot_begin"
+                | "snapshot_progress"
+                | "snapshot_chunk_put"
+                | "snapshot_commit"
+                | "snapshot_abort"
+                | "snapshot_status"
+                | "snapshot_list"
+                | "snapshot_delete"
+        ) {
+            if !state.coherence.needs_access_check() {
+                state.coherence.note_external_activity(mount);
+            } else {
+                let mut gate_inos: BTreeSet<u64> = BTreeSet::new();
+                if let Ok(args_val) = serde_json::from_slice::<Value>(&req.args_json) {
+                    if let Ok(fs) = state.fs.read() {
+                        for key in ["path", "source", "target"] {
+                            if let Some(p) = args_val.get(key).and_then(Value::as_str) {
+                                if let Some(ino) = crate::path_target(&fs, p, &account.id) {
+                                    gate_inos.insert(ino);
+                                }
+                            }
+                        }
+                        if let Some(ino) = args_val
+                            .get("ino")
+                            .or_else(|| args_val.get("root"))
+                            .and_then(Value::as_u64)
+                            .filter(|v| *v != 0)
+                        {
+                            gate_inos.insert(ino);
+                        }
+                    }
+                }
+                if gate_inos.is_empty() {
+                    gate_inos.insert(1);
+                }
+                for target_ino in gate_inos {
+                    grpc_coherence_tree_gate!(&state, mount, target_ino);
+                }
+            }
+        }
         let reply = run_blocking(Arc::clone(&state), move || {
             let result = (|| -> Result<pb::AdminRpcReply> {
                 // Only the snapshot registry surface is routable here; the
@@ -1559,7 +2973,7 @@ impl Fuse for FuseService {
                     // H10: same three-phase commit as the HTTP path.
                     {
                         let fs = state.fs.read()?;
-                        pre_dispatch(&state, &fs, op, &args, &account.id)?;
+                        pre_dispatch(&state, &fs, op, &args, &account.id, mount)?;
                     }
                     let value =
                         crate::snap_registry::commit_verified(&state, &args, &account.id)?;
@@ -1573,10 +2987,11 @@ impl Fuse for FuseService {
                 } else {
                     None
                 };
-                let mut fs = state.fs.lock()?;
-                pre_dispatch(&state, &fs, op, &args, &account.id)?;
-                let value =
-                    match crate::snap_registry::dispatch_if_snapshot_op(
+                let mut pending = Vec::new();
+                let value = {
+                    let mut fs = state.fs.lock()?;
+                    pre_dispatch(&state, &fs, op, &args, &account.id, mount)?;
+                    let value = match crate::snap_registry::dispatch_if_snapshot_op(
                         &state,
                         &mut fs,
                         op,
@@ -1588,7 +3003,22 @@ impl Fuse for FuseService {
                         // clone of a committed snapshot is a normal clone).
                         None => rpc::dispatch(&mut fs, op, &args, &account.id)?,
                     };
-                drop(fs);
+                    if op == "clone" {
+                        collect_grpc_mutation(
+                            &state,
+                            &fs,
+                            op,
+                            &args,
+                            &value,
+                            mount,
+                            None,
+                            None,
+                            &mut pending,
+                        );
+                    }
+                    value
+                };
+                emit_pending_coherence(&state, pending);
                 if op == "snapshot_delete" {
                     // Same durable contract as the HTTP path: acknowledge the
                     // delete only after the coalescing flush publishes it and
@@ -1624,8 +3054,10 @@ impl Fuse for FuseService {
         request: Request<pb::SnapshotCreateRequest>,
     ) -> std::result::Result<Response<pb::SnapshotOpReply>, Status> {
         let account = authenticate(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
+        grpc_coherence_tree_gate!(&state, mount, req.root);
         let reply = run_blocking(Arc::clone(&state), move || {
             let result = (|| -> Result<pb::SnapshotOpReply> {
                 // A3-25: the HTTP legacy durable contract — hold snapshot_op
@@ -1634,12 +3066,14 @@ impl Fuse for FuseService {
                 let _op_gate = crate::lock(&state.snapshot_op)?;
                 *crate::lock(&state.snapshot_op_rollback)? =
                     Some(crate::snap_registry::SnapshotRollback::Created(req.name.clone()));
+                let mut pending = Vec::new();
                 let dispatched = {
                     let mut fs = state.fs.lock()?;
                     let path = ino_path(&fs, req.root, &account.id)?;
                     let args = json!({"path": path, "name": req.name});
-                    dispatch(&state, &mut fs, "snapshot", &args, &account.id)
+                    dispatch(&state, &mut fs, "snapshot", &args, &account.id, mount, &mut pending)
                 };
+                emit_pending_coherence(&state, pending);
                 // A3-25 + A05 P1: the shared finisher owns the coalescing
                 // flush contract; a transport-class flush failure keeps the
                 // snapshot as LOCAL_ONLY instead of rolling it back.
@@ -1669,16 +3103,18 @@ impl Fuse for FuseService {
         let state = Arc::clone(&self.state);
         let reply = run_blocking(Arc::clone(&state), move || {
             let result = (|| -> Result<pb::SnapshotListReply> {
-                let mut fs = state.fs.lock()?;
-                let value = dispatch(&state, &mut fs, "snapshots", &json!({}), &account.id)?;
-                let mut names = Vec::new();
-                if let Some(list) = value.as_array() {
-                    for entry in list {
-                        if let Some(name) = entry["name"].as_str() {
-                            names.push(name.to_owned());
-                        }
-                    }
-                }
+                let fs = state.fs.read()?;
+                let names = fs
+                    .snapshots
+                    .values()
+                    .filter(|s| {
+                        s.tree
+                            .inodes
+                            .get(&s.root)
+                            .is_some_and(|n| n.acl.check(&account.id, 4).is_ok())
+                    })
+                    .map(|s| s.name.clone())
+                    .collect();
                 Ok(pb::SnapshotListReply {
                     names,
                     ..Default::default()
@@ -1695,6 +3131,7 @@ impl Fuse for FuseService {
         request: Request<pb::SnapshotDeleteRequest>,
     ) -> std::result::Result<Response<pb::SnapshotOpReply>, Status> {
         let account = authenticate(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
         let reply = run_blocking(Arc::clone(&state), move || {
@@ -1703,11 +3140,21 @@ impl Fuse for FuseService {
                 // snapshot_delete — acknowledge only after the coalescing
                 // flush publishes the delete; restore on flush failure.
                 let _op_gate = crate::lock(&state.snapshot_op)?;
+                let mut pending = Vec::new();
                 let dispatched = {
                     let mut fs = state.fs.lock()?;
                     let args = json!({"name": req.name});
-                    dispatch(&state, &mut fs, "snapshot_delete", &args, &account.id)
+                    dispatch(
+                        &state,
+                        &mut fs,
+                        "snapshot_delete",
+                        &args,
+                        &account.id,
+                        mount,
+                        &mut pending,
+                    )
                 };
+                emit_pending_coherence(&state, pending);
                 if let Err(error) = dispatched {
                     crate::lock(&state.snapshot_op_rollback)?.take();
                     return Err(error);
@@ -1739,17 +3186,35 @@ impl Fuse for FuseService {
         request: Request<pb::CloneRequest>,
     ) -> std::result::Result<Response<pb::CloneReply>, Status> {
         let account = authenticate(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
+        grpc_coherence_tree_gate!(&state, mount, req.source);
+        if req.target_parent != req.source {
+            grpc_coherence_tree_gate!(&state, mount, req.target_parent);
+        }
         let reply = run_blocking(Arc::clone(&state), move || {
             let result = (|| -> Result<pb::CloneReply> {
-                let mut fs = state.fs.lock()?;
-                let source = ino_path(&fs, req.source, &account.id)?;
-                let target = child_path(&fs, req.target_parent, &req.target_name, &account.id)?;
-                let args = json!({"source": source, "target": target});
-                let value = dispatch(&state, &mut fs, "clone", &args, &account.id)?;
+                let mut pending = Vec::new();
+                let stat = {
+                    let mut fs = state.fs.lock()?;
+                    let source = ino_path(&fs, req.source, &account.id)?;
+                    let target = child_path(&fs, req.target_parent, &req.target_name, &account.id)?;
+                    let args = json!({"source": source, "target": target});
+                    let value = dispatch(
+                        &state,
+                        &mut fs,
+                        "clone",
+                        &args,
+                        &account.id,
+                        mount,
+                        &mut pending,
+                    )?;
+                    stat_from_value(&fs, &value)?
+                };
+                emit_pending_coherence(&state, pending);
                 Ok(pb::CloneReply {
-                    stat: Some(stat_from_value(&fs, &value)?),
+                    stat: Some(stat),
                     ..Default::default()
                 })
             })();
@@ -1763,14 +3228,19 @@ impl Fuse for FuseService {
         &self,
         request: Request<pb::StatusRequest>,
     ) -> std::result::Result<Response<pb::StatusReply>, Status> {
-        let account = authenticate(&self.state, request.metadata())?;
+        let _account = authenticate(&self.state, request.metadata())?;
         let state = Arc::clone(&self.state);
         let reply = run_blocking(Arc::clone(&state), move || {
             let result = (|| -> Result<pb::StatusReply> {
-                let mut fs = state.fs.lock()?;
-                let value = dispatch(&state, &mut fs, "status", &json!({}), &account.id)?;
-                drop(fs);
-                let mut value = value;
+                let mut value = {
+                    let fs = state.fs.read()?;
+                    rpc::status_json(&fs, Some(&crate::status_extras(&state)))
+                };
+                value["direct_bos"] = json!(state.direct.enabled);
+                value["metadata_only"] = json!(state.direct.metadata_only);
+                if let Some(addr) = state.coherence.listen_addr() {
+                    value["coherence_listen"] = json!(addr);
+                }
                 value["claims"] = crate::claim_snapshot_json(&state)?;
                 value["dedup"] = crate::dedup_snapshot_json(&state)?;
                 value["prefetch"] = crate::prefetch::stats_json(&state);
@@ -1939,6 +3409,248 @@ impl Fuse for FuseService {
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
+
+    async fn tmpfile(
+        &self,
+        request: Request<pb::TmpfileRequest>,
+    ) -> std::result::Result<Response<pb::CreateOpenReply>, Status> {
+        let account = authenticate(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
+        let (req_uid, req_gid) = request_uid_gid(request.metadata());
+        self.state.meta_single_ops.fetch_add(1, Ordering::Relaxed);
+        let state = Arc::clone(&self.state);
+        let req = request.into_inner();
+        let lease_mount = if req.mount != 0 { req.mount } else { mount };
+        grpc_coherence_gate!(&state, lease_mount, req.parent);
+        let owner = account.id.clone();
+        let reply = run_blocking(Arc::clone(&state), move || {
+            let result = (|| -> Result<pb::CreateOpenReply> {
+                let reply = {
+                    let mut fs = state.fs.lock()?;
+                    let path = fs.child_path(req.parent, ".dtfs-unnamed", &account.id)?;
+                    super::admit_write(&state, &fs, "tmpfile", req.parent)?;
+                    super::transport_claim_gate_for(
+                        &state,
+                        &fs,
+                        &account.id,
+                        lease_mount,
+                        &[req.parent],
+                    )?;
+                    let parent_node = fs.inode(req.parent)?;
+                    let inherited_gid =
+                        (parent_node.stat.mode & 0o2000 != 0).then_some(parent_node.stat.gid);
+                    let default = parent_node
+                        .xattrs
+                        .get(dtfs_core::acl::DEFAULT)
+                        .cloned();
+                    let mut mode = req.mode;
+                    if default.is_none() {
+                        mode &= !req.umask;
+                    }
+                    let (ino, fh) = fs.create_stage(&path, &account.id)?;
+                    let staged = (|| -> Result<pb::CreateOpenReply> {
+                        let uid = if account.id.uid == 0 { req_uid } else { None };
+                        let gid = if account.id.uid == 0 {
+                            inherited_gid.or(req_gid)
+                        } else {
+                            None
+                        };
+                        let stat =
+                            fs.setattr(ino, Some(mode), uid, gid, None, None, &account.id)?;
+                        if let Some(default) = default {
+                            let acl = dtfs_core::acl::inherit(
+                                &default,
+                                stat.uid,
+                                stat.gid,
+                                stat.mode,
+                            )?;
+                            fs.set_acl(ino, acl, &account.id)?;
+                        }
+                        Ok(pb::CreateOpenReply {
+                            stat: Some(stat_message(&fs, ino)?),
+                            fh,
+                            created: true,
+                            ..Default::default()
+                        })
+                    })();
+                    if staged.is_err() {
+                        let _ = fs.close(fh, &account.id);
+                    }
+                    staged?
+                };
+                if reply.fh != 0 && lease_mount != 0 {
+                    crate::lock(&state.grpc_handles)?
+                        .insert(reply.fh, (lease_mount, owner.clone()));
+                }
+                Ok(reply)
+            })();
+            finish(&state, result)
+        })
+        .await?;
+        Ok(Response::new(reply))
+    }
+
+    async fn clone_file(
+        &self,
+        request: Request<pb::CloneFileRequest>,
+    ) -> std::result::Result<Response<pb::StatReply>, Status> {
+        let account = authenticate(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
+        self.state.meta_single_ops.fetch_add(1, Ordering::Relaxed);
+        let state = Arc::clone(&self.state);
+        let req = request.into_inner();
+        grpc_coherence_tree_gate!(&state, mount, req.src_ino);
+        if req.dst_ino != req.src_ino {
+            grpc_coherence_tree_gate!(&state, mount, req.dst_ino);
+        }
+        let reply = run_blocking(Arc::clone(&state), move || {
+            let result = (|| -> Result<pb::StatReply> {
+                if req.src_ino == 0 || req.dst_ino == 0 || req.src_ino == req.dst_ino {
+                    return Err(Error::new(libc::EINVAL, "invalid clone inode pair"));
+                }
+                let mut pending = Vec::new();
+                let stat = {
+                    let mut fs = state.fs.lock()?;
+                    super::transport_claim_gate_for(
+                        &state,
+                        &fs,
+                        &account.id,
+                        mount,
+                        &[req.dst_ino],
+                    )?;
+                    super::admit_write(&state, &fs, "clone_file", req.dst_ino)?;
+                    fs.clone_file_handle(
+                        req.src_ino,
+                        (req.src_fh != 0).then_some(req.src_fh),
+                        req.dst_ino,
+                        (req.dst_fh != 0).then_some(req.dst_fh),
+                        &account.id,
+                    )?;
+                    if state.coherence.should_emit_mutation(mount) {
+                        let new_gen = fs.inode(req.dst_ino).map(|n| n.generation).unwrap_or(0);
+                        pending.push(PendingCoherenceEvent::DataChanged {
+                            mount,
+                            ino: req.dst_ino,
+                            new_gen,
+                        });
+                    }
+                    stat_message(&fs, req.dst_ino)?
+                };
+                emit_pending_coherence(&state, pending);
+                Ok(pb::StatReply {
+                    stat: Some(stat),
+                    ..Default::default()
+                })
+            })();
+            finish(&state, result)
+        })
+        .await?;
+        Ok(Response::new(reply))
+    }
+
+    async fn list_cookie(
+        &self,
+        request: Request<pb::ListCookieRequest>,
+    ) -> std::result::Result<Response<pb::ListCookieReply>, Status> {
+        let id = authenticate_id(&self.state, request.metadata())?;
+        let mount = request_mount(request.metadata());
+        let started = std::time::Instant::now();
+        let state = Arc::clone(&self.state);
+        let req = request.into_inner();
+        grpc_coherence_gate!(&state, mount, req.ino);
+        let limit = if req.limit == 0 {
+            DEFAULT_LIST_COOKIE_LIMIT
+        } else {
+            (req.limit as usize).min(MAX_LIST_COOKIE_LIMIT)
+        };
+        let fetch_limit = limit.saturating_add(1);
+        let req_cookie = req.cookie;
+        let build_reply =
+            move |mut page: Vec<(String, dtfs_core::model::Stat, u64, u8, u64)>| -> pb::ListCookieReply {
+                let eof = page.len() <= limit;
+                if page.len() > limit {
+                    page.truncate(limit);
+                }
+                let mut entries = Vec::with_capacity(page.len());
+                for (name, stat, generation, xattr_hint, cookie) in page {
+                    entries.push(pb::ListCookieEntry {
+                        cookie,
+                        name,
+                        stat: Some(stat_from_parts(&stat, generation, xattr_hint)),
+                    });
+                }
+                let next_cookie = entries.last().map_or(req_cookie, |entry| entry.cookie);
+                pb::ListCookieReply {
+                    entries,
+                    next_cookie,
+                    eof,
+                    ..Default::default()
+                }
+            };
+
+        // Inline `try_read()` fast path: empty directories, single-page
+        // unindexed directories (`children.len() < fetch_limit && cookie == 0`),
+        // and indexed directories finish in ONE pass with zero `fs.lock()`,
+        // zero `self.changed()`, and zero redundant per-child `stat_message` lookups.
+        let lock_started = std::time::Instant::now();
+        match state.fs.try_read() {
+            Ok(fs) => {
+                state.timings.grpc_lock_wait.record(lock_started.elapsed());
+                let _inflight = GrpcInflight::new(&state);
+                match fs.list_cookie_page_with_meta(req.ino, req.cookie, fetch_limit, &id) {
+                    Ok(Some(page)) => {
+                        let reply = build_reply(page);
+                        record_grpc(&state, GrpcOp::ListCookie, started.elapsed());
+                        return Ok(Response::new(reply));
+                    }
+                    Err(error) => {
+                        let reply = finish(&state, Err(error));
+                        record_grpc(&state, GrpcOp::ListCookie, started.elapsed());
+                        return Ok(Response::new(reply));
+                    }
+                    Ok(None) => {
+                        // Non-empty dir missing ordered `dir_cookies`; drop read
+                        // guard and build the cookie index on the blocking pool.
+                    }
+                }
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                let reply = finish(&state, Err(Error::new(libc::EIO, "metadata lock poisoned")));
+                record_grpc(&state, GrpcOp::ListCookie, started.elapsed());
+                return Ok(Response::new(reply));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+
+        let worker = Arc::clone(&state);
+        let reply = run_blocking(Arc::clone(&state), move || {
+            let result = (|| -> Result<pb::ListCookieReply> {
+                let lock_started = std::time::Instant::now();
+                let page_opt = {
+                    let fs = worker.fs.read()?;
+                    worker.timings.grpc_lock_wait.record(lock_started.elapsed());
+                    fs.list_cookie_page_with_meta(req.ino, req.cookie, fetch_limit, &id)?
+                };
+                let page = match page_opt {
+                    Some(page) => page,
+                    None => {
+                        {
+                            let mut fs = worker.fs.lock()?;
+                            fs.ensure_cookie_index(req.ino)?;
+                        }
+                        let fs = worker.fs.read()?;
+                        fs.list_cookie_page_with_meta(req.ino, req.cookie, fetch_limit, &id)?
+                            .unwrap_or_default()
+                    }
+                };
+                Ok(build_reply(page))
+            })();
+            finish(&worker, result)
+        })
+        .await?;
+        record_grpc(&state, GrpcOp::ListCookie, started.elapsed());
+        Ok(Response::new(reply))
+    }
 }
 
 #[cfg(test)]
@@ -2095,6 +3807,7 @@ mod tests {
                     name: b".wh.target".to_vec(),
                     mode: libc::S_IFCHR,
                     rdev: 0,
+                    ..Default::default()
                 }))
                 .await
                 .unwrap()
@@ -2109,6 +3822,7 @@ mod tests {
                     name: b"blk".to_vec(),
                     mode: libc::S_IFBLK,
                     rdev: 0x1234_5678,
+                    ..Default::default()
                 }))
                 .await
                 .unwrap()
@@ -3031,6 +4745,2814 @@ mod tests {
                 .unwrap();
             assert!(server_stream.nodelay().unwrap());
             let _peer = client.join().unwrap();
+        });
+    }
+
+    fn authed_mount<T>(message: T, mount: u64) -> Request<T> {
+        let mut request = authed(message);
+        if mount != 0 {
+            request.metadata_mut().insert(
+                "x-dtfs-mount",
+                MetadataValue::try_from(mount.to_string().as_str()).unwrap(),
+            );
+        }
+        request
+    }
+
+    fn fixture_with_direct(allow_root: bool, direct_bos: bool, metadata_only: bool) -> Fixture {
+        let root = std::env::temp_dir().join(format!("dtfs-fuse-grpc-{}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let limits = Limits::default();
+        let backend = Arc::new(FileBackend::new(root.join("objects")).unwrap());
+        let chunks = Chunks::new(
+            root.join("cache"),
+            backend,
+            limits.hot_bytes,
+            limits.disk_bytes,
+        )
+        .unwrap();
+        let mut fs = Fs::new(Arc::new(chunks), limits.clone()).unwrap();
+        let hot_started = Instant::now()
+            .checked_sub(Duration::from_secs(3600))
+            .expect("monotonic clock has an hour of history");
+        let hot = Arc::new(dtfs_core::hot::HotCounts::new_at(
+            4096,
+            Duration::from_secs(600),
+            hot_started,
+        ));
+        fs.set_hot_counts(hot.clone());
+        let mut state = crate::test_support::state(fs, &limits);
+        state.hot = Some(hot);
+        state.direct = crate::direct_api::DirectApi::new(
+            direct_bos,
+            metadata_only,
+            dtfs_core::direct::DirectStorageLayout {
+                layout_epoch: 1,
+                chunk_bytes: dtfs_core::model::CHUNK,
+                max_pack_bytes: dtfs_core::direct::DIRECT_MAX_PACK_BYTES,
+                gc_grace_seconds: 900,
+                metadata_only,
+                targets: Vec::new(),
+                local_backend: Some(root.join("objects").to_string_lossy().into_owned()),
+            },
+        );
+        state.accounts.push(crate::Account {
+            username: "fuse".into(),
+            password: "unused".into(),
+            token: Some(TOKEN.into()),
+            s3_secret: None,
+            id: Identity {
+                uid: 0,
+                gid: 0,
+                groups: vec![],
+            },
+        });
+        state.claims.lock().unwrap().set_allow_root(allow_root);
+        Fixture {
+            root,
+            state: Arc::new(state),
+            hot_started,
+        }
+    }
+
+    #[test]
+    fn metadata_only_get_xattr_sha256_never_reads_bos_and_status_exposes_flags() {
+        let f = fixture_with_direct(true, true, true);
+        let root_id = Identity::root();
+        let file_ino = {
+            let mut fs = f.state.fs.lock().unwrap();
+            let ino = fs
+                .create("/payload", Kind::File, 0o644, &root_id, None)
+                .unwrap()
+                .ino;
+            fs.write(ino, 0, b"hello direct bos", &root_id, None)
+                .unwrap();
+            ino
+        };
+        let reads_before = f.state.fs.read().unwrap().chunks.reads.load(Ordering::Relaxed);
+        runtime().block_on(async {
+            let service = FuseService::new(f.state.clone());
+            // Status extras_json carries direct_bos & metadata_only flags.
+            let status = service
+                .status(authed(pb::StatusRequest {}))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(status.errno, 0, "{}", status.message);
+            let extras: Value = serde_json::from_slice(&status.extras_json).unwrap();
+            assert_eq!(extras["direct_bos"], json!(true));
+            assert_eq!(extras["metadata_only"], json!(true));
+
+            // Absent user.sha256 under metadata_only=true returns ENODATA without reading chunks.
+            let reply = service
+                .get_xattr(authed(pb::XattrRequest {
+                    ino: file_ino,
+                    name: dtfs_core::model::DIGEST_XATTR.as_bytes().to_vec(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(reply.errno, libc::ENODATA, "{}", reply.message);
+            assert_eq!(
+                f.state.fs.read().unwrap().chunks.reads.load(Ordering::Relaxed),
+                reads_before
+            );
+
+            // When user.sha256 is explicitly stored, get_xattr returns it without reading chunks.
+            let stored = vec![0x42u8; 32];
+            let set_rep = service
+                .set_xattr(authed(pb::XattrSetRequest {
+                    ino: file_ino,
+                    name: dtfs_core::model::DIGEST_XATTR.as_bytes().to_vec(),
+                    value: stored.clone(),
+                    flags: 0,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(set_rep.errno, 0, "{}", set_rep.message);
+            let got = service
+                .get_xattr(authed(pb::XattrRequest {
+                    ino: file_ino,
+                    name: dtfs_core::model::DIGEST_XATTR.as_bytes().to_vec(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(got.errno, 0, "{}", got.message);
+            assert_eq!(got.value, stored);
+            assert_eq!(
+                f.state.fs.read().unwrap().chunks.reads.load(Ordering::Relaxed),
+                reads_before
+            );
+        });
+
+        // metadata_only=false still lazily computes the 32-byte SHA-256 digest.
+        let compat = fixture(true);
+        let compat_ino = {
+            let mut fs = compat.state.fs.lock().unwrap();
+            let ino = fs
+                .create("/payload", Kind::File, 0o644, &root_id, None)
+                .unwrap()
+                .ino;
+            fs.write(ino, 0, b"hello compat", &root_id, None).unwrap();
+            ino
+        };
+        runtime().block_on(async {
+            let service = FuseService::new(compat.state.clone());
+            let status = service
+                .status(authed(pb::StatusRequest {}))
+                .await
+                .unwrap()
+                .into_inner();
+            let extras: Value = serde_json::from_slice(&status.extras_json).unwrap();
+            assert_eq!(extras["direct_bos"], json!(false));
+            assert_eq!(extras["metadata_only"], json!(false));
+
+            let got = service
+                .get_xattr(authed(pb::XattrRequest {
+                    ino: compat_ino,
+                    name: dtfs_core::model::DIGEST_XATTR.as_bytes().to_vec(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(got.errno, 0, "{}", got.message);
+            assert_eq!(got.value.len(), 32);
+        });
+    }
+
+    #[test]
+    fn grpc_tmpfile_link_materializes_and_unlinked_close_reaps() {
+        let f = fixture(true);
+        runtime().block_on(async {
+            let service = FuseService::new(f.state.clone());
+            // 1. Tmpfile + Link materializes the staged inode.
+            let staged = service
+                .tmpfile(authed(pb::TmpfileRequest {
+                    parent: 1,
+                    mode: 0o666,
+                    umask: 0o022,
+                    mount: 77,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(staged.errno, 0, "{}", staged.message);
+            assert!(staged.created);
+            assert_ne!(staged.fh, 0);
+            let stat = staged.stat.unwrap();
+            assert_eq!(stat.nlink, 0);
+            assert_eq!(stat.mode & 0o777, 0o644);
+            assert!(
+                f.state
+                    .grpc_handles
+                    .lock()
+                    .unwrap()
+                    .get(&staged.fh)
+                    .is_some_and(|(m, _)| *m == 77),
+                "tmpfile handle must be leased to mount"
+            );
+
+            let linked = service
+                .link(authed(pb::LinkRequest {
+                    ino: stat.ino,
+                    new_parent: 1,
+                    new_name: b"materialized.txt".to_vec(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(linked.errno, 0, "{}", linked.message);
+            assert_eq!(linked.stat.unwrap().nlink, 1);
+
+            let closed = service
+                .close(authed(pb::CloseRequest { fh: staged.fh }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(closed.errno, 0, "{}", closed.message);
+            let found = service
+                .lookup(authed(pb::LookupRequest {
+                    parent: 1,
+                    name: b"materialized.txt".to_vec(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(found.errno, 0, "{}", found.message);
+            assert_eq!(found.stat.unwrap().ino, stat.ino);
+
+            // 2. Unlinked Tmpfile cleans up on Close.
+            let ephemeral = service
+                .tmpfile(authed(pb::TmpfileRequest {
+                    parent: 1,
+                    mode: 0o600,
+                    umask: 0,
+                    mount: 0,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(ephemeral.errno, 0, "{}", ephemeral.message);
+            let eph_ino = ephemeral.stat.unwrap().ino;
+            let stat_live = service
+                .stat(authed(pb::StatRequest {
+                    ino: eph_ino,
+                    follow: false,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(stat_live.errno, 0);
+
+            let closed2 = service
+                .close(authed(pb::CloseRequest { fh: ephemeral.fh }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(closed2.errno, 0, "{}", closed2.message);
+            let stat_gone = service
+                .stat(authed(pb::StatRequest {
+                    ino: eph_ino,
+                    follow: false,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(stat_gone.errno, libc::ENOENT);
+        });
+    }
+
+    #[test]
+    fn grpc_clone_file_cow_reflink_and_errno_checks() {
+        let f = fixture(true);
+        let root_id = Identity::root();
+        let payload = vec![0x5Au8; 8192];
+        let (src_ino, src_fh, dst_ino, dst_fh, dst_ro_fh, nonempty_ino, nonempty_fh, dir_ino) = {
+            let mut fs = f.state.fs.lock().unwrap();
+            let src = fs.create("/src", Kind::File, 0o644, &root_id, None).unwrap().ino;
+            fs.write(src, 0, &payload, &root_id, None).unwrap();
+            let src_fh = fs.open(src, libc::O_RDONLY, &root_id).unwrap();
+
+            let dst = fs.create("/dst", Kind::File, 0o644, &root_id, None).unwrap().ino;
+            let dst_fh = fs.open(dst, libc::O_RDWR, &root_id).unwrap();
+            let dst_ro_fh = fs.open(dst, libc::O_RDONLY, &root_id).unwrap();
+
+            let nonempty = fs
+                .create("/nonempty", Kind::File, 0o644, &root_id, None)
+                .unwrap()
+                .ino;
+            fs.write(nonempty, 0, b"x", &root_id, None).unwrap();
+            let nonempty_fh = fs.open(nonempty, libc::O_RDWR, &root_id).unwrap();
+
+            let dir = fs.create("/dir", Kind::Dir, 0o755, &root_id, None).unwrap().ino;
+            (src, src_fh, dst, dst_fh, dst_ro_fh, nonempty, nonempty_fh, dir)
+        };
+
+        runtime().block_on(async {
+            let service = FuseService::new(f.state.clone());
+
+            // Directory source or destination -> EISDIR.
+            let dir_src = service
+                .clone_file(authed(pb::CloneFileRequest {
+                    src_ino: dir_ino,
+                    src_fh: 0,
+                    dst_ino,
+                    dst_fh,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(dir_src.errno, libc::EISDIR, "{}", dir_src.message);
+            let dir_dst = service
+                .clone_file(authed(pb::CloneFileRequest {
+                    src_ino,
+                    src_fh,
+                    dst_ino: dir_ino,
+                    dst_fh: 0,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(dir_dst.errno, libc::EISDIR, "{}", dir_dst.message);
+
+            // Read-only destination handle or bogus handle -> EBADF.
+            let ro_dst = service
+                .clone_file(authed(pb::CloneFileRequest {
+                    src_ino,
+                    src_fh,
+                    dst_ino,
+                    dst_fh: dst_ro_fh,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(ro_dst.errno, libc::EBADF, "{}", ro_dst.message);
+            let bad_fh = service
+                .clone_file(authed(pb::CloneFileRequest {
+                    src_ino,
+                    src_fh: 999_999,
+                    dst_ino,
+                    dst_fh,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(bad_fh.errno, libc::EBADF, "{}", bad_fh.message);
+
+            // Non-empty destination -> EBUSY; self-clone -> EINVAL.
+            let busy = service
+                .clone_file(authed(pb::CloneFileRequest {
+                    src_ino,
+                    src_fh,
+                    dst_ino: nonempty_ino,
+                    dst_fh: nonempty_fh,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(busy.errno, libc::EBUSY, "{}", busy.message);
+            let self_clone = service
+                .clone_file(authed(pb::CloneFileRequest {
+                    src_ino,
+                    src_fh,
+                    dst_ino: src_ino,
+                    dst_fh: src_fh,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(self_clone.errno, libc::EINVAL, "{}", self_clone.message);
+
+            // Valid O(1) COW reflink succeeds and shares chunk map via Arc.
+            let ok = service
+                .clone_file(authed(pb::CloneFileRequest {
+                    src_ino,
+                    src_fh,
+                    dst_ino,
+                    dst_fh,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(ok.errno, 0, "{}", ok.message);
+            assert_eq!(ok.stat.unwrap().size, payload.len() as u64);
+
+            let fs = f.state.fs.read().unwrap();
+            let src_node = fs.inode(src_ino).unwrap();
+            let dst_node = fs.inode(dst_ino).unwrap();
+            assert!(
+                Arc::ptr_eq(&src_node.chunks, &dst_node.chunks),
+                "CloneFile must share chunk map in O(1) COW"
+            );
+            assert_eq!(
+                fs.read(dst_ino, 0, payload.len(), &root_id, false).unwrap(),
+                payload
+            );
+        });
+    }
+
+    #[test]
+    fn grpc_list_cookie_paginates_stably_across_concurrent_mutations() {
+        let f = fixture(true);
+        let root_id = Identity::root();
+        let dir_ino = {
+            let mut fs = f.state.fs.lock().unwrap();
+            let dir = fs.create("/cdir", Kind::Dir, 0o755, &root_id, None).unwrap().ino;
+            for i in 0..6 {
+                fs.create(&format!("/cdir/f{i}"), Kind::File, 0o644, &root_id, None)
+                    .unwrap();
+            }
+            dir
+        };
+
+        runtime().block_on(async {
+            let service = FuseService::new(f.state.clone());
+            // Page 1: limit 2 from cookie 0.
+            let p1 = service
+                .list_cookie(authed(pb::ListCookieRequest {
+                    ino: dir_ino,
+                    cookie: 0,
+                    limit: 2,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(p1.errno, 0, "{}", p1.message);
+            assert_eq!(p1.entries.len(), 2);
+            assert!(!p1.eof);
+            assert_eq!(p1.next_cookie, p1.entries[1].cookie);
+            for entry in &p1.entries {
+                let st = entry.stat.as_ref().unwrap();
+                assert!(st.ino > 0 && st.generation > 0);
+            }
+
+            // Concurrent mutations between pages: delete first returned entry,
+            // delete an unvisited entry ("f3"), and insert two new files.
+            {
+                let mut fs = f.state.fs.lock().unwrap();
+                fs.unlink(&format!("/cdir/{}", p1.entries[0].name), false, &root_id)
+                    .unwrap();
+                fs.unlink("/cdir/f3", false, &root_id).unwrap();
+                fs.create("/cdir/f6", Kind::File, 0o644, &root_id, None)
+                    .unwrap();
+                fs.create("/cdir/f7", Kind::File, 0o644, &root_id, None)
+                    .unwrap();
+            }
+
+            let mut seen_names: Vec<String> =
+                p1.entries.iter().map(|e| e.name.clone()).collect();
+            let mut prev_cookie = p1.next_cookie;
+            let mut cursor = p1.next_cookie;
+            loop {
+                let page = service
+                    .list_cookie(authed(pb::ListCookieRequest {
+                        ino: dir_ino,
+                        cookie: cursor,
+                        limit: 2,
+                    }))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(page.errno, 0, "{}", page.message);
+                for entry in &page.entries {
+                    assert!(
+                        entry.cookie > prev_cookie,
+                        "cookies must strictly increase"
+                    );
+                    prev_cookie = entry.cookie;
+                    seen_names.push(entry.name.clone());
+                }
+                cursor = page.next_cookie;
+                if page.eof {
+                    break;
+                }
+            }
+            // No duplicate names across the entire paginated scan.
+            let unique: BTreeSet<&str> = seen_names.iter().map(String::as_str).collect();
+            assert_eq!(unique.len(), seen_names.len(), "duplicates: {seen_names:?}");
+            // Every file that existed throughout must appear exactly once.
+            for expected in ["f1", "f2", "f4", "f5", "f6", "f7"] {
+                assert!(
+                    unique.contains(expected),
+                    "missing {expected} in {seen_names:?}"
+                );
+            }
+            assert!(!unique.contains("f3"), "deleted f3 must not appear");
+        });
+    }
+
+    #[test]
+    fn grpc_strict_claim_honors_x_dtfs_mount_header() {
+        let f = fixture(true);
+        let root_id = Identity::root();
+        let (claim_root, src_ino, dst_ino, dst_fh) = {
+            let mut fs = f.state.fs.lock().unwrap();
+            let claim_root = fs
+                .create("/claimed", Kind::Dir, 0o755, &root_id, None)
+                .unwrap()
+                .ino;
+            let src = fs
+                .create("/claimed/src", Kind::File, 0o644, &root_id, None)
+                .unwrap()
+                .ino;
+            fs.write(src, 0, b"cow", &root_id, None).unwrap();
+            let dst = fs
+                .create("/claimed/dst", Kind::File, 0o644, &root_id, None)
+                .unwrap()
+                .ino;
+            let dst_fh = fs.open(dst, libc::O_RDWR, &root_id).unwrap();
+            (claim_root, src, dst, dst_fh)
+        };
+        {
+            let fs = f.state.fs.lock().unwrap();
+            let mut claims = f.state.claims.lock().unwrap();
+            *claims = crate::claim::Registry::new(crate::claim::Enforcement::Strict);
+            claims.set_allow_root(true);
+            claims
+                .grant(
+                    &*fs,
+                    0,
+                    777,
+                    claim_root,
+                    crate::claim::EXCLUSIVE,
+                    Instant::now(),
+                )
+                .unwrap();
+        }
+        runtime().block_on(async {
+            let service = FuseService::new(f.state.clone());
+
+            // Missing header (mount=0) and wrong mount (mount=888) both fail with EACCES.
+            for bad_mount in [0u64, 888u64] {
+                let mk = service
+                    .mkdir(authed_mount(
+                        pb::MkdirRequest {
+                            parent: claim_root,
+                            name: b"sub".to_vec(),
+                            mode: 0o755,
+                            uid: 0,
+                            gid: 0,
+                        },
+                        bad_mount,
+                    ))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(mk.errno, libc::EACCES, "mount={bad_mount}: {}", mk.message);
+
+                let co = service
+                    .create_open(authed_mount(
+                        pb::CreateOpenRequest {
+                            parent: claim_root,
+                            name: b"a".to_vec(),
+                            mode: 0o644,
+                            flags: (libc::O_CREAT | libc::O_RDWR) as u32,
+                            uid: 0,
+                            gid: 0,
+                            mount: 0,
+                        },
+                        bad_mount,
+                    ))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(co.errno, libc::EACCES, "mount={bad_mount}: {}", co.message);
+
+                let tmp = service
+                    .tmpfile(authed_mount(
+                        pb::TmpfileRequest {
+                            parent: claim_root,
+                            mode: 0o600,
+                            umask: 0,
+                            mount: bad_mount,
+                        },
+                        bad_mount,
+                    ))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(tmp.errno, libc::EACCES, "mount={bad_mount}: {}", tmp.message);
+
+                let cf = service
+                    .clone_file(authed_mount(
+                        pb::CloneFileRequest {
+                            src_ino,
+                            src_fh: 0,
+                            dst_ino,
+                            dst_fh,
+                        },
+                        bad_mount,
+                    ))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(cf.errno, libc::EACCES, "mount={bad_mount}: {}", cf.message);
+
+                let batch = service
+                    .metadata_batch(authed_mount(
+                        pb::MetadataBatchRequest {
+                            ops: vec![pb::MetadataOp {
+                                op: Some(pb::metadata_op::Op::Mkdir(pb::MkdirRequest {
+                                    parent: claim_root,
+                                    name: b"bsub".to_vec(),
+                                    mode: 0o755,
+                                    uid: 0,
+                                    gid: 0,
+                                })),
+                            }],
+                        },
+                        bad_mount,
+                    ))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(batch.errno, 0);
+                assert_eq!(batch.results[0].errno, libc::EACCES);
+            }
+
+            // Matching x-dtfs-mount: 777 succeeds for every mutating RPC.
+            let mk = service
+                .mkdir(authed_mount(
+                    pb::MkdirRequest {
+                        parent: claim_root,
+                        name: b"sub".to_vec(),
+                        mode: 0o755,
+                        uid: 0,
+                        gid: 0,
+                    },
+                    777,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(mk.errno, 0, "{}", mk.message);
+
+            let co = service
+                .create_open(authed_mount(
+                    pb::CreateOpenRequest {
+                        parent: claim_root,
+                        name: b"a".to_vec(),
+                        mode: 0o644,
+                        flags: (libc::O_CREAT | libc::O_RDWR) as u32,
+                        uid: 0,
+                        gid: 0,
+                        mount: 777,
+                    },
+                    777,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(co.errno, 0, "{}", co.message);
+
+            let tmp = service
+                .tmpfile(authed_mount(
+                    pb::TmpfileRequest {
+                        parent: claim_root,
+                        mode: 0o600,
+                        umask: 0,
+                        mount: 777,
+                    },
+                    777,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(tmp.errno, 0, "{}", tmp.message);
+
+            let cf = service
+                .clone_file(authed_mount(
+                    pb::CloneFileRequest {
+                        src_ino,
+                        src_fh: 0,
+                        dst_ino,
+                        dst_fh,
+                    },
+                    777,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(cf.errno, 0, "{}", cf.message);
+
+            let ul = service
+                .unlink(authed_mount(
+                    pb::UnlinkRequest {
+                        parent: claim_root,
+                        name: b"a".to_vec(),
+                        directory: false,
+                    },
+                    777,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(ul.errno, 0, "{}", ul.message);
+        });
+    }
+
+    #[test]
+    fn grpc_read_lock_rpcs_complete_while_shared_read_guard_is_held() {
+        let f = fixture(true);
+        let root_id = Identity::root();
+        let (file_ino, sym_ino) = {
+            let mut fs = f.state.fs.lock().unwrap();
+            let file_ino = fs
+                .create("/rfile", Kind::File, 0o644, &root_id, None)
+                .unwrap()
+                .ino;
+            fs.write(file_ino, 0, b"data", &root_id, None).unwrap();
+            fs.set_xattr(file_ino, "user.k", Some(b"v".to_vec()), 0, &root_id)
+                .unwrap();
+            let sym_ino = fs
+                .create("/rsym", Kind::Symlink, 0o777, &root_id, Some("/rfile"))
+                .unwrap()
+                .ino;
+            fs.ensure_cookie_index(1).unwrap();
+            (file_ino, sym_ino)
+        };
+        // Holding an active `fs.read()` guard would deadlock any handler that
+        // tries to acquire `fs.lock()`.
+        let _read_guard = f.state.fs.read().unwrap();
+        runtime().block_on(async {
+            let service = FuseService::new(f.state.clone());
+            let run = async {
+                assert_eq!(
+                    service
+                        .readlink(authed(pb::ReadlinkRequest { ino: sym_ino }))
+                        .await
+                        .unwrap()
+                        .into_inner()
+                        .target,
+                    b"/rfile"
+                );
+                assert_eq!(
+                    service
+                        .lseek(authed(pb::LseekRequest {
+                            ino: file_ino,
+                            fh: 0,
+                            offset: 0,
+                            whence: libc::SEEK_DATA as u32,
+                        }))
+                        .await
+                        .unwrap()
+                        .into_inner()
+                        .errno,
+                    0
+                );
+                assert_eq!(
+                    service
+                        .access(authed(pb::AccessRequest {
+                            ino: file_ino,
+                            mask: 4,
+                        }))
+                        .await
+                        .unwrap()
+                        .into_inner()
+                        .errno,
+                    0
+                );
+                assert_eq!(
+                    service
+                        .stat_fs(authed(pb::StatFsRequest {}))
+                        .await
+                        .unwrap()
+                        .into_inner()
+                        .errno,
+                    0
+                );
+                assert_eq!(
+                    service
+                        .get_xattr(authed(pb::XattrRequest {
+                            ino: file_ino,
+                            name: b"user.k".to_vec(),
+                        }))
+                        .await
+                        .unwrap()
+                        .into_inner()
+                        .value,
+                    b"v"
+                );
+                assert_eq!(
+                    service
+                        .list_xattr(authed(pb::XattrRequest {
+                            ino: file_ino,
+                            name: Vec::new(),
+                        }))
+                        .await
+                        .unwrap()
+                        .into_inner()
+                        .errno,
+                    0
+                );
+                assert_eq!(
+                    service
+                        .get_acl(authed(pb::AclRequest { ino: file_ino }))
+                        .await
+                        .unwrap()
+                        .into_inner()
+                        .errno,
+                    0
+                );
+                assert_eq!(
+                    service
+                        .snapshot_list(authed(pb::SnapshotListRequest {}))
+                        .await
+                        .unwrap()
+                        .into_inner()
+                        .errno,
+                    0
+                );
+                assert_eq!(
+                    service
+                        .status(authed(pb::StatusRequest {}))
+                        .await
+                        .unwrap()
+                        .into_inner()
+                        .errno,
+                    0
+                );
+                assert_eq!(
+                    service
+                        .list_cookie(authed(pb::ListCookieRequest {
+                            ino: 1,
+                            cookie: 0,
+                            limit: 16,
+                        }))
+                        .await
+                        .unwrap()
+                        .into_inner()
+                        .errno,
+                    0
+                );
+            };
+            tokio::time::timeout(Duration::from_secs(5), run)
+                .await
+                .expect("read-locked gRPC handlers must not block on fs.lock()");
+        });
+    }
+
+    #[test]
+    fn fuse_client_async_methods_work_end_to_end_on_shared_tokio_runtime() {
+        let f = fixture_with_direct(true, true, true);
+        {
+            let mut claims = f.state.claims.lock().unwrap();
+            *claims = crate::claim::Registry::new(crate::claim::Enforcement::Strict);
+            claims.set_allow_root(true);
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+            let service = pb::fuse_server::FuseServer::new(FuseService::new(f.state.clone()));
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                let _ = tonic::transport::Server::builder()
+                    .add_service(service)
+                    .serve_with_incoming_shutdown(incoming, async {
+                        let _ = stop_rx.await;
+                    })
+                    .await;
+            });
+
+            // Share the exact same Tokio runtime handle (no extra runtime created).
+            let client = dtfs_client::FuseClient::connect_with_handle(
+                &addr.to_string(),
+                TOKEN.to_owned(),
+                Duration::from_secs(5),
+                4,
+                32,
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap();
+            assert_eq!(client.active_connections(), 1);
+            assert_eq!(client.connections(), 4);
+
+            // Status & StatFs
+            let status = client.async_status().await.unwrap();
+            let extras: Value = serde_json::from_slice(&status.extras_json).unwrap();
+            assert_eq!(extras["direct_bos"], json!(true));
+            assert_eq!(extras["metadata_only"], json!(true));
+            let sfs = client.async_statfs().await.unwrap();
+            assert!(sfs.blocks > 0);
+
+            // Claim + renew + x-dtfs-mount strict claim propagation
+            let work = client.async_mkdir(1, b"work", 0o755, 0, 0).await.unwrap();
+            let grant = client.async_claim(work.ino, true, 9001).await.unwrap();
+            let renewed = client
+                .async_claim_renew(work.ino, true, 9001, grant.epoch)
+                .await
+                .unwrap();
+            assert_eq!(renewed.epoch, grant.epoch);
+
+            // Without set_claim_mount, strict claim rejects mutation with EACCES.
+            assert_eq!(
+                client
+                    .async_mkdir(work.ino, b"denied", 0o755, 0, 0)
+                    .await
+                    .unwrap_err()
+                    .code,
+                libc::EACCES
+            );
+            client.set_claim_mount(9001);
+
+            // With x-dtfs-mount set, all async metadata operations succeed.
+            let sub = client
+                .async_mkdir(work.ino, b"sub", 0o755, 0, 0)
+                .await
+                .unwrap();
+            assert_eq!(client.async_stat(sub.ino, false).await.unwrap().ino, sub.ino);
+            assert_eq!(
+                client.async_lookup(work.ino, b"sub").await.unwrap().ino,
+                sub.ino
+            );
+
+            let (fstat, fh, created) = client
+                .async_create_open(
+                    sub.ino,
+                    b"a.bin",
+                    0o644,
+                    (libc::O_CREAT | libc::O_RDWR) as u32,
+                    0,
+                    0,
+                )
+                .await
+                .unwrap();
+            assert!(created);
+            let updated = client
+                .async_setattr(fstat.ino, fh, 1 | 8, 0o600, 0, 0, 4096, 0, 0)
+                .await
+                .unwrap();
+            assert_eq!(updated.mode & 0o777, 0o600);
+            assert_eq!(updated.size, 4096);
+            client
+                .async_fallocate(fstat.ino, fh, 0, 4096, libc::FALLOC_FL_ZERO_RANGE)
+                .await
+                .unwrap();
+            let seek_pos = client
+                .async_lseek(fstat.ino, fh, 0, libc::SEEK_HOLE)
+                .await
+                .unwrap();
+            assert!(seek_pos <= 4096);
+            client.async_access(fstat.ino, 4).await.unwrap();
+            client.async_flush(fstat.ino, fh).await.unwrap();
+            client.async_fsync(fstat.ino, fh, false).await.unwrap();
+
+            // Xattrs
+            client
+                .async_setxattr(fstat.ino, b"user.tag", b"v0.3", 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                client.async_getxattr(fstat.ino, b"user.tag").await.unwrap(),
+                b"v0.3"
+            );
+            assert!(client
+                .async_listxattr(fstat.ino)
+                .await
+                .unwrap()
+                .iter()
+                .any(|n| n == b"user.tag"));
+            client
+                .async_removexattr(fstat.ino, b"user.tag")
+                .await
+                .unwrap();
+            assert_eq!(
+                client
+                    .async_getxattr(fstat.ino, b"user.tag")
+                    .await
+                    .unwrap_err()
+                    .code,
+                libc::ENODATA
+            );
+
+            // Symlink, readlink, mknod
+            let sym = client
+                .async_symlink(sub.ino, b"s", b"a.bin")
+                .await
+                .unwrap();
+            assert_eq!(client.async_readlink(sym.ino).await.unwrap(), b"a.bin");
+            let fifo = client
+                .async_mknod(sub.ino, b"p", libc::S_IFIFO | 0o644, 0)
+                .await
+                .unwrap();
+            assert_eq!(fifo.kind, "fifo");
+
+            // Tmpfile + link + CloneFile
+            let (tmp_stat, tmp_fh) = client.async_tmpfile(sub.ino, 0o644, 0o022).await.unwrap();
+            assert_eq!(tmp_stat.nlink, 0);
+            let linked = client
+                .async_link(tmp_stat.ino, sub.ino, b"cloned.bin")
+                .await
+                .unwrap();
+            assert_eq!(linked.nlink, 1);
+            let src_ro = client
+                .async_open(fstat.ino, libc::O_RDONLY as u32, false)
+                .await
+                .unwrap();
+            let cloned_stat = client
+                .async_clone_file(fstat.ino, src_ro, tmp_stat.ino, tmp_fh)
+                .await
+                .unwrap();
+            assert_eq!(cloned_stat.size, 4096);
+            client.async_close(src_ro).await.unwrap();
+            client.async_close(tmp_fh).await.unwrap();
+            client.async_close(fh).await.unwrap();
+
+            // List & ListCookie
+            let listed = client.async_list(sub.ino, 0, 65536).await.unwrap();
+            assert_eq!(listed.len(), 4);
+            let page = client.async_list_cookie(sub.ino, 0, 2).await.unwrap();
+            assert_eq!(page.entries.len(), 2);
+            assert!(!page.eof);
+            let page2 = client
+                .async_list_cookie(sub.ino, page.next_cookie, 10)
+                .await
+                .unwrap();
+            assert_eq!(page2.entries.len(), 2);
+            assert!(page2.eof);
+
+            // MetadataBatch + Rename + Unlink + Rmdir
+            let batch_res = client
+                .async_metadata_batch(vec![dtfs_client::MetaOp::Mkdir {
+                    parent: sub.ino,
+                    name: b"bdir".to_vec(),
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                }])
+                .await
+                .unwrap();
+            assert_eq!(batch_res.len(), 1);
+            assert_eq!(batch_res[0].errno, 0);
+            client
+                .async_rename(sub.ino, b"bdir", sub.ino, b"bdir2", 0)
+                .await
+                .unwrap();
+            client.async_rmdir(sub.ino, b"bdir2").await.unwrap();
+            client.async_unlink(sub.ino, b"s", false).await.unwrap();
+
+            client.async_claim_release(work.ino, 9001).await.unwrap();
+
+            let _ = stop_tx.send(());
+            let _ = server.await;
+        });
+    }
+
+    #[test]
+    fn fuse_grpc_emits_coherence_events_recalls_other_single_writer_and_advertises_listen() {
+        use dtfs_core::direct::{
+            CoherenceClientKind, CoherenceEventKind, CoherenceLeaseRequest, CoherenceMode,
+        };
+
+        let f = fixture(true);
+        f.state
+            .coherence
+            .set_listen_addr("127.0.0.1:17930".to_owned());
+        let svc = FuseService {
+            state: Arc::clone(&f.state),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            // 1. Status advertises coherence_listen for zero-config FUSE v2 discovery.
+            let status_reply = svc
+                .status(authed(pb::StatusRequest {}))
+                .await
+                .unwrap()
+                .into_inner();
+            let extras: Value = serde_json::from_slice(&status_reply.extras_json).unwrap();
+            assert_eq!(extras["coherence_listen"], json!("127.0.0.1:17930"));
+
+            // Helper attaching x-dtfs-mount metadata.
+            fn with_mount<T>(mut req: Request<T>, mount: u64) -> Request<T> {
+                req.metadata_mut().insert(
+                    "x-dtfs-mount",
+                    MetadataValue::try_from(mount.to_string().as_str()).unwrap(),
+                );
+                req
+            }
+
+            // 2. Register mount 101 as SingleWriter on root (ino=1).
+            let lease = f
+                .state
+                .coherence
+                .register_or_renew_lease(
+                    &f.state.fs,
+                    &CoherenceLeaseRequest {
+                        mount_id: 101,
+                        root_ino: 1,
+                        client_kind: CoherenceClientKind::Fuse,
+                        wants_single_writer: true,
+                        lease_ttl_secs: 60,
+                        release: false,
+                    },
+                    0,
+                )
+                .unwrap();
+            assert_eq!(lease.mode, CoherenceMode::SingleWriter);
+            assert_eq!(f.state.coherence.active_single_writers(), 1);
+
+            // 3. Mount 101's own gRPC ops stay in SingleWriter fast path (0 recalls)
+            //    and emit exact CoherenceEvents with origin_mount_id=101 whenever an
+            //    external observer (mount_id=0 stream/poller) is attached.
+            let _anon_observer = f.state.coherence.track_stream_subscriber(0);
+            let seq0 = f.state.coherence.current_seq();
+            let created = svc
+                .create_open(with_mount(
+                    authed(pb::CreateOpenRequest {
+                        parent: 1,
+                        name: b"alpha.txt".to_vec(),
+                        flags: libc::O_CREAT as u32 | libc::O_RDWR as u32,
+                        mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                        mount: 101,
+                    }),
+                    101,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(created.errno, 0);
+            let ino = created.stat.unwrap().ino;
+
+            // Self stat/truncate/setattr(mode)/xattr/rename/unlink must NOT recall mount 101.
+            let st = svc
+                .stat(with_mount(authed(pb::StatRequest { ino, follow: true }), 101))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(st.errno, 0);
+            let tr = svc
+                .truncate(with_mount(
+                    authed(pb::TruncateRequest {
+                        ino,
+                        fh: created.fh,
+                        size: 16,
+                    }),
+                    101,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(tr.errno, 0);
+            let sa = svc
+                .set_attr(with_mount(
+                    authed(pb::SetAttrRequest {
+                        ino,
+                        fh: created.fh,
+                        valid: 1, // mode only -> InodeAttrChanged
+                        mode: 0o600,
+                        ..Default::default()
+                    }),
+                    101,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(sa.errno, 0);
+            let sx = svc
+                .set_xattr(with_mount(
+                    authed(pb::XattrSetRequest {
+                        ino,
+                        name: b"user.tag".to_vec(),
+                        value: b"v1".to_vec(),
+                        flags: 0,
+                    }),
+                    101,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(sx.errno, 0);
+            let rn = svc
+                .rename(with_mount(
+                    authed(pb::RenameRequest {
+                        old_parent: 1,
+                        old_name: b"alpha.txt".to_vec(),
+                        new_parent: 1,
+                        new_name: b"beta.txt".to_vec(),
+                        flags: 0,
+                    }),
+                    101,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(rn.errno, 0);
+            assert_eq!(
+                f.state.coherence.active_single_writers(),
+                1,
+                "mount 101's own gRPC ops must not recall its SingleWriter lease"
+            );
+
+            // Inspect emitted events from another observer's view (mount_id=0).
+            let evs = f.state.coherence.poll_events(0, seq0).events;
+            assert!(evs.iter().any(|e| e.origin_mount_id == 101
+                && e.kind == CoherenceEventKind::EntryChanged
+                && e.ino == ino
+                && e.name.as_deref() == Some("alpha.txt")));
+            assert!(evs.iter().any(|e| e.origin_mount_id == 101
+                && e.kind == CoherenceEventKind::InodeDataChanged
+                && e.ino == ino));
+            assert!(evs.iter().any(|e| e.origin_mount_id == 101
+                && e.kind == CoherenceEventKind::InodeAttrChanged
+                && e.ino == ino));
+            assert!(evs.iter().any(|e| e.origin_mount_id == 101
+                && e.kind == CoherenceEventKind::EntryChanged
+                && e.name.as_deref() == Some("beta.txt")));
+            drop(_anon_observer);
+
+            // 4. Another mount (202) invoking gRPC stat triggers async RecallToShared
+            //    on mount 101 and completes promptly once mount 101 ACKs.
+            let ack_state = Arc::clone(&f.state);
+            let acker = tokio::spawn(async move {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let polled = ack_state.coherence.poll_events(101, 0);
+                    if let Some(recall) = polled
+                        .events
+                        .iter()
+                        .rev()
+                        .find(|e| e.kind == CoherenceEventKind::RecallToShared)
+                    {
+                        ack_state
+                            .coherence
+                            .ack_recall(101, 0, recall.lease_epoch, true)
+                            .unwrap();
+                        return;
+                    }
+                    assert!(Instant::now() < deadline, "expected RecallToShared for mount 101");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+
+            let st2 = svc
+                .stat(with_mount(authed(pb::StatRequest { ino, follow: true }), 202))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(st2.errno, 0);
+            acker.await.unwrap();
+            assert_eq!(f.state.coherence.active_single_writers(), 0);
+
+            // Unlink emits EntryChanged as well.
+            let seq_before_unlink = f.state.coherence.current_seq();
+            let ul = svc
+                .unlink(with_mount(
+                    authed(pb::UnlinkRequest {
+                        parent: 1,
+                        name: b"beta.txt".to_vec(),
+                        directory: false,
+                    }),
+                    202,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(ul.errno, 0);
+            let ul_evs = f.state.coherence.poll_events(0, seq_before_unlink).events;
+            assert!(ul_evs.iter().any(|e| e.origin_mount_id == 202
+                && e.kind == CoherenceEventKind::EntryChanged
+                && e.ino == ino
+                && e.replaced_ino == Some(ino)
+                && e.name.as_deref() == Some("beta.txt")));
+        });
+    }
+
+    #[test]
+    fn open_o_trunc_enforces_claim_gate_and_emits_inodedatachanged() {
+        use dtfs_core::direct::CoherenceEventKind;
+
+        let f = fixture(true);
+        {
+            let mut claims = f.state.claims.lock().unwrap();
+            *claims = crate::claim::Registry::new(crate::claim::Enforcement::Strict);
+            claims.set_allow_root(true);
+        }
+        let (sub_ino, file_ino) = {
+            let mut fs = f.state.fs.lock().unwrap();
+            let sub = fs
+                .create("/sub", Kind::Dir, 0o755, &Identity::root(), None)
+                .unwrap()
+                .ino;
+            let file = fs
+                .create("/sub/data.bin", Kind::File, 0o644, &Identity::root(), None)
+                .unwrap()
+                .ino;
+            fs.write(file, 0, b"hello-world", &Identity::root(), None)
+                .unwrap();
+            (sub, file)
+        };
+        let gen_before = f.state.fs.read().unwrap().inode(file_ino).unwrap().generation;
+
+        runtime().block_on(async {
+            let svc = FuseService::new(f.state.clone());
+            // Mount 501 acquires strict exclusive claim on `/sub`.
+            let grant = svc
+                .claim(authed(pb::ClaimRequest {
+                    ino: sub_ino,
+                    exclusive: true,
+                    mount: 501,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(grant.errno, 0);
+
+            // Different mount (502) calling Open(O_RDWR | O_TRUNC) must be fenced (EACCES)
+            // and MUST NOT truncate the file!
+            let denied = svc
+                .open(authed(pb::OpenRequest {
+                    ino: file_ino,
+                    flags: (libc::O_RDWR | libc::O_TRUNC) as u32,
+                    writeback: false,
+                    mount: 502,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(denied.errno, libc::EACCES, "{}", denied.message);
+            assert_eq!(
+                f.state.fs.read().unwrap().stat(file_ino).unwrap().size,
+                11,
+                "fenced Open(O_TRUNC) must not truncate data"
+            );
+
+            // Claim holder (mount 501 via req.mount, even without x-dtfs-mount header) succeeds,
+            // truncates to 0, bumps generation, and emits CoherenceEventKind::InodeDataChanged!
+            let seq0 = f.state.coherence.current_seq();
+            let ok = svc
+                .open(authed(pb::OpenRequest {
+                    ino: file_ino,
+                    flags: (libc::O_WRONLY | libc::O_TRUNC) as u32,
+                    writeback: false,
+                    mount: 501,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(ok.errno, 0, "{}", ok.message);
+            assert_eq!(f.state.fs.read().unwrap().stat(file_ino).unwrap().size, 0);
+            let gen_after = f.state.fs.read().unwrap().inode(file_ino).unwrap().generation;
+            assert!(gen_after > gen_before, "Open(O_TRUNC) must bump generation");
+            let evs = f.state.coherence.poll_events(0, seq0).events;
+            assert!(evs.iter().any(|e| e.origin_mount_id == 501
+                && e.kind == CoherenceEventKind::InodeDataChanged
+                && e.ino == file_ino
+                && e.new_gen == gen_after));
+
+            // lseek on O_WRONLY handle succeeds cleanly!
+            let seek_res = svc
+                .lseek(authed(pb::LseekRequest {
+                    ino: file_ino,
+                    fh: ok.fh,
+                    offset: 0,
+                    whence: libc::SEEK_HOLE as u32,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            // Empty file returns ENXIO (not EBADF from O_WRONLY handle rejection!).
+            assert_eq!(seek_res.errno, libc::ENXIO, "{}", seek_res.message);
+        });
+    }
+
+    #[test]
+    fn metadata_batch_close_removes_grpc_handles_and_create_open_uses_lease_mount() {
+        use dtfs_core::direct::CoherenceEventKind;
+
+        let f = fixture(true);
+        runtime().block_on(async {
+            let svc = FuseService::new(f.state.clone());
+            // Batch CreateOpen with mount=777 -> inserts into grpc_handles and emits EntryChanged.
+            let seq0 = f.state.coherence.current_seq();
+            let rep = svc
+                .metadata_batch(authed(pb::MetadataBatchRequest {
+                    ops: vec![pb::MetadataOp {
+                        op: Some(pb::metadata_op::Op::CreateOpen(pb::CreateOpenRequest {
+                            parent: 1,
+                            name: b"batched.txt".to_vec(),
+                            mode: 0o644,
+                            flags: (libc::O_CREAT | libc::O_RDWR) as u32,
+                            uid: 0,
+                            gid: 0,
+                            mount: 777,
+                        })),
+                    }],
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(rep.errno, 0);
+            assert_eq!(rep.results.len(), 1);
+            assert_eq!(rep.results[0].errno, 0);
+            let fh1 = rep.results[0].fh;
+            assert_ne!(fh1, 0);
+            assert!(
+                crate::lock(&f.state.grpc_handles).unwrap().contains_key(&fh1),
+                "CreateOpen must lease handle into grpc_handles"
+            );
+            let evs0 = f.state.coherence.poll_events(0, seq0).events;
+            assert!(evs0.iter().any(|e| e.origin_mount_id == 777
+                && e.kind == CoherenceEventKind::EntryChanged
+                && e.name.as_deref() == Some("batched.txt")));
+
+            // Second CreateOpen on existing file (created == false, no O_TRUNC) must NOT emit EntryChanged.
+            let seq1 = f.state.coherence.current_seq();
+            let rep2 = svc
+                .metadata_batch(authed(pb::MetadataBatchRequest {
+                    ops: vec![
+                        pb::MetadataOp {
+                            op: Some(pb::metadata_op::Op::CreateOpen(pb::CreateOpenRequest {
+                                parent: 1,
+                                name: b"batched.txt".to_vec(),
+                                mode: 0o644,
+                                flags: (libc::O_CREAT | libc::O_RDWR) as u32,
+                                uid: 0,
+                                gid: 0,
+                                mount: 777,
+                            })),
+                        },
+                        pb::MetadataOp {
+                            op: Some(pb::metadata_op::Op::Close(pb::CloseRequest { fh: fh1 })),
+                        },
+                    ],
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(rep2.errno, 0);
+            assert_eq!(rep2.results[0].errno, 0);
+            assert_eq!(rep2.results[1].errno, 0);
+            let evs1 = f.state.coherence.poll_events(0, seq1).events;
+            assert!(
+                !evs1
+                    .iter()
+                    .any(|e| e.kind == CoherenceEventKind::EntryChanged),
+                "CreateOpen on existing file must not emit EntryChanged"
+            );
+            assert!(
+                !crate::lock(&f.state.grpc_handles).unwrap().contains_key(&fh1),
+                "MetadataBatch::Op::Close must remove closed fh from grpc_handles"
+            );
+        });
+    }
+
+    #[test]
+    fn multi_uid_headers_set_ownership_and_honor_sgid_for_mknod_symlink_tmpfile() {
+        let f = fixture(true);
+        let sgid_dir = {
+            let mut fs = f.state.fs.lock().unwrap();
+            let st = fs
+                .create("/sgid", Kind::Dir, 0o2775, &Identity::root(), None)
+                .unwrap();
+            fs.setattr(st.ino, Some(0o2775), Some(0), Some(3333), None, None, &Identity::root())
+                .unwrap();
+            st.ino
+        };
+
+        fn with_uid_gid<T>(mut req: Request<T>, uid: u32, gid: u32) -> Request<T> {
+            req.metadata_mut().insert(
+                "x-dtfs-uid",
+                MetadataValue::try_from(uid.to_string().as_str()).unwrap(),
+            );
+            req.metadata_mut().insert(
+                "x-dtfs-gid",
+                MetadataValue::try_from(gid.to_string().as_str()).unwrap(),
+            );
+            req
+        }
+
+        runtime().block_on(async {
+            let svc = FuseService::new(f.state.clone());
+
+            // Non-SGID root: mknod, symlink, tmpfile get exact caller uid:gid.
+            let mk = svc
+                .mknod(with_uid_gid(
+                    authed(pb::MknodRequest {
+                        parent: 1,
+                        name: b"pipe1".to_vec(),
+                        mode: libc::S_IFIFO | 0o644,
+                        rdev: 0,
+                        ..Default::default()
+                    }),
+                    1001,
+                    2001,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(mk.errno, 0, "{}", mk.message);
+            let st = mk.stat.unwrap();
+            assert_eq!((st.uid, st.gid), (1001, 2001));
+
+            let sl = svc
+                .symlink(with_uid_gid(
+                    authed(pb::SymlinkRequest {
+                        parent: 1,
+                        name: b"sym1".to_vec(),
+                        target: b"/target".to_vec(),
+                        ..Default::default()
+                    }),
+                    1002,
+                    2002,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(sl.errno, 0, "{}", sl.message);
+            let st = sl.stat.unwrap();
+            assert_eq!((st.uid, st.gid), (1002, 2002));
+
+            let tf = svc
+                .tmpfile(with_uid_gid(
+                    authed(pb::TmpfileRequest {
+                        parent: 1,
+                        mode: 0o600,
+                        umask: 0,
+                        mount: 0,
+                    }),
+                    1003,
+                    2003,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(tf.errno, 0, "{}", tf.message);
+            let st = tf.stat.unwrap();
+            assert_eq!((st.uid, st.gid), (1003, 2003));
+
+            // Under SGID dir (gid=3333): uid stays caller uid, gid inherits parent's 3333!
+            let mk_sgid = svc
+                .mknod(with_uid_gid(
+                    authed(pb::MknodRequest {
+                        parent: sgid_dir,
+                        name: b"pipe2".to_vec(),
+                        mode: libc::S_IFIFO | 0o644,
+                        rdev: 0,
+                        ..Default::default()
+                    }),
+                    1004,
+                    2004,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(mk_sgid.errno, 0, "{}", mk_sgid.message);
+            let st = mk_sgid.stat.unwrap();
+            assert_eq!((st.uid, st.gid), (1004, 3333));
+
+            let sl_sgid = svc
+                .symlink(with_uid_gid(
+                    authed(pb::SymlinkRequest {
+                        parent: sgid_dir,
+                        name: b"sym2".to_vec(),
+                        target: b"/target".to_vec(),
+                        ..Default::default()
+                    }),
+                    1005,
+                    2005,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(sl_sgid.errno, 0, "{}", sl_sgid.message);
+            let st = sl_sgid.stat.unwrap();
+            assert_eq!((st.uid, st.gid), (1005, 3333));
+
+            let tf_sgid = svc
+                .tmpfile(with_uid_gid(
+                    authed(pb::TmpfileRequest {
+                        parent: sgid_dir,
+                        mode: 0o600,
+                        umask: 0,
+                        mount: 0,
+                    }),
+                    1006,
+                    2006,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(tf_sgid.errno, 0, "{}", tf_sgid.message);
+            let st = tf_sgid.stat.unwrap();
+            assert_eq!((st.uid, st.gid), (1006, 3333));
+        });
+    }
+
+    #[test]
+    fn rename_exchange_and_whiteout_emit_accurate_coherence_events() {
+        use dtfs_core::direct::CoherenceEventKind;
+
+        let f = fixture(true);
+        let (ino_a, ino_b) = {
+            let mut fs = f.state.fs.lock().unwrap();
+            let a = fs
+                .create("/a", Kind::File, 0o644, &Identity::root(), None)
+                .unwrap()
+                .ino;
+            let b = fs
+                .create("/b", Kind::File, 0o644, &Identity::root(), None)
+                .unwrap()
+                .ino;
+            (a, b)
+        };
+        runtime().block_on(async {
+            let svc = FuseService::new(f.state.clone());
+
+            // RENAME_EXCHANGE (flags = 2): neither inode is replaced/deleted.
+            let seq0 = f.state.coherence.current_seq();
+            let ex = svc
+                .rename(authed(pb::RenameRequest {
+                    old_parent: 1,
+                    old_name: b"a".to_vec(),
+                    new_parent: 1,
+                    new_name: b"b".to_vec(),
+                    flags: 2,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(ex.errno, 0, "{}", ex.message);
+            let evs_ex = f.state.coherence.poll_events(0, seq0).events;
+            assert!(evs_ex.iter().any(|e| e.kind == CoherenceEventKind::EntryChanged
+                && e.name.as_deref() == Some("a")
+                && e.ino == ino_b
+                && e.replaced_ino.is_none()));
+            assert!(evs_ex.iter().any(|e| e.kind == CoherenceEventKind::EntryChanged
+                && e.name.as_deref() == Some("b")
+                && e.ino == ino_a
+                && e.replaced_ino.is_none()));
+
+            // RENAME_WHITEOUT (flags = 4): source name gets the new whiteout inode.
+            let seq1 = f.state.coherence.current_seq();
+            let wh = svc
+                .rename(authed(pb::RenameRequest {
+                    old_parent: 1,
+                    old_name: b"b".to_vec(),
+                    new_parent: 1,
+                    new_name: b"c".to_vec(),
+                    flags: 4,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(wh.errno, 0, "{}", wh.message);
+            let wh_ino = f
+                .state
+                .fs
+                .read()
+                .unwrap()
+                .lookup_child(1, "b", &Identity::root())
+                .unwrap()
+                .ino;
+            let evs_wh = f.state.coherence.poll_events(0, seq1).events;
+            assert!(evs_wh.iter().any(|e| e.kind == CoherenceEventKind::EntryChanged
+                && e.name.as_deref() == Some("b")
+                && e.ino == wh_ino
+                && e.replaced_ino.is_none()));
+            assert!(evs_wh.iter().any(|e| e.kind == CoherenceEventKind::EntryChanged
+                && e.name.as_deref() == Some("c")
+                && e.ino == ino_a));
+        });
+    }
+
+    #[test]
+    fn typed_set_attr_updates_mode_uid_gid_size_timestamps_and_rejects_invalid_or_ro() {
+        use dtfs_core::direct::CoherenceEventKind;
+
+        const USER_TOKEN: &str = "user-token";
+        let root = std::env::temp_dir().join(format!("dtfs-fuse-grpc-sa-{}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let limits = Limits::default();
+        let backend = Arc::new(FileBackend::new(root.join("objects")).unwrap());
+        let chunks = Chunks::new(
+            root.join("cache"),
+            backend,
+            limits.hot_bytes,
+            limits.disk_bytes,
+        )
+        .unwrap();
+        let fs = Fs::new(Arc::new(chunks), limits.clone()).unwrap();
+        let mut state = crate::test_support::state(fs, &limits);
+        state.accounts.push(crate::Account {
+            username: "fuse".into(),
+            password: "unused".into(),
+            token: Some(TOKEN.into()),
+            s3_secret: None,
+            id: Identity::root(),
+        });
+        state.accounts.push(crate::Account {
+            username: "alice".into(),
+            password: "unused".into(),
+            token: Some(USER_TOKEN.into()),
+            s3_secret: None,
+            id: Identity {
+                uid: 1000,
+                gid: 1000,
+                groups: vec![],
+            },
+        });
+        let f = Fixture {
+            root,
+            state: Arc::new(state),
+            hot_started: Instant::now(),
+        };
+
+        fn authed_user<T>(message: T) -> Request<T> {
+            let mut request = Request::new(message);
+            request.metadata_mut().insert(
+                "authorization",
+                MetadataValue::try_from(format!("Bearer {USER_TOKEN}").as_str()).unwrap(),
+            );
+            request
+        }
+
+        runtime().block_on(async {
+            let svc = FuseService::new(f.state.clone());
+
+            // Create file via zero-JSON create_open and populate 10 bytes.
+            let created = svc
+                .create_open(authed_mount(
+                    pb::CreateOpenRequest {
+                        parent: 1,
+                        name: b"target.bin".to_vec(),
+                        mode: 0o644,
+                        flags: (libc::O_CREAT | libc::O_RDWR) as u32,
+                        uid: 0,
+                        gid: 0,
+                        mount: 11,
+                    },
+                    11,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(created.errno, 0, "{}", created.message);
+            let ino = created.stat.as_ref().unwrap().ino;
+            let rw_fh = created.fh;
+            {
+                let mut fs = f.state.fs.lock().unwrap();
+                fs.write(ino, 0, b"0123456789", &Identity::root(), Some(rw_fh))
+                    .unwrap();
+            }
+            let ro_fh = svc
+                .open(authed(pb::OpenRequest {
+                    ino,
+                    flags: libc::O_RDONLY as u32,
+                    writeback: false,
+                    mount: 0,
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .fh;
+            let wo_fh = svc
+                .open(authed(pb::OpenRequest {
+                    ino,
+                    flags: libc::O_WRONLY as u32,
+                    writeback: false,
+                    mount: 0,
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .fh;
+
+            // 1. Mode update (valid = 1) -> InodeAttrChanged.
+            let seq = f.state.coherence.current_seq();
+            let rep = svc
+                .set_attr(authed_mount(
+                    pb::SetAttrRequest {
+                        ino,
+                        fh: rw_fh,
+                        valid: 1,
+                        mode: 0o640,
+                        ..Default::default()
+                    },
+                    11,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(rep.errno, 0, "{}", rep.message);
+            let st = rep.stat.unwrap();
+            assert_eq!(st.mode & 0o7777, 0o640);
+            let evs = f.state.coherence.poll_events(0, seq).events;
+            assert!(evs.iter().any(|e| e.origin_mount_id == 11
+                && e.kind == CoherenceEventKind::InodeAttrChanged
+                && e.ino == ino
+                && e.new_gen == st.generation));
+
+            // 2. Ownership update (valid = 2 | 4) -> InodeAttrChanged.
+            let seq = f.state.coherence.current_seq();
+            let rep = svc
+                .set_attr(authed_mount(
+                    pb::SetAttrRequest {
+                        ino,
+                        fh: 0,
+                        valid: 2 | 4,
+                        uid: 1001,
+                        gid: 2002,
+                        ..Default::default()
+                    },
+                    11,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(rep.errno, 0, "{}", rep.message);
+            let st = rep.stat.unwrap();
+            assert_eq!((st.uid, st.gid), (1001, 2002));
+            let evs = f.state.coherence.poll_events(0, seq).events;
+            assert!(evs.iter().any(|e| e.kind == CoherenceEventKind::InodeAttrChanged
+                && e.ino == ino
+                && e.new_gen == st.generation));
+
+            // 3. Size extend (10 -> 32) and shrink (32 -> 4) -> InodeDataChanged.
+            let seq = f.state.coherence.current_seq();
+            let ext = svc
+                .set_attr(authed_mount(
+                    pb::SetAttrRequest {
+                        ino,
+                        fh: rw_fh,
+                        valid: 8,
+                        size: 32,
+                        ..Default::default()
+                    },
+                    11,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(ext.errno, 0, "{}", ext.message);
+            let ext_st = ext.stat.unwrap();
+            assert_eq!(ext_st.size, 32);
+            let evs = f.state.coherence.poll_events(0, seq).events;
+            assert!(evs.iter().any(|e| e.kind == CoherenceEventKind::InodeDataChanged
+                && e.ino == ino
+                && e.new_gen == ext_st.generation));
+
+            let seq = f.state.coherence.current_seq();
+            let shr = svc
+                .set_attr(authed_mount(
+                    pb::SetAttrRequest {
+                        ino,
+                        fh: rw_fh,
+                        valid: 8,
+                        size: 4,
+                        ..Default::default()
+                    },
+                    11,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(shr.errno, 0, "{}", shr.message);
+            assert_eq!(shr.stat.unwrap().size, 4);
+            assert_eq!(
+                f.state
+                    .fs
+                    .read()
+                    .unwrap()
+                    .read(ino, 0, 4, &Identity::root(), false)
+                    .unwrap(),
+                b"0123"
+            );
+            let evs = f.state.coherence.poll_events(0, seq).events;
+            assert!(evs
+                .iter()
+                .any(|e| e.kind == CoherenceEventKind::InodeDataChanged && e.ino == ino));
+
+            // 4. Explicit atime + mtime (valid = 16 | 32).
+            let ts = svc
+                .set_attr(authed(pb::SetAttrRequest {
+                    ino,
+                    fh: 0,
+                    valid: 16 | 32,
+                    atime_ns: 1_111_000_000,
+                    mtime_ns: 2_222_000_000,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(ts.errno, 0, "{}", ts.message);
+            let st = ts.stat.unwrap();
+            assert_eq!(st.atime_ns, 1_111_000_000);
+            assert_eq!(st.mtime_ns, 2_222_000_000);
+
+            // 5. Writeback mtime flush through an O_WRONLY handle succeeds.
+            let wo_ts = svc
+                .set_attr(authed(pb::SetAttrRequest {
+                    ino,
+                    fh: wo_fh,
+                    valid: 32,
+                    mtime_ns: 3_333_000_000,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(wo_ts.errno, 0, "{}", wo_ts.message);
+            assert_eq!(wo_ts.stat.unwrap().mtime_ns, 3_333_000_000);
+
+            // 6. Read-only handle cannot truncate (EBADF), and size stays 4.
+            let ro_trunc = svc
+                .set_attr(authed(pb::SetAttrRequest {
+                    ino,
+                    fh: ro_fh,
+                    valid: 8,
+                    size: 1,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(ro_trunc.errno, libc::EBADF, "{}", ro_trunc.message);
+            assert_eq!(f.state.fs.read().unwrap().stat(ino).unwrap().size, 4);
+
+            // 7. Inode/handle mismatch -> EBADF; invalid mask -> EINVAL; missing inode -> ENOENT.
+            let mismatch = svc
+                .set_attr(authed(pb::SetAttrRequest {
+                    ino: 1,
+                    fh: rw_fh,
+                    valid: 1,
+                    mode: 0o600,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(mismatch.errno, libc::EBADF, "{}", mismatch.message);
+
+            for bad_mask in [64u32, 128u32, 1 | 64] {
+                let bad = svc
+                    .set_attr(authed(pb::SetAttrRequest {
+                        ino,
+                        fh: 0,
+                        valid: bad_mask,
+                        ..Default::default()
+                    }))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(bad.errno, libc::EINVAL, "mask={bad_mask}: {}", bad.message);
+            }
+
+            let missing = svc
+                .set_attr(authed(pb::SetAttrRequest {
+                    ino: 999_999,
+                    fh: 0,
+                    valid: 1,
+                    mode: 0o600,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(missing.errno, libc::ENOENT, "{}", missing.message);
+
+            // 8. Non-owner non-root cannot chmod or combined size+chown (EPERM, no partial truncate).
+            let denied = svc
+                .set_attr(authed_user(pb::SetAttrRequest {
+                    ino,
+                    fh: 0,
+                    valid: 1 | 8,
+                    mode: 0o777,
+                    size: 0,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(denied.errno, libc::EPERM, "{}", denied.message);
+            assert_eq!(
+                f.state.fs.read().unwrap().stat(ino).unwrap().size,
+                4,
+                "failed validate_setattr must not truncate before rejecting"
+            );
+        });
+    }
+
+    #[test]
+    fn typed_set_attr_enforces_strict_claim_and_writeback_mtime_drain() {
+        let root =
+            std::env::temp_dir().join(format!("dtfs-fuse-grpc-sa-gate-{}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let limits = Limits::default();
+        let backend = Arc::new(FileBackend::new(root.join("objects")).unwrap());
+        let chunks = Chunks::new(
+            root.join("cache"),
+            backend,
+            limits.hot_bytes,
+            limits.disk_bytes,
+        )
+        .unwrap();
+        let fs = Fs::new(Arc::new(chunks), limits.clone()).unwrap();
+        let mut state = crate::test_support::state(fs, &limits);
+        state.raw_write_budget = Some(crate::Budget::new(1 << 20));
+        state.accounts.push(crate::Account {
+            username: "fuse".into(),
+            password: "unused".into(),
+            token: Some(TOKEN.into()),
+            s3_secret: None,
+            id: Identity::root(),
+        });
+        let f = Fixture {
+            root,
+            state: Arc::new(state),
+            hot_started: Instant::now(),
+        };
+
+        let root_id = Identity::root();
+        let (claim_dir, file_ino, fh) = {
+            let mut fs = f.state.fs.lock().unwrap();
+            let dir = fs
+                .create("/claimed", Kind::Dir, 0o755, &root_id, None)
+                .unwrap()
+                .ino;
+            let file = fs
+                .create("/claimed/f", Kind::File, 0o644, &root_id, None)
+                .unwrap()
+                .ino;
+            let fh = fs.open(file, libc::O_RDWR, &root_id).unwrap();
+            let mut claims = f.state.claims.lock().unwrap();
+            *claims = crate::claim::Registry::new(crate::claim::Enforcement::Strict);
+            claims.set_allow_root(true);
+            claims
+                .grant(&*fs, 0, 701, dir, crate::claim::EXCLUSIVE, Instant::now())
+                .unwrap();
+            (dir, file, fh)
+        };
+        assert_ne!(claim_dir, 0);
+
+        runtime().block_on(async {
+            let svc = FuseService::new(f.state.clone());
+
+            // Non-holder mount is rejected with EACCES by strict claim gate.
+            for bad_mount in [0u64, 702u64] {
+                let denied = svc
+                    .set_attr(authed_mount(
+                        pb::SetAttrRequest {
+                            ino: file_ino,
+                            fh: 0,
+                            valid: 1,
+                            mode: 0o600,
+                            ..Default::default()
+                        },
+                        bad_mount,
+                    ))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(denied.errno, libc::EACCES, "mount={bad_mount}");
+            }
+
+            // Holder mount 701 succeeds.
+            let ok = svc
+                .set_attr(authed_mount(
+                    pb::SetAttrRequest {
+                        ino: file_ino,
+                        fh,
+                        valid: 1,
+                        mode: 0o600,
+                        ..Default::default()
+                    },
+                    701,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(ok.errno, 0, "{}", ok.message);
+
+            // Force dirty-age admission to Busy (reset window first since earlier
+            // set_attr already observed the current generation as dirty).
+            {
+                let fs = f.state.fs.lock().unwrap();
+                f.state.admission.observe(0, 0, Instant::now());
+                f.state.admission.observe(
+                    fs.tree().generation,
+                    fs.durable_generation(),
+                    Instant::now() - Duration::from_secs(3600),
+                );
+            }
+
+            // Non-drain setattr (mode, or size+mtime) returns EBUSY.
+            let busy_mode = svc
+                .set_attr(authed_mount(
+                    pb::SetAttrRequest {
+                        ino: file_ino,
+                        fh,
+                        valid: 1,
+                        mode: 0o644,
+                        ..Default::default()
+                    },
+                    701,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(busy_mode.errno, libc::EBUSY, "{}", busy_mode.message);
+
+            let busy_size_mtime = svc
+                .set_attr(authed_mount(
+                    pb::SetAttrRequest {
+                        ino: file_ino,
+                        fh,
+                        valid: 8 | 32,
+                        size: 64,
+                        mtime_ns: 9_000_000_000,
+                        ..Default::default()
+                    },
+                    701,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(
+                busy_size_mtime.errno,
+                libc::EBUSY,
+                "{}",
+                busy_size_mtime.message
+            );
+
+            // Writeback mtime-only flush (valid = 32) bypasses dirty-age EBUSY
+            // when raw_write_budget is enabled, while still enforcing strict claims!
+            let drained = svc
+                .set_attr(authed_mount(
+                    pb::SetAttrRequest {
+                        ino: file_ino,
+                        fh,
+                        valid: 32,
+                        mtime_ns: 9_999_000_000,
+                        ..Default::default()
+                    },
+                    701,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(drained.errno, 0, "{}", drained.message);
+            assert_eq!(drained.stat.unwrap().mtime_ns, 9_999_000_000);
+
+            let claim_denied_drain = svc
+                .set_attr(authed_mount(
+                    pb::SetAttrRequest {
+                        ino: file_ino,
+                        fh: 0,
+                        valid: 32,
+                        mtime_ns: 10_000_000_000,
+                        ..Default::default()
+                    },
+                    702,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(
+                claim_denied_drain.errno,
+                libc::EACCES,
+                "{}",
+                claim_denied_drain.message
+            );
+        });
+    }
+
+    #[test]
+    fn zero_json_create_open_unlink_rename_enforce_child_and_parent_claims() {
+        use dtfs_core::direct::CoherenceEventKind;
+
+        let f = fixture(true);
+        let root_id = Identity::root();
+        let (parent_dir, claimed_sub) = {
+            let mut fs = f.state.fs.lock().unwrap();
+            let parent = fs
+                .create("/parent", Kind::Dir, 0o755, &root_id, None)
+                .unwrap()
+                .ino;
+            let sub = fs
+                .create("/parent/claimed_sub", Kind::Dir, 0o755, &root_id, None)
+                .unwrap()
+                .ino;
+            let mut claims = f.state.claims.lock().unwrap();
+            *claims = crate::claim::Registry::new(crate::claim::Enforcement::Strict);
+            claims.set_allow_root(true);
+            claims
+                .grant(&*fs, 0, 801, sub, crate::claim::EXCLUSIVE, Instant::now())
+                .unwrap();
+            (parent, sub)
+        };
+
+        runtime().block_on(async {
+            let svc = FuseService::new(f.state.clone());
+
+            // Unclaimed caller attempting rmdir or rename on `/parent/claimed_sub`
+            // (whose parent `/parent` is NOT claimed!) MUST be blocked via child target ino!
+            let rmdir_denied = svc
+                .unlink(authed_mount(
+                    pb::UnlinkRequest {
+                        parent: parent_dir,
+                        name: b"claimed_sub".to_vec(),
+                        directory: true,
+                    },
+                    802,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(rmdir_denied.errno, libc::EACCES, "{}", rmdir_denied.message);
+
+            let rename_denied = svc
+                .rename(authed_mount(
+                    pb::RenameRequest {
+                        old_parent: parent_dir,
+                        old_name: b"claimed_sub".to_vec(),
+                        new_parent: parent_dir,
+                        new_name: b"moved_sub".to_vec(),
+                        flags: 0,
+                    },
+                    802,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(
+                rename_denied.errno,
+                libc::EACCES,
+                "{}",
+                rename_denied.message
+            );
+
+            // Holder (mount 801) creates, closes, unlinks file, and rmdirs claimed_sub.
+            let seq = f.state.coherence.current_seq();
+            let created = svc
+                .create_open(authed_mount(
+                    pb::CreateOpenRequest {
+                        parent: claimed_sub,
+                        name: b"zero.txt".to_vec(),
+                        mode: 0o644,
+                        flags: (libc::O_CREAT | libc::O_RDWR) as u32,
+                        uid: 0,
+                        gid: 0,
+                        mount: 801,
+                    },
+                    801,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(created.errno, 0, "{}", created.message);
+            assert!(created.created);
+            let file_ino = created.stat.unwrap().ino;
+            assert!(f.state.grpc_handles.lock().unwrap().contains_key(&created.fh));
+
+            let closed = svc
+                .close(authed(pb::CloseRequest { fh: created.fh }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(closed.errno, 0, "{}", closed.message);
+            assert!(!f.state.grpc_handles.lock().unwrap().contains_key(&created.fh));
+
+            let unlinked = svc
+                .unlink(authed_mount(
+                    pb::UnlinkRequest {
+                        parent: claimed_sub,
+                        name: b"zero.txt".to_vec(),
+                        directory: false,
+                    },
+                    801,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(unlinked.errno, 0, "{}", unlinked.message);
+
+            let rmdir_ok = svc
+                .unlink(authed_mount(
+                    pb::UnlinkRequest {
+                        parent: parent_dir,
+                        name: b"claimed_sub".to_vec(),
+                        directory: true,
+                    },
+                    801,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(rmdir_ok.errno, 0, "{}", rmdir_ok.message);
+
+            let evs = f.state.coherence.poll_events(0, seq).events;
+            assert!(evs.iter().any(|e| e.origin_mount_id == 801
+                && e.kind == CoherenceEventKind::EntryChanged
+                && e.ino == file_ino
+                && e.replaced_ino.is_none()
+                && e.name.as_deref() == Some("zero.txt")));
+            assert!(evs.iter().any(|e| e.origin_mount_id == 801
+                && e.kind == CoherenceEventKind::EntryChanged
+                && e.ino == file_ino
+                && e.replaced_ino == Some(file_ino)
+                && e.name.as_deref() == Some("zero.txt")));
+            assert!(evs.iter().any(|e| e.origin_mount_id == 801
+                && e.kind == CoherenceEventKind::EntryChanged
+                && e.ino == claimed_sub
+                && e.replaced_ino == Some(claimed_sub)
+                && e.name.as_deref() == Some("claimed_sub")));
+        });
+    }
+
+    #[test]
+    fn wave3_direct_ops_created_flag_batch_set_owner_and_xattr_hint() {
+        let f = fixture(true);
+        let sgid_dir = {
+            let mut fs = f.state.fs.lock().unwrap();
+            let st = fs
+                .create("/sgid_batch", Kind::Dir, 0o2775, &Identity::root(), None)
+                .unwrap();
+            fs.setattr(
+                st.ino,
+                Some(0o2775),
+                Some(0),
+                Some(4444),
+                None,
+                None,
+                &Identity::root(),
+            )
+            .unwrap();
+            st.ino
+        };
+
+        fn with_uid_gid<T>(mut req: Request<T>, uid: u32, gid: u32) -> Request<T> {
+            req.metadata_mut().insert(
+                "x-dtfs-uid",
+                MetadataValue::try_from(uid.to_string().as_str()).unwrap(),
+            );
+            req.metadata_mut().insert(
+                "x-dtfs-gid",
+                MetadataValue::try_from(gid.to_string().as_str()).unwrap(),
+            );
+            req
+        }
+
+        runtime().block_on(async {
+            let svc = FuseService::new(f.state.clone());
+
+            // 1. Unary CreateOpen: created == true on fresh file, created == false on existing,
+            //    and pb::Stat.xattr_hint == 1 when no xattrs exist.
+            let c1 = svc
+                .create_open(authed(pb::CreateOpenRequest {
+                    parent: 1,
+                    name: b"direct.txt".to_vec(),
+                    mode: 0o644,
+                    flags: (libc::O_CREAT | libc::O_RDWR) as u32,
+                    uid: 1001,
+                    gid: 2001,
+                    mount: 91,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(c1.errno, 0, "{}", c1.message);
+            assert!(c1.created, "fresh unary create_open must report created=true");
+            let st1 = c1.stat.unwrap();
+            assert_eq!((st1.uid, st1.gid), (1001, 2001));
+            assert_eq!(st1.xattr_hint, 1, "fresh file with no xattrs must report xattr_hint=1");
+            assert!(f.state.grpc_handles.lock().unwrap().contains_key(&c1.fh));
+
+            let c2 = svc
+                .create_open(authed(pb::CreateOpenRequest {
+                    parent: 1,
+                    name: b"direct.txt".to_vec(),
+                    mode: 0o644,
+                    flags: (libc::O_CREAT | libc::O_RDWR) as u32,
+                    uid: 1001,
+                    gid: 2001,
+                    mount: 91,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(c2.errno, 0, "{}", c2.message);
+            assert!(!c2.created, "re-opening existing file must report created=false");
+            assert_eq!(c2.stat.as_ref().unwrap().ino, st1.ino);
+            assert_eq!(c2.stat.as_ref().unwrap().xattr_hint, 1);
+
+            // 2. xattr_hint transitions: 1 -> 2 after set_xattr -> 1 after remove_xattr,
+            //    visible via stat, lookup, and inline read_rpc get_xattr/list_xattr.
+            let sx = svc
+                .set_xattr(authed(pb::XattrSetRequest {
+                    ino: st1.ino,
+                    name: b"user.wave3".to_vec(),
+                    value: b"ok".to_vec(),
+                    flags: 0,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(sx.errno, 0, "{}", sx.message);
+
+            let stat_after_set = svc
+                .stat(authed(pb::StatRequest {
+                    ino: st1.ino,
+                    follow: false,
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .stat
+                .unwrap();
+            assert_eq!(stat_after_set.xattr_hint, 2);
+
+            let lookup_after_set = svc
+                .lookup(authed(pb::LookupRequest {
+                    parent: 1,
+                    name: b"direct.txt".to_vec(),
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .stat
+                .unwrap();
+            assert_eq!(lookup_after_set.xattr_hint, 2);
+
+            let gx = svc
+                .get_xattr(authed(pb::XattrRequest {
+                    ino: st1.ino,
+                    name: b"user.wave3".to_vec(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(gx.errno, 0);
+            assert_eq!(gx.value, b"ok");
+
+            let lx = svc
+                .list_xattr(authed(pb::XattrRequest {
+                    ino: st1.ino,
+                    name: Vec::new(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(lx.errno, 0);
+            assert_eq!(lx.names, vec![b"user.wave3".to_vec()]);
+
+            let rx = svc
+                .remove_xattr(authed(pb::XattrRequest {
+                    ino: st1.ino,
+                    name: b"user.wave3".to_vec(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(rx.errno, 0, "{}", rx.message);
+
+            let stat_after_rm = svc
+                .stat(authed(pb::StatRequest {
+                    ino: st1.ino,
+                    follow: false,
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .stat
+                .unwrap();
+            assert_eq!(stat_after_rm.xattr_hint, 1);
+
+            // 3. MetadataBatch: CreateOpen (created=true then created=false),
+            //    Symlink & Mknod with set_owner=true (per-item owner overrides headers)
+            //    and set_owner=false (falls back to caller headers), including SGID dir!
+            let batch = svc
+                .metadata_batch(with_uid_gid(
+                    authed(pb::MetadataBatchRequest {
+                        ops: vec![
+                            pb::MetadataOp {
+                                op: Some(pb::metadata_op::Op::CreateOpen(pb::CreateOpenRequest {
+                                    parent: 1,
+                                    name: b"b_file.txt".to_vec(),
+                                    mode: 0o640,
+                                    flags: (libc::O_CREAT | libc::O_RDWR) as u32,
+                                    uid: 1111,
+                                    gid: 2111,
+                                    mount: 92,
+                                })),
+                            },
+                            pb::MetadataOp {
+                                op: Some(pb::metadata_op::Op::CreateOpen(pb::CreateOpenRequest {
+                                    parent: 1,
+                                    name: b"b_file.txt".to_vec(),
+                                    mode: 0o640,
+                                    flags: (libc::O_CREAT | libc::O_RDWR) as u32,
+                                    uid: 1111,
+                                    gid: 2111,
+                                    mount: 92,
+                                })),
+                            },
+                            pb::MetadataOp {
+                                op: Some(pb::metadata_op::Op::Symlink(pb::SymlinkRequest {
+                                    parent: 1,
+                                    name: b"b_sym_explicit".to_vec(),
+                                    target: b"/dest".to_vec(),
+                                    uid: 1200,
+                                    gid: 2200,
+                                    set_owner: true,
+                                })),
+                            },
+                            pb::MetadataOp {
+                                op: Some(pb::metadata_op::Op::Mknod(pb::MknodRequest {
+                                    parent: 1,
+                                    name: b"b_fifo_explicit".to_vec(),
+                                    mode: libc::S_IFIFO | 0o600,
+                                    rdev: 0,
+                                    uid: 1300,
+                                    gid: 2300,
+                                    set_owner: true,
+                                })),
+                            },
+                            pb::MetadataOp {
+                                op: Some(pb::metadata_op::Op::Symlink(pb::SymlinkRequest {
+                                    parent: 1,
+                                    name: b"b_sym_hdr".to_vec(),
+                                    target: b"/dest2".to_vec(),
+                                    uid: 9999,
+                                    gid: 9999,
+                                    set_owner: false,
+                                })),
+                            },
+                            pb::MetadataOp {
+                                op: Some(pb::metadata_op::Op::Mknod(pb::MknodRequest {
+                                    parent: sgid_dir,
+                                    name: b"b_fifo_sgid".to_vec(),
+                                    mode: libc::S_IFIFO | 0o600,
+                                    rdev: 0,
+                                    uid: 1400,
+                                    gid: 2400,
+                                    set_owner: true,
+                                })),
+                            },
+                        ],
+                    }),
+                    1500,
+                    2500,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(batch.errno, 0, "{}", batch.message);
+            assert_eq!(batch.results.len(), 6);
+            for (idx, item) in batch.results.iter().enumerate() {
+                assert_eq!(item.errno, 0, "batch item {idx}: {}", item.message);
+            }
+            assert!(batch.results[0].created, "batch fresh create_open must report created=true");
+            assert!(!batch.results[1].created, "batch existing create_open must report created=false");
+            assert_eq!(batch.results[0].stat.as_ref().unwrap().xattr_hint, 1);
+
+            let sym_exp = batch.results[2].stat.as_ref().unwrap();
+            assert_eq!((sym_exp.uid, sym_exp.gid), (1200, 2200));
+            assert_eq!(sym_exp.xattr_hint, 1);
+
+            let fifo_exp = batch.results[3].stat.as_ref().unwrap();
+            assert_eq!((fifo_exp.uid, fifo_exp.gid), (1300, 2300));
+
+            let sym_hdr = batch.results[4].stat.as_ref().unwrap();
+            assert_eq!((sym_hdr.uid, sym_hdr.gid), (1500, 2500), "set_owner=false must fall back to headers");
+
+            let fifo_sgid = batch.results[5].stat.as_ref().unwrap();
+            assert_eq!((fifo_sgid.uid, fifo_sgid.gid), (1400, 4444), "SGID parent must override gid");
+
+            // Inline read_rpc readlink + access check.
+            let rl = svc
+                .readlink(authed(pb::ReadlinkRequest { ino: sym_exp.ino }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(rl.errno, 0);
+            assert_eq!(rl.target, b"/dest");
+            let acc = svc
+                .access(authed(pb::AccessRequest {
+                    ino: st1.ino,
+                    mask: 4,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(acc.errno, 0);
+        });
+    }
+
+    #[test]
+    fn wave3_list_cookie_empty_dir_does_not_dirty_tree_and_populates_xattr_hint() {
+        let f = fixture(true);
+        let (empty_dir, pop_dir, plain_ino, xattr_ino) = {
+            let mut fs = f.state.fs.lock().unwrap();
+            let root = Identity::root();
+            let empty_dir = fs.create("/empty_lc", Kind::Dir, 0o755, &root, None).unwrap().ino;
+            let pop_dir = fs.create("/pop_lc", Kind::Dir, 0o755, &root, None).unwrap().ino;
+            let plain_ino = fs
+                .create("/pop_lc/plain.txt", Kind::File, 0o644, &root, None)
+                .unwrap()
+                .ino;
+            let xattr_ino = fs
+                .create("/pop_lc/tagged.txt", Kind::File, 0o644, &root, None)
+                .unwrap()
+                .ino;
+            fs.set_xattr(xattr_ino, "user.k", Some(b"v".to_vec()), 0, &root)
+                .unwrap();
+            (empty_dir, pop_dir, plain_ino, xattr_ino)
+        };
+
+        runtime().block_on(async {
+            let svc = FuseService::new(f.state.clone());
+
+            // 1. list_cookie on an empty dir MUST NOT bump tree_generation or materialize dir_cookies.
+            let gen_before = f.state.fs.read().unwrap().tree_generation();
+            let rep = svc
+                .list_cookie(authed(pb::ListCookieRequest {
+                    ino: empty_dir,
+                    cookie: 0,
+                    limit: 64,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(rep.errno, 0, "{}", rep.message);
+            assert!(rep.eof);
+            assert!(rep.entries.is_empty());
+            {
+                let fs = f.state.fs.read().unwrap();
+                assert_eq!(
+                    fs.tree_generation(),
+                    gen_before,
+                    "list_cookie on empty dir must not mutate tree_generation"
+                );
+                assert!(
+                    !fs.cookie_index_ready(empty_dir).unwrap(),
+                    "list_cookie on empty dir must not allocate dir_cookies"
+                );
+            }
+
+            // 2. list_cookie on a populated dir returns accurate xattr_hint (1 vs 2)
+            //    and subsequent reads do NOT bump tree_generation.
+            let rep_pop = svc
+                .list_cookie(authed(pb::ListCookieRequest {
+                    ino: pop_dir,
+                    cookie: 0,
+                    limit: 64,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(rep_pop.errno, 0, "{}", rep_pop.message);
+            assert!(rep_pop.eof);
+            assert_eq!(rep_pop.entries.len(), 2);
+            let mut hints = std::collections::BTreeMap::new();
+            for entry in &rep_pop.entries {
+                let st = entry.stat.as_ref().unwrap();
+                hints.insert(st.ino, st.xattr_hint);
+            }
+            assert_eq!(hints.get(&plain_ino), Some(&1));
+            assert_eq!(hints.get(&xattr_ino), Some(&2));
+
+            let gen_after_first = f.state.fs.read().unwrap().tree_generation();
+            let rep_pop2 = svc
+                .list_cookie(authed(pb::ListCookieRequest {
+                    ino: pop_dir,
+                    cookie: 0,
+                    limit: 64,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(rep_pop2.errno, 0);
+            assert_eq!(rep_pop2.entries.len(), 2);
+            assert_eq!(
+                f.state.fs.read().unwrap().tree_generation(),
+                gen_after_first,
+                "already-indexed list_cookie must stay read-only"
+            );
+        });
+    }
+
+    #[test]
+    fn wave4_list_cookie_single_page_zero_fs_lock_and_multipage_pagination() {
+        let f = fixture(true);
+        let (single_dir, multi_dir) = {
+            let mut fs = f.state.fs.lock().unwrap();
+            let root = Identity::root();
+            let single_dir = fs
+                .create("/single_w4", Kind::Dir, 0o755, &root, None)
+                .unwrap()
+                .ino;
+            for i in 0..10 {
+                fs.create(
+                    &format!("/single_w4/f{i:02}"),
+                    Kind::File,
+                    0o644,
+                    &root,
+                    None,
+                )
+                .unwrap();
+            }
+            let multi_dir = fs
+                .create("/multi_w4", Kind::Dir, 0o755, &root, None)
+                .unwrap()
+                .ino;
+            for i in 0..20 {
+                fs.create(
+                    &format!("/multi_w4/m{i:02}"),
+                    Kind::File,
+                    0o644,
+                    &root,
+                    None,
+                )
+                .unwrap();
+            }
+            (single_dir, multi_dir)
+        };
+
+        let gen_before = f.state.fs.read().unwrap().tree_generation();
+        runtime().block_on(async {
+            let svc = FuseService::new(f.state.clone());
+
+            // 1. Hold an active shared `fs.read()` guard! If `list_cookie` attempted
+            //    to acquire exclusive `fs.lock()` / `ensure_cookie_index()`, this
+            //    call would deadlock immediately.
+            let read_guard = f.state.fs.read().unwrap();
+            let rep = tokio::time::timeout(
+                Duration::from_secs(5),
+                svc.list_cookie(authed(pb::ListCookieRequest {
+                    ino: single_dir,
+                    cookie: 0,
+                    limit: 64,
+                })),
+            )
+            .await
+            .expect("single-page unindexed list_cookie must never wait for fs.lock()")
+            .unwrap()
+            .into_inner();
+            assert_eq!(rep.errno, 0, "{}", rep.message);
+            assert!(rep.eof);
+            assert_eq!(rep.entries.len(), 10);
+            let names: Vec<&str> = rep.entries.iter().map(|e| e.name.as_str()).collect();
+            let expected: Vec<String> = (0..10).map(|i| format!("f{i:02}")).collect();
+            let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+            assert_eq!(names, expected_refs);
+            let cookies: Vec<u64> = rep.entries.iter().map(|e| e.cookie).collect();
+            assert_eq!(cookies, (1..=10).collect::<Vec<u64>>());
+            assert!(
+                !read_guard.cookie_index_ready(single_dir).unwrap(),
+                "single-page list_cookie must not allocate dir_cookies"
+            );
+            assert_eq!(
+                read_guard.tree_generation(),
+                gen_before,
+                "single-page list_cookie must not bump tree_generation"
+            );
+            drop(read_guard);
+
+            // 2. Multi-page unindexed dir (`children.len() == 20 >= limit + 1 == 9`)
+            //    materializes `dir_cookies` and paginates seamlessly across pages.
+            let mut seen = Vec::new();
+            let mut cookie = 0u64;
+            let mut pages = 0usize;
+            loop {
+                pages += 1;
+                let page = svc
+                    .list_cookie(authed(pb::ListCookieRequest {
+                        ino: multi_dir,
+                        cookie,
+                        limit: 8,
+                    }))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(page.errno, 0, "{}", page.message);
+                for entry in &page.entries {
+                    assert!(entry.cookie > cookie);
+                    cookie = entry.cookie;
+                    seen.push(entry.name.clone());
+                }
+                if page.eof {
+                    break;
+                }
+            }
+            assert_eq!(pages, 3);
+            let expected_multi: Vec<String> = (0..20).map(|i| format!("m{i:02}")).collect();
+            assert_eq!(seen, expected_multi);
+            assert!(f.state.fs.read().unwrap().cookie_index_ready(multi_dir).unwrap());
         });
     }
 }

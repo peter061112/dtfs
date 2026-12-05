@@ -183,8 +183,32 @@ fn set_record(out: &mut [u8], index: usize, errno: u32, length: usize) {
     out[at + 4..at + 8].copy_from_slice(&(length as u32).to_be_bytes());
 }
 
+#[allow(dead_code)]
 pub fn read(state: &State, body: &[u8], id: &Identity, deadline: Instant) -> Result<Vec<u8>> {
+    read_for_mount(state, body, id, 0, deadline)
+}
+
+pub fn read_for_mount(
+    state: &State,
+    body: &[u8],
+    id: &Identity,
+    mount: u64,
+    deadline: Instant,
+) -> Result<Vec<u8>> {
     let items = parse_read(body)?;
+    if state.coherence.active_single_writers() > 0 {
+        let mut seen = std::collections::BTreeSet::new();
+        for item in &items {
+            if item.ino != 0 && seen.insert(item.ino) {
+                state.coherence.ensure_coherent_access_blocking(
+                    &state.fs,
+                    mount,
+                    item.ino,
+                    &state.sync_recall_gate,
+                )?;
+            }
+        }
+    }
     Ok(execute_read(state, &items, id, deadline))
 }
 
@@ -197,6 +221,19 @@ pub fn write(
     deadline: Instant,
 ) -> Result<Vec<u8>> {
     let items = parse_write(body)?;
+    if state.coherence.active_single_writers() > 0 {
+        let mut seen = std::collections::BTreeSet::new();
+        for item in &items {
+            if item.item.ino != 0 && seen.insert(item.item.ino) {
+                state.coherence.ensure_coherent_access_blocking(
+                    &state.fs,
+                    mount,
+                    item.item.ino,
+                    &state.sync_recall_gate,
+                )?;
+            }
+        }
+    }
     Ok(execute_write(state, &items, mtime, id, mount, deadline))
 }
 
@@ -324,6 +361,13 @@ pub(crate) fn write_single(
         size: body.len(),
     };
     let written = pipeline_write(state, item, body, mtime, id, mount)?;
+    let new_gen = state
+        .fs
+        .read()
+        .ok()
+        .and_then(|fs| fs.inode(ino).ok().map(|n| n.generation))
+        .unwrap_or(0);
+    state.coherence.emit_data_changed(mount, ino, new_gen);
     Ok((written as u64).to_be_bytes().to_vec())
 }
 
@@ -339,6 +383,7 @@ fn execute_write(
         .native_write_requests
         .fetch_add(items.len() as u64, Ordering::Relaxed);
     let mut out = vec![0u8; items.len() * REPLY_BYTES];
+    let mut changed_inodes = std::collections::BTreeSet::new();
     for (slot, item) in items.iter().enumerate() {
         if Instant::now() >= deadline {
             for rest in slot..items.len() {
@@ -356,6 +401,9 @@ fn execute_write(
                     .rpc_write_bytes
                     .fetch_add(written as u64, Ordering::Relaxed);
                 state.rpc_writes.fetch_add(1, Ordering::Relaxed);
+                if item.item.ino != 0 {
+                    changed_inodes.insert(item.item.ino);
+                }
             }
             Ok(_) => set_record(&mut out, slot, libc::EIO as u32, 0),
             Err(error) => {
@@ -364,6 +412,22 @@ fn execute_write(
                 }
                 set_record(&mut out, slot, wire_errno(&error), 0);
             }
+        }
+    }
+    if !changed_inodes.is_empty() {
+        let gens: Vec<(u64, u64)> = state
+            .fs
+            .read()
+            .ok()
+            .map(|fs| {
+                changed_inodes
+                    .iter()
+                    .map(|&ino| (ino, fs.inode(ino).map(|n| n.generation).unwrap_or(0)))
+                    .collect()
+            })
+            .unwrap_or_else(|| changed_inodes.into_iter().map(|ino| (ino, 0)).collect());
+        for (ino, new_gen) in gens {
+            state.coherence.emit_data_changed(mount, ino, new_gen);
         }
     }
     out
@@ -753,5 +817,108 @@ mod tests {
 
     fn deadline() -> Instant {
         Instant::now() + Duration::from_secs(10)
+    }
+
+    #[test]
+    fn s_p0_6_batch_write_emits_data_changed_and_recalls_single_writer() {
+        let mut fixture = fixture();
+        fixture.state.coherence = Arc::new(crate::coherence::CoherenceHub::with_timeouts(
+            Duration::from_millis(30),
+            Duration::from_secs(60),
+        ));
+        let root = Identity::root();
+
+        // 1. write_single emits InodeDataChanged coherence event.
+        let seq0 = fixture.state.coherence.current_seq();
+        write_single(
+            &fixture.state,
+            fixture.target,
+            0,
+            0,
+            b"hi",
+            dtfs_core::model::WriteMtime::Now,
+            &root,
+            10,
+        )
+        .unwrap();
+        let evs = fixture.state.coherence.poll_events(99, seq0);
+        assert!(
+            evs.events.iter().any(|e| {
+                e.kind == dtfs_core::direct::CoherenceEventKind::InodeDataChanged
+                    && e.ino == fixture.target
+            }),
+            "write_single must emit InodeDataChanged"
+        );
+
+        // 2. Grant SingleWriter lease to mount 10; WRITE_BATCH from mount 20 recalls it AND emits DataChanged.
+        fixture
+            .state
+            .coherence
+            .register_or_renew_lease(
+                &fixture.state.fs,
+                &dtfs_core::direct::CoherenceLeaseRequest {
+                    mount_id: 10,
+                    root_ino: 1,
+                    client_kind: dtfs_core::direct::CoherenceClientKind::Fuse,
+                    wants_single_writer: true,
+                    lease_ttl_secs: 60,
+                    release: false,
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(fixture.state.coherence.active_single_writers(), 1);
+        let seq1 = fixture.state.coherence.current_seq();
+        let wframe = write_frame(&[(fixture.target, 0, 0, b"xy")]);
+        let wreply = write(
+            &fixture.state,
+            &wframe,
+            dtfs_core::model::WriteMtime::Now,
+            &root,
+            20,
+            deadline(),
+        )
+        .unwrap();
+        assert_eq!(records(&wreply), vec![(0, 2)]);
+        assert_eq!(
+            fixture.state.coherence.active_single_writers(),
+            0,
+            "WRITE_BATCH from another mount must recall SingleWriter lease"
+        );
+        let evs2 = fixture.state.coherence.poll_events(99, seq1);
+        assert!(evs2.events.iter().any(|e| {
+            e.kind == dtfs_core::direct::CoherenceEventKind::InodeDataChanged
+                && e.ino == fixture.target
+        }));
+
+        // 3. Fresh hub for READ_BATCH recall: grant SingleWriter lease to mount 30; READ_BATCH from mount 40 recalls it.
+        fixture.state.coherence = Arc::new(crate::coherence::CoherenceHub::with_timeouts(
+            Duration::from_millis(30),
+            Duration::from_secs(60),
+        ));
+        fixture
+            .state
+            .coherence
+            .register_or_renew_lease(
+                &fixture.state.fs,
+                &dtfs_core::direct::CoherenceLeaseRequest {
+                    mount_id: 30,
+                    root_ino: 1,
+                    client_kind: dtfs_core::direct::CoherenceClientKind::Fuse,
+                    wants_single_writer: true,
+                    lease_ttl_secs: 60,
+                    release: false,
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(fixture.state.coherence.active_single_writers(), 1);
+        let rframe = read_frame(&[(fixture.target, 0, 0, 2)]);
+        let _rreply = read_for_mount(&fixture.state, &rframe, &root, 40, deadline()).unwrap();
+        assert_eq!(
+            fixture.state.coherence.active_single_writers(),
+            0,
+            "READ_BATCH from another mount must recall SingleWriter lease"
+        );
     }
 }

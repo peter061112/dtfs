@@ -15,9 +15,13 @@ use std::{
 };
 const USAGE: &str = "DTFS\n\
   dtfs mount MOUNTPOINT [--root /] [--driver fuse|kernel] [--max-entries N] [--allow-other true|false]\n\
+      [--fuse-engine auto|v2|legacy] [--direct-bos true|false] [--data-plane auto|embedded|clientd|legacy] [--clientd-addr IP:PORT]\n\
+      [--cache-dir PATH] [--ram-write-bytes N] [--ram-read-bytes N] [--disk-cache-bytes N] [--pack-target-bytes N] [--flush-interval-ms N] [--flush-dirty-bytes N]\n\
+      [--bos-max-concurrency N] [--bos-access-key-env VAR] [--bos-secret-key-env VAR] [--fuse-workers N] [--fuse-max-background N] [--fuse-writeback true|false]\n\
+      [--fuse-splice auto|on|off|true|false] [--fuse-passthrough auto|on|off|true|false] [--fuse-io-uring auto|on|off|true|false] [--fuse-request-timeout N] [--metrics-listen IP:PORT] [--coherence-endpoint URL|off] [--coherence-lease-ttl-secs N] [--read-only true|false]\n\
       [--cache-profile compat|isolated-cache|isolated-writeback] [--metadata-ttl-ms N] [--rpc-endpoint HOST:PORT] [--rpc-concurrency N] [--data-transport raw-http|raw-batch-http|raw-rw-batch-http|peer-http|peer-write-http|peer-batch-http|peer-write-batch-http|peer-write-rw-batch-http|peer-page-write-rw-batch-http]\n\
       [--peer-page-reads true|false] [--peer-page-pack-coalescing true|false] [--writeback-max-background N] [--writeback-queue-bytes N]\n\
-  dtfs unmount MOUNTPOINT\n\
+  dtfs unmount MOUNTPOINT [--lazy [true|false]]\n\
   dtfs stat PATH | ls PATH | mkdir PATH | rm PATH | rmdir PATH\n\
   dtfs df [PATH] [--store true|false] [--stats-file FILE] [--kernel-server IPv4:port --token-file FILE]\n\
   dtfs du PATH [--refresh true|false] [--wait-ms N] [--walk true|false] [--kernel-server IPv4:port --token-file FILE]\n\
@@ -70,6 +74,7 @@ impl Args {
                     "endpoint",
                     "server",
                     "kernel-server",
+                    "kernel-data-server",
                     "rpc-slots",
                     "read-only",
                     "allow-other",
@@ -96,6 +101,7 @@ impl Args {
                     "dirty-age-ms",
                     "meta-batch",
                     "report-fstype",
+                    "statfs-usage",
                     "fsync",
                     "rpc-endpoint",
                     "rpc-concurrency",
@@ -133,6 +139,32 @@ impl Args {
                     "walk",
                     "store",
                     "stats-file",
+                    "fuse-engine",
+                    "direct-bos",
+                    "data-plane",
+                    "clientd-addr",
+                    "cache-dir",
+                    "ram-write-bytes",
+                    "ram-read-bytes",
+                    "disk-cache-bytes",
+                    "pack-target-bytes",
+                    "flush-interval-ms",
+                    "flush-dirty-bytes",
+                    "bos-max-concurrency",
+                    "bos-pool-idle-per-host",
+                    "bos-access-key-env",
+                    "bos-secret-key-env",
+                    "fuse-workers",
+                    "fuse-max-background",
+                    "fuse-writeback",
+                    "fuse-splice",
+                    "fuse-passthrough",
+                    "fuse-io-uring",
+                    "fuse-request-timeout",
+                    "metrics-listen",
+                    "coherence-endpoint",
+                    "coherence-lease-ttl-secs",
+                    "lazy",
                 ]
                 .contains(&key)
                 {
@@ -149,6 +181,14 @@ impl Args {
                         None => "true".to_owned(),
                         Some(next) if next.starts_with("--") => "true".to_owned(),
                         Some(_) => args.next().unwrap_or_else(|| "true".to_owned()),
+                    }
+                } else if key == "lazy" {
+                    // `dtfs unmount --lazy /mnt` must not consume the positional
+                    // mountpoint as the value of `--lazy`; accept explicit
+                    // `true`/`false` or bare `--lazy` (= true).
+                    match args.peek().map(String::as_str) {
+                        Some("true" | "false") => args.next().unwrap_or_else(|| "true".to_owned()),
+                        _ => "true".to_owned(),
                     }
                 } else {
                     args.next().ok_or_else(|| {
@@ -227,9 +267,34 @@ fn kernel_root_ino(
     }
     Ok(root_ino)
 }
+#[cfg(feature = "fuse")]
+fn default_snap_admin_socket(mountpoint: &Path) -> std::path::PathBuf {
+    dtfs_fuse::default_snap_admin_socket(mountpoint)
+}
+
+#[cfg(not(feature = "fuse"))]
+fn default_snap_admin_socket(mountpoint: &Path) -> std::path::PathBuf {
+    let canonical = std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf());
+    let digest = hex::encode(Sha256::digest(canonical.as_os_str().as_encoded_bytes()));
+    std::path::PathBuf::from(format!("/run/dtfs/snap-{}.sock", &digest[..16]))
+}
+
+#[cfg(feature = "fuse")]
+fn default_contract_path(mountpoint: &Path) -> std::path::PathBuf {
+    dtfs_fuse::default_contract_path(mountpoint)
+}
+
+#[cfg(not(feature = "fuse"))]
+fn default_contract_path(mountpoint: &Path) -> std::path::PathBuf {
+    let canonical = std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf());
+    let digest = hex::encode(Sha256::digest(canonical.as_os_str().as_encoded_bytes()));
+    std::path::PathBuf::from(format!("/run/dtfs/contract-{}.json", &digest[..16]))
+}
+
 /// Mount-time prefetch flags (2026-11-16). Defaults are the documented
 /// client budgets; every flag maps 1:1 onto `MountPrefetchOptions`, whose
 /// `validate` enforces the range limits (meta TTL <= 2 s, etc.).
+#[cfg(feature = "fuse")]
 fn fuse_prefetch_options(args: &Args) -> Result<dtfs_fuse::MountPrefetchOptions> {
     let enabled = match args.opt("prefetch", "true").as_str() {
         "true" => true,
@@ -250,6 +315,7 @@ fn fuse_prefetch_options(args: &Args) -> Result<dtfs_fuse::MountPrefetchOptions>
     Ok(options)
 }
 
+#[cfg(feature = "fuse")]
 fn fuse_cache_profile(args: &Args) -> Result<dtfs_fuse::CacheProfile> {
     match args.opt("cache-profile", "compat").as_str() {
         "compat" => {
@@ -308,6 +374,7 @@ fn fuse_cache_profile(args: &Args) -> Result<dtfs_fuse::CacheProfile> {
 /// Per-mount nonzero identity for the exclusive-claim wire, in the same style
 /// as the native mount_id. `/dev/urandom` is preferred; the fallback mixes
 /// wall clock and pid, and the low bit is always set.
+#[cfg(feature = "fuse")]
 fn mount_claim_id() -> u64 {
     let mut bytes = [0u8; 8];
     if let Ok(mut random) = File::open("/dev/urandom") {
@@ -328,6 +395,7 @@ fn mount_claim_id() -> u64 {
 
 /// `--exclusive true` is only meaningful for an exclusive-writeback FUSE
 /// mount; the returned identity is sent with claim, renewal and release.
+#[cfg(feature = "fuse")]
 fn fuse_claim_mount(profile: dtfs_fuse::CacheProfile, exclusive: bool) -> Result<Option<u64>> {
     if !exclusive {
         return Ok(None);
@@ -341,6 +409,7 @@ fn fuse_claim_mount(profile: dtfs_fuse::CacheProfile, exclusive: bool) -> Result
     Ok(Some(mount_claim_id()))
 }
 
+#[cfg(feature = "fuse")]
 fn fuse_writeback_background(
     args: &Args,
     raw_read_batch: bool,
@@ -378,14 +447,1014 @@ fn ioerror(e: std::io::Error) -> Error {
     Error::new(e.raw_os_error().unwrap_or(libc::EIO), e.to_string())
 }
 fn bool_option(args: &Args, key: &str) -> Result<bool> {
-    match args.opt(key, "false").as_str() {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => Err(Error::new(
+    bool_option_default(args, key, false)
+}
+fn bool_option_default(args: &Args, key: &str, default: bool) -> Result<bool> {
+    match args.options.get(key).map(String::as_str) {
+        None => Ok(default),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(_) => Err(Error::new(
             libc::EINVAL,
             format!("--{key} must be true or false"),
         )),
     }
+}
+fn tri_state_bool_option(args: &Args, key: &str, default: bool) -> Result<bool> {
+    match args.options.get(key).map(String::as_str) {
+        None | Some("auto") => Ok(default),
+        Some("on" | "true") => Ok(true),
+        Some("off" | "false") => Ok(false),
+        Some(_) => Err(Error::new(
+            libc::EINVAL,
+            format!("--{key} must be auto, on, off, true, or false"),
+        )),
+    }
+}
+
+const FUSE_V2_ALL_OPTIONS: &[&str] = &[
+    "fuse-engine",
+    "direct-bos",
+    "data-plane",
+    "clientd-addr",
+    "cache-dir",
+    "ram-write-bytes",
+    "ram-read-bytes",
+    "disk-cache-bytes",
+    "pack-target-bytes",
+    "flush-interval-ms",
+    "flush-dirty-bytes",
+    "bos-max-concurrency",
+    "bos-pool-idle-per-host",
+    "bos-access-key-env",
+    "bos-secret-key-env",
+    "fuse-workers",
+    "fuse-max-background",
+    "fuse-writeback",
+    "fuse-splice",
+    "fuse-passthrough",
+    "fuse-io-uring",
+    "fuse-request-timeout",
+    "metrics-listen",
+    "coherence-endpoint",
+    "coherence-lease-ttl-secs",
+];
+
+const FUSE_V2_TRIGGER_OPTIONS: &[&str] = &[
+    "cache-dir",
+    "metrics-listen",
+    "coherence-endpoint",
+    "coherence-lease-ttl-secs",
+    "fuse-workers",
+    "fuse-max-background",
+    "fuse-writeback",
+    "fuse-passthrough",
+    "fuse-io-uring",
+    "fuse-splice",
+    "fuse-request-timeout",
+    "clientd-addr",
+    "ram-write-bytes",
+    "ram-read-bytes",
+    "disk-cache-bytes",
+    "pack-target-bytes",
+    "flush-interval-ms",
+    "flush-dirty-bytes",
+    "bos-max-concurrency",
+    "bos-pool-idle-per-host",
+    "bos-access-key-env",
+    "bos-secret-key-env",
+];
+
+#[cfg(feature = "fuse")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FuseEngineHint {
+    Auto,
+    ExplicitLegacy,
+    ExplicitV2(dtfs_fuse::v2::data_plane::DataPlaneMode),
+}
+
+#[cfg(feature = "fuse")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SelectedFuseEngine {
+    Legacy,
+    V2(dtfs_fuse::v2::data_plane::DataPlaneMode),
+}
+
+#[cfg(feature = "fuse")]
+fn parse_fuse_engine_hint(args: &Args) -> Result<FuseEngineHint> {
+    let fuse_engine = match args.opt("fuse-engine", "auto").as_str() {
+        "auto" => "auto",
+        "v2" => "v2",
+        "legacy" => "legacy",
+        _ => {
+            return Err(Error::new(
+                libc::EINVAL,
+                "--fuse-engine must be auto, v2, or legacy",
+            ))
+        }
+    };
+    let direct_bos = match args.options.get("direct-bos").map(String::as_str) {
+        None => None,
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        Some(_) => {
+            return Err(Error::new(
+                libc::EINVAL,
+                "--direct-bos must be true or false",
+            ))
+        }
+    };
+    let data_plane = match args.opt("data-plane", "auto").as_str() {
+        "auto" => "auto",
+        "embedded" => "embedded",
+        "clientd" => "clientd",
+        "legacy" => "legacy",
+        _ => {
+            return Err(Error::new(
+                libc::EINVAL,
+                "--data-plane must be auto, embedded, clientd, or legacy",
+            ))
+        }
+    };
+    let clientd_addr = match args.options.get("clientd-addr") {
+        None => None,
+        Some(raw) => Some(raw.parse::<std::net::SocketAddr>().map_err(|_| {
+            Error::new(libc::EINVAL, "--clientd-addr must be a valid IP:port")
+        })?),
+    };
+    let has_v2_flag = FUSE_V2_TRIGGER_OPTIONS
+        .iter()
+        .any(|opt| args.options.contains_key(*opt));
+
+    if fuse_engine == "v2" && data_plane == "legacy" {
+        return Err(Error::new(
+            libc::EINVAL,
+            "--fuse-engine v2 conflicts with --data-plane legacy",
+        ));
+    }
+    if fuse_engine == "v2" && direct_bos == Some(false) {
+        return Err(Error::new(
+            libc::EINVAL,
+            "--fuse-engine v2 conflicts with --direct-bos false",
+        ));
+    }
+    if fuse_engine == "legacy"
+        && (direct_bos == Some(true)
+            || matches!(data_plane, "embedded" | "clientd")
+            || has_v2_flag)
+    {
+        return Err(Error::new(
+            libc::EINVAL,
+            "--fuse-engine legacy conflicts with FUSE v2 / Direct-BOS options",
+        ));
+    }
+    if data_plane == "legacy" && (direct_bos == Some(true) || has_v2_flag) {
+        return Err(Error::new(
+            libc::EINVAL,
+            "--data-plane legacy conflicts with FUSE v2 / Direct-BOS options",
+        ));
+    }
+    if direct_bos == Some(false) && (matches!(data_plane, "embedded" | "clientd") || has_v2_flag) {
+        return Err(Error::new(
+            libc::EINVAL,
+            "--direct-bos false conflicts with FUSE v2 / Direct-BOS options",
+        ));
+    }
+    if data_plane == "embedded" && clientd_addr.is_some() {
+        return Err(Error::new(
+            libc::EINVAL,
+            "--clientd-addr cannot be used with --data-plane embedded",
+        ));
+    }
+
+    if fuse_engine == "legacy" || data_plane == "legacy" || direct_bos == Some(false) {
+        return Ok(FuseEngineHint::ExplicitLegacy);
+    }
+
+    if fuse_engine == "v2"
+        || direct_bos == Some(true)
+        || matches!(data_plane, "embedded" | "clientd")
+        || has_v2_flag
+    {
+        let mode = match data_plane {
+            "clientd" => {
+                let addr = match clientd_addr {
+                    Some(addr) => addr,
+                    None => dtfs_clientd::config::DEFAULT_LISTEN_DTF1
+                        .parse::<std::net::SocketAddr>()
+                        .map_err(|_| {
+                            Error::new(libc::EINVAL, "invalid default --clientd-addr")
+                        })?,
+                };
+                dtfs_fuse::v2::data_plane::DataPlaneMode::ExternalClientd(addr)
+            }
+            "embedded" => dtfs_fuse::v2::data_plane::DataPlaneMode::Embedded,
+            "auto" => match clientd_addr {
+                Some(addr) => dtfs_fuse::v2::data_plane::DataPlaneMode::ExternalClientd(addr),
+                None => dtfs_fuse::v2::data_plane::DataPlaneMode::Embedded,
+            },
+            _ => unreachable!("validated above"),
+        };
+        return Ok(FuseEngineHint::ExplicitV2(mode));
+    }
+
+    Ok(FuseEngineHint::Auto)
+}
+
+#[cfg(feature = "fuse")]
+fn select_auto_fuse_engine(status: Option<&Value>) -> SelectedFuseEngine {
+    let direct = status
+        .map(|s| {
+            s.get("direct_bos").and_then(Value::as_bool) == Some(true)
+                || s.get("metadata_only").and_then(Value::as_bool) == Some(true)
+        })
+        .unwrap_or(false);
+    if direct {
+        SelectedFuseEngine::V2(dtfs_fuse::v2::data_plane::DataPlaneMode::Embedded)
+    } else {
+        SelectedFuseEngine::Legacy
+    }
+}
+
+fn normalize_rpc_endpoint(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.chars().any(|c| c.is_whitespace() || c == '\0')
+    {
+        return Err(Error::new(libc::EINVAL, "invalid --rpc-endpoint"));
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let rest = rest.trim_end_matches('/');
+        if !matches!(scheme, "http" | "https") || rest.is_empty() {
+            return Err(Error::new(libc::EINVAL, "invalid --rpc-endpoint"));
+        }
+        Ok(format!("{scheme}://{rest}"))
+    } else {
+        let rest = trimmed.trim_end_matches('/');
+        if rest.is_empty() || rest.contains('/') {
+            return Err(Error::new(libc::EINVAL, "invalid --rpc-endpoint"));
+        }
+        Ok(format!("http://{rest}"))
+    }
+}
+
+fn lexical_normalize_path(path: &Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push("/"),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !out.has_root() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        out
+    }
+}
+
+/// Normalize a mountpoint path without calling `stat()` / `canonicalize()` on
+/// the final mountpoint component (which would fail with `ENOTCONN` on a dead
+/// FUSE mount). Relative paths are joined against `current_dir`, `.` / `..` /
+/// repeated `/` and trailing `/` are collapsed, ancestor symlinks are resolved
+/// via `canonicalize`, and if the final component itself is a symlink (detected
+/// via `read_link`, which does not stat the target) it is resolved up to 16 hops.
+fn normalize_mount_path_without_stat(raw: &Path) -> std::path::PathBuf {
+    let mut current = raw.to_path_buf();
+    for _ in 0..16 {
+        let abs = if current.is_absolute() {
+            current
+        } else {
+            match env::current_dir() {
+                Ok(cwd) => cwd.join(current),
+                Err(_) => current,
+            }
+        };
+        let lexical = lexical_normalize_path(&abs);
+        let resolved = match lexical.file_name().map(std::ffi::OsStr::to_os_string) {
+            None => lexical,
+            Some(leaf) => {
+                let mut suffix = vec![leaf];
+                let mut parent = lexical.parent();
+                let mut found = None;
+                while let Some(dir) = parent {
+                    if let Ok(canon) = std::fs::canonicalize(dir) {
+                        let mut path = canon;
+                        for part in suffix.into_iter().rev() {
+                            path.push(part);
+                        }
+                        found = Some(path);
+                        break;
+                    }
+                    let Some(name) = dir.file_name().map(std::ffi::OsStr::to_os_string) else {
+                        break;
+                    };
+                    suffix.push(name);
+                    parent = dir.parent();
+                }
+                found.unwrap_or(lexical)
+            }
+        };
+        // `read_link` inspects only the symlink inode on the parent filesystem
+        // and never stats a mounted target (on a mountpoint it fails EINVAL or
+        // ENOTCONN, ending the loop cleanly).
+        match std::fs::read_link(&resolved) {
+            Ok(target) => {
+                current = if target.is_absolute() {
+                    target
+                } else {
+                    resolved
+                        .parent()
+                        .map(|p| p.join(&target))
+                        .unwrap_or(target)
+                };
+            }
+            Err(_) => return resolved,
+        }
+    }
+    lexical_normalize_path(&current)
+}
+
+fn default_v2_cache_base() -> String {
+    // SAFETY: geteuid has no preconditions or side effects.
+    let uid = unsafe { libc::geteuid() };
+    if uid == 0 {
+        "/var/lib/dtfs/fuse-cache".to_owned()
+    } else {
+        format!("/tmp/dtfs-fuse-cache-{uid}")
+    }
+}
+
+/// Derive a per-mountpoint deterministic cache directory so two concurrent
+/// FUSE v2 mounts omitting `--cache-dir` never share `stage/` spill files or
+/// collide on `cas/`.
+fn default_v2_cache_dir(mountpoint: &Path) -> String {
+    let base = default_v2_cache_base();
+    let normalized = normalize_mount_path_without_stat(mountpoint);
+    let digest = hex::encode(Sha256::digest(normalized.as_os_str().as_encoded_bytes()));
+    format!("{base}/{}", &digest[..16])
+}
+
+/// Acquire a non-blocking exclusive advisory flock on `<cache_dir>/.dtfs-fuse-v2.lock`
+/// so two live embedded FUSE v2 mounts explicitly passed the same `--cache-dir`
+/// cannot wipe each other's NVMe `stage/` spill files.
+fn acquire_v2_cache_dir_lock(cache_dir: &Path) -> Result<File> {
+    use std::os::fd::AsRawFd;
+    std::fs::create_dir_all(cache_dir).map_err(ioerror)?;
+    let lock_path = cache_dir.join(".dtfs-fuse-v2.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(ioerror)?;
+    // SAFETY: `file` is a valid live descriptor and flags are LOCK_EX | LOCK_NB.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = std::io::Error::last_os_error();
+        let raw = err.raw_os_error();
+        if raw == Some(libc::EWOULDBLOCK) || raw == Some(libc::EAGAIN) {
+            return Err(Error::new(
+                libc::EBUSY,
+                format!(
+                    "FUSE v2 cache directory {} is already locked by another live mount ({}); \
+                     pass a distinct --cache-dir or omit --cache-dir for automatic per-mountpoint isolation",
+                    cache_dir.display(),
+                    lock_path.display()
+                ),
+            ));
+        }
+        return Err(ioerror(err));
+    }
+    Ok(file)
+}
+
+fn validate_mount_root(raw: &str) -> Result<String> {
+    if !raw.starts_with('/') || raw.contains('\0') {
+        return Err(Error::new(
+            libc::EINVAL,
+            "--root must be an absolute path starting with '/'",
+        ));
+    }
+    if raw == "/" {
+        return Ok("/".to_owned());
+    }
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(Error::new(
+            libc::EINVAL,
+            "--root must not contain empty path components",
+        ));
+    }
+    for part in trimmed[1..].split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(Error::new(
+                libc::EINVAL,
+                "--root must not contain '.', '..', or empty path components",
+            ));
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+const FUSE_V2_IGNORED_LEGACY_OPTIONS: &[&str] = &[
+    "cache-profile",
+    "cache-bytes",
+    "cache-disk",
+    "cache-disk-bytes",
+    "cache-disk-percent",
+    "cache-disk-block-bytes",
+    "cache-disk-min-free-bytes",
+    "cache-disk-verify",
+    "cache-disk-dirty-bytes",
+    "cache-disk-meta-bytes",
+    "data-transport",
+    "peer-page-reads",
+    "peer-page-pack-coalescing",
+    "snap-admin",
+    "prefetch",
+    "prefetch-meta-ttl-ms",
+    "prefetch-wait-ms",
+    "prefetch-timeout-ms",
+    "prefetch-max-blob-bytes",
+    "prefetch-max-file-bytes",
+    "prefetch-cache-bytes",
+];
+
+fn ignored_legacy_flags_for_v2(args: &Args) -> Vec<&'static str> {
+    FUSE_V2_IGNORED_LEGACY_OPTIONS
+        .iter()
+        .copied()
+        .filter(|opt| args.options.contains_key(*opt))
+        .collect()
+}
+
+fn extract_endpoint_host(endpoint: &str) -> Option<String> {
+    let primary = endpoint.split(',').next()?.trim();
+    let without_scheme = primary
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(primary);
+    let authority = without_scheme.split('/').next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let inner = &rest[..end];
+        if inner.is_empty() {
+            return None;
+        }
+        return Some(format!("[{inner}]"));
+    }
+    let host = match host_port.rsplit_once(':') {
+        Some((h, port)) if !h.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => host_port,
+    };
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.eq_ignore_ascii_case("localhost") || bare == "127.0.0.1" || bare == "::1"
+}
+
+fn is_unspecified_host(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare == "0.0.0.0" || bare == "::" || bare == "*"
+}
+
+fn extract_addr_port(addr: &str) -> Option<&str> {
+    let without_scheme = addr.split_once("://").map(|(_, r)| r).unwrap_or(addr);
+    let authority = without_scheme.split('/').next()?.trim();
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (_, after) = rest.split_once(']')?;
+        let port = after.strip_prefix(':')?;
+        return (!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())).then_some(port);
+    }
+    let (_, port) = authority.rsplit_once(':')?;
+    (!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())).then_some(port)
+}
+
+/// Resolve the metadata gRPC endpoint when `--rpc-endpoint` is omitted.
+/// Checks server `status` (`rpc_endpoint` / `fuse_listen`) first; if absent and
+/// `--endpoint` points to a non-loopback host, derives `<host>:<default_port>`
+/// and returns a warning instead of silently dialing `127.0.0.1:7921`.
+fn resolve_default_rpc_endpoint(
+    explicit_rpc: Option<&str>,
+    http_endpoint: &str,
+    status: Option<&Value>,
+) -> (String, Option<String>) {
+    if let Some(explicit) = explicit_rpc {
+        return (explicit.to_owned(), None);
+    }
+    let http_host = extract_endpoint_host(http_endpoint);
+    if let Some(reported) = status.and_then(|s| {
+        s.get("rpc_endpoint")
+            .or_else(|| s.get("fuse_listen"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    }) {
+        if let Some(rep_host) = extract_endpoint_host(reported) {
+            if is_unspecified_host(&rep_host) {
+                if let (Some(host), Some(port)) = (&http_host, extract_addr_port(reported)) {
+                    return (format!("{host}:{port}"), None);
+                }
+            } else {
+                return (reported.to_owned(), None);
+            }
+        }
+    }
+    if let Some(host) = http_host {
+        if !is_loopback_host(&host) && !is_unspecified_host(&host) {
+            let default_port = extract_addr_port(dtfs_client::DEFAULT_RPC_ENDPOINT).unwrap_or("7921");
+            let derived = format!("{host}:{default_port}");
+            let warning = format!(
+                "dtfs: warning: --rpc-endpoint was omitted with non-loopback --endpoint {http_endpoint}; \
+                 deriving {derived} instead of {} (pass --rpc-endpoint HOST:PORT explicitly if the gRPC port differs)",
+                dtfs_client::DEFAULT_RPC_ENDPOINT
+            );
+            return (derived, Some(warning));
+        }
+    }
+    (dtfs_client::DEFAULT_RPC_ENDPOINT.to_owned(), None)
+}
+
+fn fallback_contract_path(mountpoint: &Path) -> std::path::PathBuf {
+    // SAFETY: geteuid has no preconditions or side effects.
+    let uid = unsafe { libc::geteuid() };
+    let canonical = std::fs::canonicalize(mountpoint)
+        .unwrap_or_else(|_| normalize_mount_path_without_stat(mountpoint));
+    let digest = hex::encode(Sha256::digest(canonical.as_os_str().as_encoded_bytes()));
+    std::path::PathBuf::from(format!("/tmp/dtfs-run-{uid}/contract-{}.json", &digest[..16]))
+}
+
+struct ContractFileGuard(Option<std::path::PathBuf>);
+
+impl Drop for ContractFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn write_contract_file_atomic(path: &Path, doc: &Value) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let body = serde_json::to_vec_pretty(doc).map_err(std::io::Error::other)?;
+    std::fs::write(&tmp, body)?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "fuse")]
+fn build_v2_mount_contract(
+    cfg: &dtfs_fuse::v2::fs::FuseV2Config,
+    server_fsync: Option<String>,
+    mut interfaces: Vec<String>,
+) -> (String, Value) {
+    interfaces.sort();
+    interfaces.dedup();
+    let data_plane = match cfg.data_plane_mode {
+        dtfs_fuse::v2::data_plane::DataPlaneMode::Embedded => "embedded",
+        dtfs_fuse::v2::data_plane::DataPlaneMode::ExternalClientd(_) => "clientd",
+    };
+    let cache_profile = match cfg.data_plane_mode {
+        dtfs_fuse::v2::data_plane::DataPlaneMode::Embedded => "direct-bos-embedded",
+        dtfs_fuse::v2::data_plane::DataPlaneMode::ExternalClientd(_) => "direct-bos-clientd",
+    };
+    let fsync = if cfg.fsync_memory { "memory" } else { "durable" };
+    let write_ack = if cfg.writeback_cache {
+        "client-page-cache"
+    } else {
+        "client-write-buffer"
+    };
+    let contract = dtfs_fuse::MountContract {
+        driver: "fuse",
+        fsync,
+        cache_profile,
+        write_ack,
+        exclusive: cfg.exclusive,
+        server_fsync: server_fsync.clone(),
+        interfaces: interfaces.clone(),
+    };
+    let line = contract.line(&cfg.mountpoint, &cfg.root_path);
+    let doc = json!({
+        "driver": "fuse",
+        "engine": "v2",
+        "data_plane": data_plane,
+        "mountpoint": cfg.mountpoint.display().to_string(),
+        "root": cfg.root_path,
+        "fsync": fsync,
+        "cache_profile": cache_profile,
+        "claim": if cfg.exclusive { "exclusive" } else { "shared" },
+        "exclusive": cfg.exclusive,
+        "write_ack": write_ack,
+        "server_fsync": server_fsync,
+        "interfaces": interfaces,
+    });
+    (line, doc)
+}
+
+#[cfg(feature = "fuse")]
+fn publish_v2_mount_contract(mountpoint: &Path, line: &str, doc: &Value) -> ContractFileGuard {
+    eprintln!("{line}");
+    let primary = default_contract_path(mountpoint);
+    match write_contract_file_atomic(&primary, doc) {
+        Ok(()) => ContractFileGuard(Some(primary)),
+        Err(primary_err) => {
+            let fallback = fallback_contract_path(mountpoint);
+            match write_contract_file_atomic(&fallback, doc) {
+                Ok(()) => {
+                    eprintln!(
+                        "dtfs: published FUSE v2 mount contract at fallback {} ({} unavailable: {primary_err})",
+                        fallback.display(),
+                        primary.display()
+                    );
+                    ContractFileGuard(Some(fallback))
+                }
+                Err(fallback_err) => {
+                    eprintln!(
+                        "dtfs: cannot publish FUSE v2 mount contract at {} ({primary_err}) or {} ({fallback_err})",
+                        primary.display(),
+                        fallback.display()
+                    );
+                    ContractFileGuard(None)
+                }
+            }
+        }
+    }
+}
+
+fn is_mountpoint_enotconn(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `cpath` is NUL-terminated and `st` points to writable `libc::stat` storage.
+    if unsafe { libc::lstat(cpath.as_ptr(), st.as_mut_ptr()) } != 0 {
+        return matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENOTCONN | libc::EIO | libc::ESTALE)
+        );
+    }
+    // `lstat` can succeed from VFS root `attr_timeout` right after a FUSE crash;
+    // `statfs(2)` bypasses attr caching and immediately reports `ENOTCONN`.
+    let mut sfs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `cpath` is NUL-terminated and `sfs` points to writable `libc::statfs` storage.
+    if unsafe { libc::statfs(cpath.as_ptr(), sfs.as_mut_ptr()) } != 0 {
+        return matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENOTCONN | libc::EIO | libc::ESTALE)
+        );
+    }
+    false
+}
+
+fn run_fusermount_bin(bin: &str, path: &Path, lazy: bool, enotconn: bool) -> std::result::Result<bool, std::io::Error> {
+    let flag = if lazy { "-uz" } else { "-u" };
+    let status = std::process::Command::new(bin)
+        .arg(flag)
+        .arg("--")
+        .arg(path)
+        .status()?;
+    if status.success() {
+        return Ok(true);
+    }
+    if !lazy && enotconn {
+        let retry = std::process::Command::new(bin)
+            .arg("-uz")
+            .arg("--")
+            .arg(path)
+            .status()?;
+        if retry.success() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn unmount_fuse(path: &Path, lazy: bool) -> Result<()> {
+    let enotconn = is_mountpoint_enotconn(path);
+    let mut helper_ran = false;
+    for bin in ["fusermount3", "fusermount"] {
+        match run_fusermount_bin(bin, path, lazy, enotconn) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {
+                helper_ran = true;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                helper_ran = true;
+            }
+        }
+    }
+    // Fallback to direct umount2(2) when fusermount3/fusermount is absent or
+    // running as root (e.g. minimal CSI / container environments).
+    match kernel::unmount_with_flags(path, lazy) {
+        Ok(()) => Ok(()),
+        Err(_) if !lazy && enotconn => kernel::unmount_with_flags(path, true),
+        Err(err) if err.code == libc::EPERM && helper_ran => Err(Error::new(
+            libc::EBUSY,
+            "fusermount3/fusermount unmount failed (target may be busy; retry with --lazy)",
+        )),
+        Err(err) => Err(err),
+    }
+}
+
+fn check_server_fsync(server_fsync: Option<&str>, allow_weakened_fsync: bool) -> Result<bool> {
+    if server_fsync == Some("memory") && !allow_weakened_fsync {
+        return Err(Error::new(
+            libc::EINVAL,
+            "server fsync=memory weakens the requested durable fsync barrier \
+             (every FUSE cache profile keeps a durable barrier); pass \
+             --allow-weakened-fsync true only for tmp-fs data whose loss is acceptable",
+        ));
+    }
+    if server_fsync.is_none() {
+        eprintln!(
+            "dtfs: server did not report its fsync policy; the mount proceeds \
+             assuming the durable barrier is honoured"
+        );
+    }
+    Ok(server_fsync == Some("memory"))
+}
+
+#[cfg(feature = "fuse")]
+#[allow(clippy::too_many_arguments)]
+fn build_fuse_v2_config(
+    args: &Args,
+    endpoint: &str,
+    rpc_endpoint: &str,
+    token: String,
+    mountpoint: &Path,
+    data_plane_mode: dtfs_fuse::v2::data_plane::DataPlaneMode,
+    exclusive: bool,
+    allow_other: bool,
+    timeout_seconds: u64,
+) -> Result<dtfs_fuse::v2::fs::FuseV2Config> {
+    let read_only = bool_option(args, "read-only")?;
+    let meta_http_endpoint = endpoint
+        .split(',')
+        .next()
+        .unwrap_or(endpoint)
+        .trim()
+        .trim_end_matches('/')
+        .to_owned();
+    if meta_http_endpoint.is_empty() {
+        return Err(Error::new(libc::EINVAL, "invalid --endpoint"));
+    }
+    let meta_grpc_endpoint = normalize_rpc_endpoint(rpc_endpoint)?;
+    if !(1..=3600).contains(&timeout_seconds) {
+        return Err(Error::new(
+            libc::EINVAL,
+            "--timeout-seconds must be 1..=3600",
+        ));
+    }
+
+    let cache_dir = match args.options.get("cache-dir") {
+        Some(raw) => {
+            if raw.trim().is_empty() || raw.contains('\0') {
+                return Err(Error::new(libc::EINVAL, "invalid --cache-dir"));
+            }
+            raw.clone()
+        }
+        None => default_v2_cache_dir(mountpoint),
+    };
+
+    let mut clientd_config = dtfs_clientd::config::Config::for_embedded_compact(
+        meta_http_endpoint.clone(),
+        token.clone(),
+        cache_dir,
+    );
+    if args.options.contains_key("ram-write-bytes") {
+        let v = args.number("ram-write-bytes", 0)?;
+        if v == 0 {
+            return Err(Error::new(libc::EINVAL, "--ram-write-bytes must be >= 1"));
+        }
+        clientd_config.ram_write_bytes = v;
+    }
+    if args.options.contains_key("ram-read-bytes") {
+        clientd_config.ram_read_bytes = args.number("ram-read-bytes", 0)?;
+    }
+    if args.options.contains_key("disk-cache-bytes") {
+        clientd_config.disk_cache_bytes = args.number("disk-cache-bytes", 0)?;
+    }
+    if args.options.contains_key("pack-target-bytes") {
+        let v = checked_usize(args.number("pack-target-bytes", 0)?)?;
+        if v == 0 {
+            return Err(Error::new(libc::EINVAL, "--pack-target-bytes must be >= 1"));
+        }
+        clientd_config.pack_target_bytes = v;
+    }
+    if args.options.contains_key("flush-interval-ms") {
+        let v = args.number("flush-interval-ms", 0)?;
+        if v == 0 {
+            return Err(Error::new(libc::EINVAL, "--flush-interval-ms must be >= 1"));
+        }
+        clientd_config.flush_interval_ms = v;
+    }
+    if args.options.contains_key("flush-dirty-bytes") {
+        let v = args.number("flush-dirty-bytes", 0)?;
+        if v == 0 {
+            return Err(Error::new(libc::EINVAL, "--flush-dirty-bytes must be >= 1"));
+        }
+        clientd_config.flush_dirty_bytes = v;
+    }
+    if args.options.contains_key("bos-max-concurrency") {
+        let v = checked_usize(args.number("bos-max-concurrency", 0)?)?;
+        if !(1..=1024).contains(&v) {
+            return Err(Error::new(
+                libc::EINVAL,
+                "--bos-max-concurrency must be 1..=1024",
+            ));
+        }
+        clientd_config.bos_max_concurrency = v;
+    }
+    if args.options.contains_key("bos-pool-idle-per-host") {
+        let v = checked_usize(args.number("bos-pool-idle-per-host", 0)?)?;
+        if !(1..=1024).contains(&v) {
+            return Err(Error::new(
+                libc::EINVAL,
+                "--bos-pool-idle-per-host must be 1..=1024",
+            ));
+        }
+        clientd_config.bos_pool_idle_per_host = v;
+    }
+    if args.options.contains_key("read-bps") {
+        clientd_config.read_bps = Some(args.number("read-bps", 0)?);
+    }
+    if args.options.contains_key("write-bps") {
+        clientd_config.write_bps = Some(args.number("write-bps", 0)?);
+    }
+    if let Some(raw) = args.options.get("bos-access-key-env") {
+        if raw.trim().is_empty()
+            || raw
+                .chars()
+                .any(|c| c.is_whitespace() || c == '=' || c == '\0')
+        {
+            return Err(Error::new(libc::EINVAL, "invalid --bos-access-key-env"));
+        }
+        clientd_config.bos_access_key_env = raw.clone();
+    }
+    if let Some(raw) = args.options.get("bos-secret-key-env") {
+        if raw.trim().is_empty()
+            || raw
+                .chars()
+                .any(|c| c.is_whitespace() || c == '=' || c == '\0')
+        {
+            return Err(Error::new(libc::EINVAL, "invalid --bos-secret-key-env"));
+        }
+        clientd_config.bos_secret_key_env = raw.clone();
+    }
+
+    let mut cfg = dtfs_fuse::v2::fs::FuseV2Config::default();
+    cfg.meta_http_endpoint = meta_http_endpoint;
+    cfg.meta_grpc_endpoint = meta_grpc_endpoint;
+    cfg.token = token;
+    cfg.root_path = validate_mount_root(&args.opt("root", "/"))?;
+    cfg.mountpoint = mountpoint.to_path_buf();
+    cfg.allow_other = allow_other;
+    cfg.read_only = read_only;
+    cfg.exclusive = exclusive;
+    cfg.initial_coherence_mode = if exclusive {
+        dtfs_fuse::v2::fs::CoherenceMode::SingleWriter
+    } else {
+        dtfs_fuse::v2::fs::CoherenceMode::SharedCoherent
+    };
+    cfg.data_plane_mode = data_plane_mode;
+    cfg.clientd_config = clientd_config;
+
+    let default_ttl_ms = if exclusive { 15_000 } else { 1000 };
+    let ttl_ms = args.number("metadata-ttl-ms", default_ttl_ms)?;
+    if ttl_ms > 30_000 {
+        return Err(Error::new(
+            libc::EINVAL,
+            "--metadata-ttl-ms must be 0..=30000",
+        ));
+    }
+    cfg.metadata_ttl = Duration::from_millis(ttl_ms);
+
+    let max_inodes = checked_usize(args.number("max-entries", 262_144)?)?;
+    if max_inodes == 0 {
+        return Err(Error::new(libc::EINVAL, "--max-entries must be >= 1"));
+    }
+    cfg.max_inodes = max_inodes;
+    cfg.max_dir_entries = max_inodes.saturating_mul(2).max(max_inodes);
+
+    if args.options.contains_key("fuse-workers") {
+        let workers = checked_usize(args.number("fuse-workers", 0)?)?;
+        if !(1..=32).contains(&workers) {
+            return Err(Error::new(libc::EINVAL, "--fuse-workers must be 1..=32"));
+        }
+        cfg.fuse_workers = workers;
+    }
+    if args.options.contains_key("fuse-max-background") {
+        let raw = args.number("fuse-max-background", 0)?;
+        let max_bg = u16::try_from(raw)
+            .ok()
+            .filter(|n| *n >= 1)
+            .ok_or_else(|| {
+                Error::new(libc::EINVAL, "--fuse-max-background must be 1..=65535")
+            })?;
+        cfg.max_background = max_bg;
+        cfg.congestion_threshold = ((u32::from(max_bg) * 3) / 4).max(1) as u16;
+    }
+    // Linux FUSE writeback cache assumes single-mount ownership of i_size/mtime;
+    // enable by default for exclusive single-writer mounts, disable by default for
+    // multi-client SharedCoherent mounts unless explicitly overridden.
+    cfg.writeback_cache = bool_option_default(args, "fuse-writeback", cfg.exclusive)?;
+    cfg.splice = tri_state_bool_option(args, "fuse-splice", true)?;
+    cfg.passthrough = tri_state_bool_option(args, "fuse-passthrough", true)?;
+    cfg.io_uring = tri_state_bool_option(args, "fuse-io-uring", true)?;
+    if args.options.contains_key("fuse-request-timeout") {
+        let raw = args.number("fuse-request-timeout", 0)?;
+        cfg.request_timeout_secs = u16::try_from(raw).map_err(|_| {
+            Error::new(libc::EINVAL, "--fuse-request-timeout must be 0..=65535")
+        })?;
+    }
+
+    cfg.rpc_max_connections = if args.options.contains_key("rpc-connections") {
+        let conns = args.number("rpc-connections", 4)?;
+        if !(1..=64).contains(&conns) {
+            return Err(Error::new(libc::EINVAL, "--rpc-connections must be 1..=64"));
+        }
+        checked_usize(conns)?
+    } else {
+        4
+    };
+    cfg.rpc_concurrency = if args.options.contains_key("rpc-concurrency") {
+        let conc = args.number("rpc-concurrency", 64)?;
+        if !(1..=1024).contains(&conc) {
+            return Err(Error::new(
+                libc::EINVAL,
+                "--rpc-concurrency must be 1..=1024",
+            ));
+        }
+        checked_usize(conc)?
+    } else {
+        64
+    };
+    cfg.rpc_timeout = Duration::from_secs(timeout_seconds);
+
+    if let Some(raw) = args.options.get("metrics-listen") {
+        let addr = raw.parse::<std::net::SocketAddr>().map_err(|_| {
+            Error::new(libc::EINVAL, "--metrics-listen must be a valid IP:port")
+        })?;
+        cfg.metrics_listen = Some(addr);
+    }
+
+    if let Some(raw) = args.options.get("coherence-endpoint") {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("false")
+        {
+            cfg.coherence_endpoint = Some("off".to_owned());
+        } else {
+            let normalized = normalize_rpc_endpoint(trimmed).map_err(|_| {
+                Error::new(
+                    libc::EINVAL,
+                    "--coherence-endpoint must be off or a valid http(s)://host:port URL",
+                )
+            })?;
+            cfg.coherence_endpoint = Some(normalized);
+        }
+    }
+
+    if args.options.contains_key("coherence-lease-ttl-secs") {
+        let ttl = args.number("coherence-lease-ttl-secs", 60)?;
+        if !(15..=300).contains(&ttl) {
+            return Err(Error::new(
+                libc::EINVAL,
+                "--coherence-lease-ttl-secs must be 15..=300",
+            ));
+        }
+        cfg.coherence_lease_ttl_secs = ttl;
+    }
+
+    Ok(cfg)
 }
 /// `snapshot upload --action` (A3-9): the daemon implements
 /// start/pause/resume/retry and the documented action-less form means
@@ -514,14 +1583,27 @@ fn run(args: Args) -> Result<()> {
             "--writeback-queue-bytes applies only to FUSE mounts",
         ));
     }
+    if command != "mount" || driver != "fuse" {
+        if let Some(opt) = FUSE_V2_ALL_OPTIONS
+            .iter()
+            .find(|opt| args.options.contains_key(**opt))
+        {
+            return Err(Error::new(
+                libc::EINVAL,
+                format!("--{opt} applies only to FUSE mounts"),
+            ));
+        }
+    }
     if command != "mount"
         && [
+            "kernel-data-server",
             "exclusive",
             "local-meta",
             "sock-buf-bytes",
             "dirty-age-ms",
             "meta-batch",
             "report-fstype",
+            "statfs-usage",
             "fsync",
             "root-ino",
         ]
@@ -559,6 +1641,12 @@ fn run(args: Args) -> Result<()> {
             "--json applies only to contract",
         ));
     }
+    if command != "unmount" && args.options.contains_key("lazy") {
+        return Err(Error::new(
+            libc::EINVAL,
+            "--lazy applies only to unmount",
+        ));
+    }
     if args.options.contains_key("peer-page-pack-coalescing")
         && (command != "mount"
             || driver != "fuse"
@@ -571,12 +1659,13 @@ fn run(args: Args) -> Result<()> {
         ));
     }
     if command == "unmount" {
-        let path = std::fs::canonicalize(args.word(1)?).map_err(ioerror)?;
+        let lazy = bool_option(&args, "lazy")?;
+        let path = normalize_mount_path_without_stat(Path::new(args.word(1)?));
         let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(ioerror)?;
         let kind = kernel::mount_type(&mountinfo, &path.to_string_lossy())
             .ok_or_else(|| Error::new(libc::EINVAL, "target is not a DTFS mount"))?;
         if kind == "dtfs" {
-            return kernel::unmount(&path);
+            return kernel::unmount_with_flags(&path, lazy);
         }
         if kind != "fuse.dtfs" {
             return Err(Error::new(
@@ -584,17 +1673,7 @@ fn run(args: Args) -> Result<()> {
                 "refusing to unmount a foreign filesystem",
             ));
         }
-        let status = std::process::Command::new("fusermount3")
-            .arg("-u")
-            .arg("--")
-            .arg(path)
-            .status()
-            .map_err(ioerror)?;
-        return if status.success() {
-            Ok(())
-        } else {
-            Err(Error::new(libc::EBUSY, "fusermount3 unmount failed"))
-        };
+        return unmount_fuse(&path, lazy);
     }
     if command == "mount" && driver != "fuse" && driver != "kernel" {
         return Err(Error::new(libc::EINVAL, "--driver must be fuse or kernel"));
@@ -713,13 +1792,23 @@ fn run(args: Args) -> Result<()> {
         | "peer-write-batch-http"
         | "peer-write-rw-batch-http"
         | "peer-page-write-rw-batch-http") => {
-            if !matches!(
-                fuse_cache_profile(&args)?,
-                dtfs_fuse::CacheProfile::IsolatedWriteback { .. }
-            ) {
+            #[cfg(feature = "fuse")]
+            {
+                if !matches!(
+                    fuse_cache_profile(&args)?,
+                    dtfs_fuse::CacheProfile::IsolatedWriteback { .. }
+                ) {
+                    return Err(Error::new(
+                        libc::EINVAL,
+                        "peer transport requires an isolated-writeback FUSE workspace",
+                    ));
+                }
+            }
+            #[cfg(not(feature = "fuse"))]
+            {
                 return Err(Error::new(
-                    libc::EINVAL,
-                    "peer transport requires an isolated-writeback FUSE workspace",
+                    libc::ENOSYS,
+                    "peer FUSE transport requires a FUSE-enabled dtfs binary",
                 ));
             }
             (
@@ -821,6 +1910,7 @@ fn run(args: Args) -> Result<()> {
         },
         ..Config::default()
     };
+    #[cfg(feature = "fuse")]
     let writeback_background =
         fuse_writeback_background(&args, raw_read_batch, config.max_inflight)?;
     let peer_page_reads = config.peer_page_reads;
@@ -859,6 +1949,11 @@ fn run(args: Args) -> Result<()> {
             )
         })?;
         let server = kernel::endpoint(server)?;
+        let data_server = args
+            .options
+            .get("kernel-data-server")
+            .map(|raw| kernel::endpoint(raw))
+            .transpose()?;
         // A01-C3: when --endpoint is present the mount owner can learn the
         // server write policy. A kernel client left at the durable default
         // against an fsync=memory server receives memory-visible FSYNC
@@ -921,6 +2016,8 @@ fn run(args: Args) -> Result<()> {
                 .transpose()?,
             report_fstype: args.options.get("report-fstype").cloned(),
             cache_disk,
+            data_server,
+            statfs_usage: args.options.get("statfs-usage").cloned(),
             fsync_memory: match args.options.get("fsync").map(String::as_str) {
                 None => false,
                 Some("durable") => {
@@ -1099,16 +2196,157 @@ fn run(args: Args) -> Result<()> {
     match command {
         "mount" => {
             if args.options.contains_key("kernel-server")
+                || args.options.contains_key("kernel-data-server")
                 || args.options.contains_key("rpc-slots")
                 || args.options.contains_key("root-ino")
-                || args.options.contains_key("read-only")
                 || args.options.contains_key("sock-buf-bytes")
                 || args.options.contains_key("local-meta")
                 || args.options.contains_key("dirty-age-ms")
                 || args.options.contains_key("meta-batch")
                 || args.options.contains_key("report-fstype")
+                || args.options.contains_key("statfs-usage")
                 || args.options.contains_key("fsync")
             {
+                return Err(Error::new(
+                    libc::EINVAL,
+                    "kernel-only options cannot be used with FUSE",
+                ));
+            }
+            #[cfg(not(feature = "fuse"))]
+            {
+                let _ = (
+                    proto_token,
+                    rpc_endpoint,
+                    rpc_connections,
+                    rpc_concurrency,
+                    timeout_seconds,
+                    raw_read_batch,
+                    raw_write_batch,
+                    peer_reads,
+                );
+                return Err(Error::new(
+                    libc::ENOSYS,
+                    "FUSE mount support is not compiled into this kernel-only dtfs binary; install the dtfs-csi-fuse driver image to use --driver fuse",
+                ));
+            }
+            #[cfg(feature = "fuse")]
+            {
+            let engine_hint = parse_fuse_engine_hint(&args)?;
+            let exclusive = bool_option(&args, "exclusive")?;
+            let allow_weakened_fsync = bool_option(&args, "allow-weakened-fsync")?;
+            let allow_other = bool_option(&args, "allow-other")?;
+
+            let has_explicit_legacy_writeback = args.options.contains_key("writeback-flush-ms")
+                || args.options.contains_key("writeback-queue-bytes")
+                || args.options.contains_key("writeback-max-background");
+
+            let (selected_engine, prefetched_policy, status_probe_err) = match engine_hint {
+                FuseEngineHint::ExplicitLegacy => (SelectedFuseEngine::Legacy, None, None),
+                FuseEngineHint::ExplicitV2(mode) => (SelectedFuseEngine::V2(mode), None, None),
+                FuseEngineHint::Auto => match client.rpc_idempotent("status", json!({})) {
+                    Ok(status) => {
+                        let metadata_only =
+                            status.get("metadata_only").and_then(Value::as_bool) == Some(true);
+                        if has_explicit_legacy_writeback {
+                            if metadata_only {
+                                return Err(Error::new(
+                                    libc::EINVAL,
+                                    "server runs in metadata_only mode (Direct-BOS FUSE v2 required), \
+                                     which is incompatible with legacy writeback flags (--writeback-flush-ms / \
+                                     --writeback-queue-bytes / --writeback-max-background); drop those flags \
+                                     or use FUSE v2 tuning flags (--flush-interval-ms / --flush-dirty-bytes / --fuse-max-background)",
+                                ));
+                            }
+                            (SelectedFuseEngine::Legacy, Some(status), None)
+                        } else {
+                            let engine = select_auto_fuse_engine(Some(&status));
+                            (engine, Some(status), None)
+                        }
+                    }
+                    Err(err) if err.code == libc::EACCES || err.code == libc::EPERM => {
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "dtfs: warning: status probe to {endpoint} failed during FUSE engine auto-detection: {err}"
+                        );
+                        (SelectedFuseEngine::Legacy, None, Some(err))
+                    }
+                },
+            };
+
+            if let SelectedFuseEngine::V2(data_plane_mode) = selected_engine {
+                let ignored_legacy = ignored_legacy_flags_for_v2(&args);
+                if !ignored_legacy.is_empty() {
+                    let flags = ignored_legacy
+                        .iter()
+                        .map(|opt| format!("--{opt}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    eprintln!(
+                        "dtfs: warning: legacy FUSE option(s) {flags} are ignored by FUSE v2 (Direct-BOS); \
+                         use FUSE v2 flags (--cache-dir, --ram-write-bytes, --ram-read-bytes, --disk-cache-bytes, etc.)"
+                    );
+                }
+                let mountpoint = Path::new(args.word(1)?);
+                let mut cfg = build_fuse_v2_config(
+                    &args,
+                    &endpoint,
+                    &rpc_endpoint,
+                    proto_token,
+                    mountpoint,
+                    data_plane_mode,
+                    exclusive,
+                    allow_other,
+                    timeout_seconds,
+                )?;
+                let policy =
+                    prefetched_policy.or_else(|| client.rpc_idempotent("status", json!({})).ok());
+                if !args.options.contains_key("rpc-endpoint") {
+                    let (resolved_rpc, rpc_warning) =
+                        resolve_default_rpc_endpoint(None, &endpoint, policy.as_ref());
+                    if let Some(warning) = rpc_warning {
+                        eprintln!("{warning}");
+                    }
+                    cfg.meta_grpc_endpoint = normalize_rpc_endpoint(&resolved_rpc)?;
+                }
+                let server_fsync = policy
+                    .as_ref()
+                    .and_then(|status| status.get("fsync_policy"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                cfg.fsync_memory =
+                    check_server_fsync(server_fsync.as_deref(), allow_weakened_fsync)?;
+                let interfaces: Vec<String> = policy
+                    .as_ref()
+                    .and_then(|status| status.get("capabilities"))
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let _cache_lock = if matches!(
+                    cfg.data_plane_mode,
+                    dtfs_fuse::v2::data_plane::DataPlaneMode::Embedded
+                ) {
+                    Some(acquire_v2_cache_dir_lock(Path::new(
+                        &cfg.clientd_config.cache_dir,
+                    ))?)
+                } else {
+                    None
+                };
+                let (contract_line, contract_doc) =
+                    build_v2_mount_contract(&cfg, server_fsync, interfaces);
+                let _contract_guard =
+                    publish_v2_mount_contract(mountpoint, &contract_line, &contract_doc);
+                drop(client);
+                return dtfs_fuse::v2::fs::mount_v2(cfg).map_err(|e| Error::new(e.code, e.message));
+            }
+
+            if args.options.contains_key("read-only") {
                 return Err(Error::new(
                     libc::EINVAL,
                     "kernel-only options cannot be used with FUSE",
@@ -1157,9 +2395,29 @@ fn run(args: Args) -> Result<()> {
             } else {
                 None
             };
-            let claim_mount = fuse_claim_mount(cache_profile, bool_option(&args, "exclusive")?)?;
+            let claim_mount = fuse_claim_mount(cache_profile, exclusive)?;
+            if let Some(err) = status_probe_err {
+                return Err(Error::new(
+                    err.code,
+                    format!(
+                        "cannot auto-detect FUSE engine from {endpoint} status RPC: {}; \
+                         pass --fuse-engine legacy or --fuse-engine v2 explicitly to bypass auto-detection",
+                        err.message
+                    ),
+                ));
+            }
+            let effective_rpc_endpoint = if args.options.contains_key("rpc-endpoint") {
+                rpc_endpoint.clone()
+            } else {
+                let (resolved, warning) =
+                    resolve_default_rpc_endpoint(None, &endpoint, prefetched_policy.as_ref());
+                if let Some(warning) = warning {
+                    eprintln!("{warning}");
+                }
+                resolved
+            };
             let meta = std::sync::Arc::new(dtfs_client::FuseClient::connect(
-                &rpc_endpoint,
+                &effective_rpc_endpoint,
                 proto_token,
                 checked_usize(rpc_connections)?,
                 checked_usize(rpc_concurrency)?,
@@ -1188,28 +2446,14 @@ fn run(args: Args) -> Result<()> {
             // before mount(2). Every FUSE cache profile keeps a durable fsync
             // barrier, so an fsync=memory server silently weakens the
             // contract an application believes it has (A01-C3).
-            let policy = client.rpc_idempotent("status", json!({})).ok();
+            let policy =
+                prefetched_policy.or_else(|| client.rpc_idempotent("status", json!({})).ok());
             let server_fsync = policy
                 .as_ref()
                 .and_then(|status| status.get("fsync_policy"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            if server_fsync.as_deref() == Some("memory")
-                && !bool_option(&args, "allow-weakened-fsync")?
-            {
-                return Err(Error::new(
-                    libc::EINVAL,
-                    "server fsync=memory weakens the requested durable fsync barrier \
-                     (every FUSE cache profile keeps a durable barrier); pass \
-                     --allow-weakened-fsync true only for tmp-fs data whose loss is acceptable",
-                ));
-            }
-            if server_fsync.is_none() {
-                eprintln!(
-                    "dtfs: server did not report its fsync policy; the mount proceeds \
-                     assuming the durable barrier is honoured"
-                );
-            }
+            let _ = check_server_fsync(server_fsync.as_deref(), allow_weakened_fsync)?;
             let interfaces: Vec<String> = policy
                 .as_ref()
                 .and_then(|status| status.get("capabilities"))
@@ -1243,16 +2487,7 @@ fn run(args: Args) -> Result<()> {
                 &args.opt("root", "/"),
                 mountpoint,
                 checked_usize(args.number("max-entries", 262_144)?)?,
-                match args.opt("allow-other", "false").as_str() {
-                    "true" => true,
-                    "false" => false,
-                    _ => {
-                        return Err(Error::new(
-                            libc::EINVAL,
-                            "--allow-other must be true or false",
-                        ))
-                    }
-                },
+                allow_other,
                 cache_profile,
                 writeback_background,
                 flush_window,
@@ -1262,6 +2497,7 @@ fn run(args: Args) -> Result<()> {
                 snap_admin,
                 Some(contract),
             )
+            }
         }
         "tree-hash" => {
             let parallel = args.number("parallel", 16)?;
@@ -1299,8 +2535,19 @@ fn run(args: Args) -> Result<()> {
                 .ok_or_else(|| {
                     Error::new(libc::EINVAL, "contract needs --mount PATH (or PATH)")
                 })?;
-            let path = dtfs_fuse::default_contract_path(Path::new(mount));
-            let value = load_mount_contract(&path)?;
+            let primary = default_contract_path(Path::new(mount));
+            let (path, value) = match load_mount_contract(&primary) {
+                Ok(value) => (primary, value),
+                Err(primary_err) if primary_err.code == libc::ENOENT => {
+                    let fallback = fallback_contract_path(Path::new(mount));
+                    if fallback.exists() {
+                        (fallback.clone(), load_mount_contract(&fallback)?)
+                    } else {
+                        return Err(primary_err);
+                    }
+                }
+                Err(err) => return Err(err),
+            };
             if json_mode {
                 output(stable_contract_json(&value, &path)?)
             } else {
@@ -1812,7 +3059,7 @@ fn snap_target_for_mount(
     if entry.fstype == "dtfs" {
         return SnapAdminTarget::KernelMount(entry.mountpoint.clone());
     }
-    let socket = dtfs_fuse::default_snap_admin_socket(&entry.mountpoint);
+    let socket = default_snap_admin_socket(&entry.mountpoint);
     if socket_exists(&socket) {
         SnapAdminTarget::Socket {
             socket,
@@ -1992,7 +3239,7 @@ fn snap_admin_required_error(target: &SnapAdminTarget, usage: &str) -> Error {
             ),
         ),
         SnapAdminTarget::MissingSocket { mountpoint, socket } => {
-            let contract_path = dtfs_fuse::default_contract_path(mountpoint);
+            let contract_path = default_contract_path(mountpoint);
             if let Some(profile) = fuse_contract_profile_from(&contract_path)
                 .filter(|profile| profile != "isolated-writeback")
             {
@@ -4267,6 +5514,778 @@ mod tests {
         assert_eq!(err.code, libc::EOPNOTSUPP);
         assert!(err.message.contains("isolated-writeback"), "{}", err.message);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fuse_v2_engine_selection_handles_explicit_triggers_auto_and_conflicts() {
+        use dtfs_fuse::v2::data_plane::DataPlaneMode;
+        let parse =
+            |words: &[&str]| Args::parse(words.iter().map(|w| (*w).to_owned())).unwrap();
+
+        // Default with no v2 flags stays Auto.
+        assert_eq!(
+            parse_fuse_engine_hint(&parse(&["mount", "/mnt"])).unwrap(),
+            FuseEngineHint::Auto
+        );
+        // Explicit legacy forms.
+        for words in [
+            vec!["mount", "/mnt", "--fuse-engine", "legacy"],
+            vec!["mount", "/mnt", "--data-plane", "legacy"],
+            vec!["mount", "/mnt", "--direct-bos", "false"],
+        ] {
+            assert_eq!(
+                parse_fuse_engine_hint(&parse(&words)).unwrap(),
+                FuseEngineHint::ExplicitLegacy,
+                "{words:?}"
+            );
+        }
+        // Explicit v2 -> embedded by default.
+        assert_eq!(
+            parse_fuse_engine_hint(&parse(&["mount", "/mnt", "--fuse-engine", "v2"])).unwrap(),
+            FuseEngineHint::ExplicitV2(DataPlaneMode::Embedded)
+        );
+        // --direct-bos true forces v2 + embedded unless --data-plane explicitly set.
+        assert_eq!(
+            parse_fuse_engine_hint(&parse(&["mount", "/mnt", "--direct-bos", "true"])).unwrap(),
+            FuseEngineHint::ExplicitV2(DataPlaneMode::Embedded)
+        );
+        assert_eq!(
+            parse_fuse_engine_hint(&parse(&[
+                "mount",
+                "/mnt",
+                "--direct-bos",
+                "true",
+                "--data-plane",
+                "clientd",
+                "--clientd-addr",
+                "127.0.0.1:8945",
+            ]))
+            .unwrap(),
+            FuseEngineHint::ExplicitV2(DataPlaneMode::ExternalClientd(
+                "127.0.0.1:8945".parse().unwrap()
+            ))
+        );
+        // --data-plane clientd defaults --clientd-addr to 127.0.0.1:7945.
+        assert_eq!(
+            parse_fuse_engine_hint(&parse(&["mount", "/mnt", "--data-plane", "clientd"])).unwrap(),
+            FuseEngineHint::ExplicitV2(DataPlaneMode::ExternalClientd(
+                "127.0.0.1:7945".parse().unwrap()
+            ))
+        );
+        // --clientd-addr alone selects v2 + ExternalClientd.
+        assert_eq!(
+            parse_fuse_engine_hint(&parse(&["mount", "/mnt", "--clientd-addr", "127.0.0.1:9945"]))
+                .unwrap(),
+            FuseEngineHint::ExplicitV2(DataPlaneMode::ExternalClientd(
+                "127.0.0.1:9945".parse().unwrap()
+            ))
+        );
+        // Any v2-only trigger option automatically selects v2.
+        for (opt, val) in [
+            ("--cache-dir", "/tmp/dtfs-cache"),
+            ("--metrics-listen", "127.0.0.1:9100"),
+            ("--fuse-workers", "8"),
+            ("--fuse-passthrough", "on"),
+            ("--fuse-io-uring", "off"),
+            ("--fuse-splice", "auto"),
+            ("--ram-write-bytes", "67108864"),
+            ("--ram-read-bytes", "67108864"),
+            ("--disk-cache-bytes", "1073741824"),
+            ("--pack-target-bytes", "4194304"),
+            ("--flush-interval-ms", "100"),
+            ("--flush-dirty-bytes", "4194304"),
+            ("--bos-max-concurrency", "16"),
+            ("--bos-access-key-env", "MY_AK"),
+            ("--bos-secret-key-env", "MY_SK"),
+            ("--fuse-max-background", "256"),
+            ("--fuse-writeback", "false"),
+            ("--fuse-request-timeout", "120"),
+        ] {
+            assert_eq!(
+                parse_fuse_engine_hint(&parse(&["mount", "/mnt", opt, val])).unwrap(),
+                FuseEngineHint::ExplicitV2(DataPlaneMode::Embedded),
+                "{opt}={val}"
+            );
+        }
+        // Auto-selection from HTTP status JSON.
+        assert_eq!(
+            select_auto_fuse_engine(Some(&json!({"direct_bos": true, "metadata_only": false}))),
+            SelectedFuseEngine::V2(DataPlaneMode::Embedded)
+        );
+        assert_eq!(
+            select_auto_fuse_engine(Some(&json!({"direct_bos": false, "metadata_only": true}))),
+            SelectedFuseEngine::V2(DataPlaneMode::Embedded)
+        );
+        assert_eq!(
+            select_auto_fuse_engine(Some(&json!({"direct_bos": false, "metadata_only": false}))),
+            SelectedFuseEngine::Legacy
+        );
+        assert_eq!(select_auto_fuse_engine(None), SelectedFuseEngine::Legacy);
+
+        // Contradictions fail closed with EINVAL.
+        for bad in [
+            vec!["mount", "/mnt", "--fuse-engine", "v2", "--data-plane", "legacy"],
+            vec!["mount", "/mnt", "--fuse-engine", "v2", "--direct-bos", "false"],
+            vec!["mount", "/mnt", "--fuse-engine", "legacy", "--direct-bos", "true"],
+            vec!["mount", "/mnt", "--fuse-engine", "legacy", "--data-plane", "embedded"],
+            vec!["mount", "/mnt", "--fuse-engine", "legacy", "--cache-dir", "/tmp/c"],
+            vec!["mount", "/mnt", "--data-plane", "legacy", "--fuse-workers", "4"],
+            vec!["mount", "/mnt", "--direct-bos", "false", "--metrics-listen", "127.0.0.1:9100"],
+            vec![
+                "mount",
+                "/mnt",
+                "--data-plane",
+                "embedded",
+                "--clientd-addr",
+                "127.0.0.1:7945",
+            ],
+        ] {
+            let err = parse_fuse_engine_hint(&parse(&bad)).unwrap_err();
+            assert_eq!(err.code, libc::EINVAL, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn fuse_v2_config_maps_all_flags_defaults_and_overrides() {
+        use dtfs_fuse::v2::data_plane::DataPlaneMode;
+        use dtfs_fuse::v2::fs::CoherenceMode;
+        let parse =
+            |words: &[&str]| Args::parse(words.iter().map(|w| (*w).to_owned())).unwrap();
+
+        // Defaults for v2 (rpc_max_connections=4, rpc_concurrency=64, ttl=1000ms, SharedCoherent).
+        let args = parse(&["mount", "/mnt/v2", "--fuse-engine", "v2"]);
+        let cfg = build_fuse_v2_config(
+            &args,
+            "http://127.0.0.1:7940/",
+            "127.0.0.1:7941",
+            "tok-1".into(),
+            Path::new("/mnt/v2"),
+            DataPlaneMode::Embedded,
+            false,
+            false,
+            30,
+        )
+        .unwrap();
+        assert_eq!(cfg.meta_http_endpoint, "http://127.0.0.1:7940");
+        assert_eq!(cfg.meta_grpc_endpoint, "http://127.0.0.1:7941");
+        assert_eq!(cfg.token, "tok-1");
+        assert_eq!(cfg.root_path, "/");
+        assert!(!cfg.read_only);
+        assert!(!cfg.exclusive);
+        assert_eq!(cfg.initial_coherence_mode, CoherenceMode::SharedCoherent);
+        assert_eq!(cfg.metadata_ttl, Duration::from_millis(1000));
+        assert_eq!(cfg.max_inodes, 262_144);
+        assert_eq!(cfg.max_dir_entries, 524_288);
+        assert_eq!(cfg.rpc_max_connections, 4);
+        assert_eq!(cfg.rpc_concurrency, 64);
+        assert!(!cfg.writeback_cache);
+        assert!(cfg.splice);
+        assert!(cfg.passthrough);
+        assert!(cfg.io_uring);
+        assert_eq!(cfg.request_timeout_secs, 300);
+        assert_eq!(cfg.metrics_listen, None);
+        assert_eq!(cfg.clientd_config.server_http, "http://127.0.0.1:7940");
+        assert_eq!(cfg.clientd_config.token.as_deref(), Some("tok-1"));
+        assert!(!cfg.clientd_config.cache_dir.is_empty());
+
+        // Full explicit overrides (including --exclusive without isolated-writeback and --read-only).
+        let args = parse(&[
+            "mount",
+            "/mnt/v2",
+            "--fuse-engine",
+            "v2",
+            "--root",
+            "/sub",
+            "--exclusive",
+            "true",
+            "--read-only",
+            "true",
+            "--allow-other",
+            "true",
+            "--cache-dir",
+            "/tmp/custom-v2-cache",
+            "--ram-write-bytes",
+            "134217728",
+            "--ram-read-bytes",
+            "67108864",
+            "--disk-cache-bytes",
+            "2147483648",
+            "--pack-target-bytes",
+            "4194304",
+            "--flush-interval-ms",
+            "150",
+            "--flush-dirty-bytes",
+            "4194304",
+            "--bos-max-concurrency",
+            "24",
+            "--bos-access-key-env",
+            "CUSTOM_BOS_AK",
+            "--bos-secret-key-env",
+            "CUSTOM_BOS_SK",
+            "--fuse-workers",
+            "12",
+            "--fuse-max-background",
+            "256",
+            "--fuse-writeback",
+            "false",
+            "--fuse-splice",
+            "off",
+            "--fuse-passthrough",
+            "false",
+            "--fuse-io-uring",
+            "on",
+            "--fuse-request-timeout",
+            "180",
+            "--metrics-listen",
+            "127.0.0.1:9199",
+            "--coherence-endpoint",
+            "127.0.0.1:17930",
+            "--coherence-lease-ttl-secs",
+            "90",
+            "--metadata-ttl-ms",
+            "5000",
+            "--max-entries",
+            "100000",
+            "--rpc-connections",
+            "8",
+            "--rpc-concurrency",
+            "128",
+        ]);
+        let cfg = build_fuse_v2_config(
+            &args,
+            "http://127.0.0.1:7940",
+            "http://127.0.0.1:7941",
+            "tok-2".into(),
+            Path::new("/mnt/v2"),
+            DataPlaneMode::Embedded,
+            true,
+            true,
+            45,
+        )
+        .unwrap();
+        assert_eq!(cfg.root_path, "/sub");
+        assert!(cfg.exclusive);
+        assert!(cfg.read_only);
+        assert!(cfg.allow_other);
+        assert_eq!(cfg.initial_coherence_mode, CoherenceMode::SingleWriter);
+        assert_eq!(cfg.clientd_config.cache_dir, "/tmp/custom-v2-cache");
+        assert_eq!(cfg.clientd_config.ram_write_bytes, 134_217_728);
+        assert_eq!(cfg.clientd_config.ram_read_bytes, 67_108_864);
+        assert_eq!(cfg.clientd_config.disk_cache_bytes, 2_147_483_648);
+        assert_eq!(cfg.clientd_config.pack_target_bytes, 4_194_304);
+        assert_eq!(cfg.clientd_config.flush_interval_ms, 150);
+        assert_eq!(cfg.clientd_config.flush_dirty_bytes, 4_194_304);
+        assert_eq!(cfg.clientd_config.bos_max_concurrency, 24);
+        assert_eq!(cfg.clientd_config.bos_access_key_env, "CUSTOM_BOS_AK");
+        assert_eq!(cfg.clientd_config.bos_secret_key_env, "CUSTOM_BOS_SK");
+        assert_eq!(cfg.fuse_workers, 12);
+        assert_eq!(cfg.max_background, 256);
+        assert_eq!(cfg.congestion_threshold, 192);
+        assert!(!cfg.writeback_cache);
+        assert!(!cfg.splice);
+        assert!(!cfg.passthrough);
+        assert!(cfg.io_uring);
+        assert_eq!(cfg.request_timeout_secs, 180);
+        assert_eq!(cfg.metrics_listen, Some("127.0.0.1:9199".parse().unwrap()));
+        assert_eq!(
+            cfg.coherence_endpoint.as_deref(),
+            Some("http://127.0.0.1:17930")
+        );
+        assert_eq!(cfg.coherence_lease_ttl_secs, 90);
+        assert_eq!(cfg.metadata_ttl, Duration::from_millis(5000));
+        assert_eq!(cfg.max_inodes, 100_000);
+        assert_eq!(cfg.max_dir_entries, 200_000);
+        assert_eq!(cfg.rpc_max_connections, 8);
+        assert_eq!(cfg.rpc_concurrency, 128);
+        assert_eq!(cfg.rpc_timeout, Duration::from_secs(45));
+    }
+
+    #[test]
+    fn fuse_v2_rpc_endpoint_normalization_handles_bare_and_url_forms() {
+        assert_eq!(
+            normalize_rpc_endpoint("127.0.0.1:7941").unwrap(),
+            "http://127.0.0.1:7941"
+        );
+        assert_eq!(
+            normalize_rpc_endpoint("http://127.0.0.1:7941").unwrap(),
+            "http://127.0.0.1:7941"
+        );
+        assert_eq!(
+            normalize_rpc_endpoint("http://127.0.0.1:7941/").unwrap(),
+            "http://127.0.0.1:7941"
+        );
+        assert_eq!(
+            normalize_rpc_endpoint("https://meta.internal:7941/").unwrap(),
+            "https://meta.internal:7941"
+        );
+        for bad in ["", "   ", "http://", "ftp://127.0.0.1:7941", "127.0.0.1 7941"] {
+            assert_eq!(normalize_rpc_endpoint(bad).unwrap_err().code, libc::EINVAL, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn fuse_v2_flags_fail_closed_on_invalid_values_and_non_fuse_commands() {
+        let parse =
+            |words: &[&str]| Args::parse(words.iter().map(|w| (*w).to_owned())).unwrap();
+
+        // Rejected on non-mount and kernel mount commands.
+        for words in [
+            vec!["stat", "/", "--fuse-engine", "v2"],
+            vec!["mount", "/mnt", "--driver", "kernel", "--fuse-engine", "v2"],
+            vec!["mount", "/mnt", "--driver", "kernel", "--cache-dir", "/tmp/c"],
+            vec!["ls", "/", "--metrics-listen", "127.0.0.1:9100"],
+        ] {
+            let err = run(parse(&words)).unwrap_err();
+            assert_eq!(err.code, libc::EINVAL, "{words:?}");
+            assert!(err.message.contains("FUSE mounts"), "{words:?}: {}", err.message);
+        }
+
+        // Invalid values for every v2 flag fail with EINVAL before any I/O.
+        for (opt, val) in [
+            ("--fuse-engine", "v3"),
+            ("--direct-bos", "yes"),
+            ("--data-plane", "unknown"),
+            ("--clientd-addr", "not-an-addr"),
+            ("--metrics-listen", "bad:addr"),
+            ("--coherence-endpoint", "ftp://127.0.0.1:17930"),
+            ("--coherence-lease-ttl-secs", "5"),
+            ("--coherence-lease-ttl-secs", "301"),
+            ("--fuse-workers", "0"),
+            ("--fuse-workers", "33"),
+            ("--fuse-max-background", "0"),
+            ("--fuse-max-background", "70000"),
+            ("--fuse-writeback", "yes"),
+            ("--fuse-splice", "maybe"),
+            ("--fuse-passthrough", "1"),
+            ("--fuse-io-uring", "yes"),
+            ("--fuse-request-timeout", "70000"),
+            ("--ram-write-bytes", "0"),
+            ("--pack-target-bytes", "0"),
+            ("--flush-interval-ms", "0"),
+            ("--flush-dirty-bytes", "0"),
+            ("--bos-max-concurrency", "0"),
+            ("--bos-max-concurrency", "2000"),
+            ("--bos-access-key-env", "BAD=NAME"),
+            ("--bos-secret-key-env", ""),
+            ("--cache-dir", ""),
+            ("--read-only", "maybe"),
+            ("--metadata-ttl-ms", "30001"),
+            ("--max-entries", "0"),
+        ] {
+            let words = if opt == "--fuse-engine" {
+                vec!["mount", "/not-a-test-mount", opt, val]
+            } else {
+                vec!["mount", "/not-a-test-mount", "--fuse-engine", "v2", opt, val]
+            };
+            let err = run(parse(&words)).unwrap_err();
+            assert_eq!(err.code, libc::EINVAL, "{opt}={val}: {}", err.message);
+        }
+
+        // Legacy FUSE still rejects --read-only with the legacy kernel-only error.
+        let err = run(parse(&[
+            "mount",
+            "/not-a-test-mount",
+            "--fuse-engine",
+            "legacy",
+            "--read-only",
+            "true",
+        ]))
+        .unwrap_err();
+        assert_eq!(err.code, libc::EINVAL);
+        assert!(err.message.contains("kernel-only"), "{}", err.message);
+    }
+
+    #[test]
+    fn fuse_v2_enforces_allow_weakened_fsync_on_explicit_and_auto_direct_bos() {
+        let (endpoint, stop, worker) = rpc_fixture(|_, request| {
+            assert_eq!(request["op"], "status");
+            json!({
+                "ok": true,
+                "result": {
+                    "direct_bos": true,
+                    "metadata_only": true,
+                    "fsync_policy": "memory"
+                }
+            })
+        });
+        let parse =
+            |words: &[&str]| Args::parse(words.iter().map(|w| (*w).to_owned())).unwrap();
+
+        // Explicit --fuse-engine v2 with --exclusive true and --read-only true reaches fsync gate
+        // and refuses fsync=memory without --allow-weakened-fsync true (A01-C3).
+        let err = run(parse(&[
+            "mount",
+            "/not-a-test-mount",
+            "--fuse-engine",
+            "v2",
+            "--endpoint",
+            &endpoint,
+            "--exclusive",
+            "true",
+            "--read-only",
+            "true",
+        ]))
+        .unwrap_err();
+        assert_eq!(err.code, libc::EINVAL);
+        assert!(
+            err.message.contains("allow-weakened-fsync"),
+            "expected fsync refusal, got: {}",
+            err.message
+        );
+
+        // Default --fuse-engine auto probes HTTP status, detects direct_bos=true, selects v2
+        // (accepting --exclusive true and --read-only true without isolated-writeback), and
+        // enforces the same fsync=memory gate!
+        let err = run(parse(&[
+            "mount",
+            "/not-a-test-mount",
+            "--endpoint",
+            &endpoint,
+            "--exclusive",
+            "true",
+            "--read-only",
+            "true",
+        ]))
+        .unwrap_err();
+        assert_eq!(err.code, libc::EINVAL);
+        assert!(
+            err.message.contains("allow-weakened-fsync"),
+            "expected auto-selected v2 fsync refusal, got: {}",
+            err.message
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), 2, "each mount should issue exactly one status RPC");
+    }
+
+    #[test]
+    fn default_v2_cache_dir_isolates_distinct_mountpoints_and_normalizes_same_mount() {
+        let dir_a = default_v2_cache_dir(Path::new("/mnt/dtfs-a"));
+        let dir_b = default_v2_cache_dir(Path::new("/mnt/dtfs-b"));
+        assert_ne!(dir_a, dir_b, "distinct mountpoints must not share a cache dir");
+        assert_eq!(
+            dir_a,
+            default_v2_cache_dir(Path::new("/mnt/dtfs-a/")),
+            "trailing slash must hash identically"
+        );
+        assert_eq!(
+            dir_a,
+            default_v2_cache_dir(Path::new("/mnt//./dtfs-a")),
+            "redundant separators must hash identically"
+        );
+        let leaf = Path::new(&dir_a).file_name().unwrap().to_str().unwrap();
+        assert_eq!(leaf.len(), 16);
+        assert!(leaf.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn acquire_v2_cache_dir_lock_prevents_concurrent_live_mount_collision() {
+        let dir = std::env::temp_dir().join(format!(
+            "dtfs-cli-v2-lock-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let first = acquire_v2_cache_dir_lock(&dir).unwrap();
+        let err = acquire_v2_cache_dir_lock(&dir).unwrap_err();
+        assert_eq!(err.code, libc::EBUSY);
+        assert!(err.message.contains("--cache-dir"), "{}", err.message);
+        drop(first);
+        let second = acquire_v2_cache_dir_lock(&dir).unwrap();
+        drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_mount_path_without_stat_handles_symlinks_and_nonexistent_leaf() {
+        use std::os::unix::fs::symlink;
+        assert_eq!(
+            normalize_mount_path_without_stat(Path::new("/mnt//a/./b/../c/")),
+            std::path::PathBuf::from("/mnt/a/c")
+        );
+        assert_eq!(
+            normalize_mount_path_without_stat(Path::new("/")),
+            std::path::PathBuf::from("/")
+        );
+        let root = std::env::temp_dir().join(format!(
+            "dtfs-cli-norm-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real_parent = root.join("real-parent");
+        std::fs::create_dir_all(&real_parent).unwrap();
+        let link_parent = root.join("link-parent");
+        symlink(&real_parent, &link_parent).unwrap();
+        let canon_real_parent = std::fs::canonicalize(&real_parent).unwrap();
+        // Parent symlink resolves without requiring leaf to exist or be stat'able.
+        assert_eq!(
+            normalize_mount_path_without_stat(&link_parent.join("dead-mount")),
+            canon_real_parent.join("dead-mount")
+        );
+        // Final symlink pointing to a non-existent/unstatable mount target resolves via read_link.
+        let link_leaf = root.join("link-leaf");
+        symlink(real_parent.join("dead-target"), &link_leaf).unwrap();
+        assert_eq!(
+            normalize_mount_path_without_stat(&link_leaf),
+            canon_real_parent.join("dead-target")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unmount_lazy_flag_parses_all_forms_and_rejects_non_unmount() {
+        let parse =
+            |words: &[&str]| Args::parse(words.iter().map(|w| (*w).to_owned())).unwrap();
+        // Bare --lazy before positional MOUNTPOINT must not swallow MOUNTPOINT.
+        let a = parse(&["unmount", "--lazy", "/mnt/dead"]);
+        assert_eq!(a.words, vec!["unmount", "/mnt/dead"]);
+        assert_eq!(a.opt("lazy", "false"), "true");
+        let b = parse(&["unmount", "/mnt/dead", "--lazy"]);
+        assert_eq!(b.words, vec!["unmount", "/mnt/dead"]);
+        assert_eq!(b.opt("lazy", "false"), "true");
+        let c = parse(&["unmount", "/mnt/dead", "--lazy", "false"]);
+        assert_eq!(c.words, vec!["unmount", "/mnt/dead"]);
+        assert_eq!(c.opt("lazy", "true"), "false");
+        let d = parse(&["unmount", "/mnt/dead", "--lazy=maybe"]);
+        assert_eq!(run(d).unwrap_err().code, libc::EINVAL);
+        let non_unmount = parse(&["mount", "/not-a-test-mount", "--lazy"]);
+        let err = run(non_unmount).unwrap_err();
+        assert_eq!(err.code, libc::EINVAL);
+        assert!(err.message.contains("--lazy"), "{}", err.message);
+    }
+
+    #[test]
+    fn fuse_mount_rejects_kernel_data_server_and_validates_v2_root() {
+        let parse =
+            |words: &[&str]| Args::parse(words.iter().map(|w| (*w).to_owned())).unwrap();
+        let err = run(parse(&[
+            "mount",
+            "/not-a-test-mount",
+            "--kernel-data-server",
+            "127.0.0.1:7945",
+        ]))
+        .unwrap_err();
+        assert_eq!(err.code, libc::EINVAL);
+        assert!(err.message.contains("kernel-only"), "{}", err.message);
+
+        assert_eq!(validate_mount_root("/").unwrap(), "/");
+        assert_eq!(validate_mount_root("/work").unwrap(), "/work");
+        assert_eq!(validate_mount_root("/work/sub/").unwrap(), "/work/sub");
+        for bad in ["", "work", "/.", "/..", "/a/./b", "/a/../b", "//a", "/a//b", "///"] {
+            assert_eq!(
+                validate_mount_root(bad).unwrap_err().code,
+                libc::EINVAL,
+                "expected EINVAL for --root {bad:?}"
+            );
+            let err = run(parse(&[
+                "mount",
+                "/not-a-test-mount",
+                "--fuse-engine",
+                "v2",
+                "--root",
+                bad,
+            ]))
+            .unwrap_err();
+            assert_eq!(err.code, libc::EINVAL, "run --root {bad:?}: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn fuse_v2_ignored_legacy_flags_and_rpc_endpoint_derivation() {
+        let parse =
+            |words: &[&str]| Args::parse(words.iter().map(|w| (*w).to_owned())).unwrap();
+        let args = parse(&[
+            "mount",
+            "/mnt/v2",
+            "--fuse-engine",
+            "v2",
+            "--cache-profile",
+            "compat",
+            "--cache-disk",
+            "/tmp/d",
+            "--cache-bytes",
+            "1048576",
+            "--data-transport",
+            "raw-http",
+            "--snap-admin",
+            "auto",
+            "--prefetch",
+            "false",
+        ]);
+        let ignored = ignored_legacy_flags_for_v2(&args);
+        for flag in [
+            "cache-profile",
+            "cache-disk",
+            "cache-bytes",
+            "data-transport",
+            "snap-admin",
+            "prefetch",
+        ] {
+            assert!(ignored.contains(&flag), "missing {flag} in {ignored:?}");
+        }
+
+        // Explicit --rpc-endpoint wins with no warning.
+        assert_eq!(
+            resolve_default_rpc_endpoint(Some("10.0.0.2:7941"), "http://10.0.0.1:7940", None),
+            ("10.0.0.2:7941".to_owned(), None)
+        );
+        // Server status rpc_endpoint / wildcard fuse_listen is honored.
+        assert_eq!(
+            resolve_default_rpc_endpoint(
+                None,
+                "http://192.0.2.10:7940",
+                Some(&json!({"rpc_endpoint": "192.0.2.10:7941"})),
+            ),
+            ("192.0.2.10:7941".to_owned(), None)
+        );
+        assert_eq!(
+            resolve_default_rpc_endpoint(
+                None,
+                "http://192.0.2.10:7940",
+                Some(&json!({"fuse_listen": "0.0.0.0:7941"})),
+            ),
+            ("192.0.2.10:7941".to_owned(), None)
+        );
+        // Non-loopback --endpoint without --rpc-endpoint derives host:7921 + warning.
+        let (derived, warn) =
+            resolve_default_rpc_endpoint(None, "http://192.0.2.10:7940", None);
+        assert_eq!(derived, "192.0.2.10:7921");
+        assert!(warn.as_deref().unwrap_or("").contains("192.0.2.10:7921"));
+        // Loopback --endpoint stays on default with no warning.
+        assert_eq!(
+            resolve_default_rpc_endpoint(None, "http://127.0.0.1:7940", None),
+            (dtfs_client::DEFAULT_RPC_ENDPOINT.to_owned(), None)
+        );
+    }
+
+    #[test]
+    fn fuse_v2_auto_engine_rejects_metadata_only_writeback_and_propagates_status_errors() {
+        let parse =
+            |words: &[&str]| Args::parse(words.iter().map(|w| (*w).to_owned())).unwrap();
+        // 1) metadata_only server with explicit legacy writeback flag fails with clear EINVAL.
+        let (endpoint, stop, worker) = rpc_fixture(|_, request| {
+            assert_eq!(request["op"], "status");
+            json!({
+                "ok": true,
+                "result": {
+                    "direct_bos": true,
+                    "metadata_only": true,
+                    "fsync_policy": "durable"
+                }
+            })
+        });
+        let err = run(parse(&[
+            "mount",
+            "/not-a-test-mount",
+            "--endpoint",
+            &endpoint,
+            "--cache-profile",
+            "isolated-writeback",
+            "--root",
+            "/work",
+            "--writeback-flush-ms",
+            "4",
+        ]))
+        .unwrap_err();
+        assert_eq!(err.code, libc::EINVAL);
+        assert!(err.message.contains("metadata_only"), "{}", err.message);
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(worker.join().unwrap().len(), 1);
+
+        // 2) Auth failure from status RPC propagates immediately instead of falling back to Legacy.
+        let (auth_ep, auth_stop, auth_worker) = rpc_fixture(|_, _| {
+            json!({
+                "ok": false,
+                "error": { "code": libc::EACCES, "message": "invalid token" }
+            })
+        });
+        let err = run(parse(&[
+            "mount",
+            "/not-a-test-mount",
+            "--endpoint",
+            &auth_ep,
+        ]))
+        .unwrap_err();
+        assert_eq!(err.code, libc::EACCES, "got: {}", err.message);
+        auth_stop.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(auth_worker.join().unwrap().len(), 1);
+
+        // 3) Unreachable endpoint in Auto mode propagates error instead of dialing default 127.0.0.1:7921.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let err = run(parse(&[
+            "mount",
+            "/not-a-test-mount",
+            "--endpoint",
+            &format!("http://{closed_addr}"),
+            "--timeout-seconds",
+            "2",
+        ]))
+        .unwrap_err();
+        assert!(
+            err.message.contains("auto-detect FUSE engine"),
+            "expected auto-detect propagation, got code={} msg={}",
+            err.code,
+            err.message
+        );
+    }
+
+    #[test]
+    fn fuse_v2_contract_sidecar_matches_stable_json_schema_and_cleans_up() {
+        let parse =
+            |words: &[&str]| Args::parse(words.iter().map(|w| (*w).to_owned())).unwrap();
+        let mnt = std::env::temp_dir().join(format!(
+            "dtfs-cli-v2-contract-mnt-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&mnt).unwrap();
+        let args = parse(&["mount", mnt.to_str().unwrap(), "--fuse-engine", "v2"]);
+        let cfg = build_fuse_v2_config(
+            &args,
+            "http://127.0.0.1:7940",
+            "127.0.0.1:7941",
+            "tok".into(),
+            &mnt,
+            dtfs_fuse::v2::data_plane::DataPlaneMode::Embedded,
+            true,
+            true,
+            30,
+        )
+        .unwrap();
+        let (line, doc) = build_v2_mount_contract(
+            &cfg,
+            Some("durable".into()),
+            vec!["direct_bos".into(), "fuse_grpc".into()],
+        );
+        assert!(line.contains("driver=fuse"), "{line}");
+        assert!(line.contains("claim=exclusive"), "{line}");
+        let guard = publish_v2_mount_contract(&mnt, &line, &doc);
+        let published = guard.0.clone().expect("contract sidecar should publish");
+        assert!(published.exists());
+        let loaded = load_mount_contract(&published).unwrap();
+        let stable = stable_contract_json(&loaded, &published).unwrap();
+        assert_eq!(stable["driver"], "fuse");
+        assert_eq!(stable["fsync"], "durable");
+        assert_eq!(stable["cache_profile"], "direct-bos-embedded");
+        assert_eq!(stable["claim"], "exclusive");
+        assert_eq!(stable["exclusive"], true);
+        assert_eq!(stable["write_ack"], "client-page-cache");
+        assert_eq!(stable["server_fsync"], "durable");
+        assert_eq!(stable["interfaces"], json!(["direct_bos", "fuse_grpc"]));
+        drop(guard);
+        assert!(!published.exists(), "ContractFileGuard must remove sidecar on drop");
+        let _ = std::fs::remove_dir_all(&mnt);
     }
 }
 

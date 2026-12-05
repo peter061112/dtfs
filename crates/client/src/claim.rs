@@ -5,7 +5,7 @@
 //! authority and the mount fails with that errno. Claim state lives in the
 //! authority's memory only: no quorum, no persistence, server restart means
 //! first-come-first-served (client-cache-exclusive.md §2).
-use crate::retry::is_transient;
+use crate::retry::{is_transient, is_transport_retryable, Backoff};
 use crate::{Client, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -208,6 +208,7 @@ impl ClaimLease {
         mount: u64,
     ) -> Result<Self> {
         let client = endpoint.into();
+        let started = Instant::now();
         let grant = client.claim(ino, exclusive, mount)?;
         // A3-26: subsequent Open/CreateOpen RPCs carry this mount so the
         // server leases the opened handles to it and reclaims them when the
@@ -222,7 +223,7 @@ impl ClaimLease {
             exclusive,
             epoch: grant.epoch,
             lease: Duration::from_secs(grant.lease_seconds as u64),
-            last_ok: Instant::now(),
+            last_ok: started,
         })
     }
 
@@ -273,6 +274,12 @@ impl ClaimLease {
         now.saturating_duration_since(self.last_ok) > self.lease
     }
 
+    /// Remaining headroom until this lease expires.
+    pub(crate) fn remaining(&self, now: Instant) -> Duration {
+        self.lease
+            .saturating_sub(now.saturating_duration_since(self.last_ok))
+    }
+
     pub fn release(&self) -> Result<()> {
         self.client.claim_release(self.ino, self.mount)
     }
@@ -297,7 +304,7 @@ fn classify_renewal(result: &Result<()>, expired: bool) -> RenewalAction {
     match result {
         Ok(()) => RenewalAction::Healthy,
         Err(error) if error.code == libc::EBUSY => RenewalAction::Degrade(error.clone()),
-        Err(error) if is_transient(error) => {
+        Err(error) if is_transient(error) || is_transport_retryable(error) => {
             if expired {
                 RenewalAction::Degrade(error.clone())
             } else {
@@ -337,11 +344,14 @@ impl ClaimGuard {
             .stack_size(256 * 1024)
             .spawn(move || {
                 let mut logged_retry = false;
+                let mut next_sleep = interval;
+                let mut retry_backoff =
+                    Backoff::new(Duration::from_millis(250), Duration::from_secs(1));
                 loop {
-                    if wait_stop(&thread_wake, &thread_stop, interval) {
+                    if wait_stop(&thread_wake, &thread_stop, next_sleep) {
                         break;
                     }
-                    let now = Instant::now();
+                    let pre_rpc = Instant::now();
                     let mut lease = match thread_lease.lock() {
                         Ok(lease) => lease,
                         Err(_) => {
@@ -349,18 +359,23 @@ impl ClaimGuard {
                             break;
                         }
                     };
-                    let renewal = lease.renew_at(now);
-                    let expired = lease.expired(now);
+                    let renewal = lease.renew_at(pre_rpc);
+                    let post_rpc = Instant::now();
+                    let expired = lease.expired(post_rpc);
+                    let remaining = lease.remaining(post_rpc);
                     let action = classify_renewal(&renewal, expired);
                     drop(lease);
                     match action {
                         RenewalAction::Healthy => {
                             logged_retry = false;
+                            retry_backoff.reset();
+                            next_sleep = interval;
                         }
                         RenewalAction::Retry(error) => {
-                            // Transport pressure: keep retrying until the
-                            // lease itself expires (bounded by the lease and
-                            // logged once per failure streak).
+                            // Transport pressure: keep retrying with short
+                            // backoff (no double sleep) until the lease itself
+                            // expires (bounded by the lease and logged once per
+                            // failure streak).
                             if !logged_retry {
                                 eprintln!(
                                     "dtfs-client: claim renewal failed (errno {}): {}; retrying within the lease",
@@ -368,9 +383,12 @@ impl ClaimGuard {
                                 );
                                 logged_retry = true;
                             }
-                            if wait_stop(&thread_wake, &thread_stop, Duration::from_secs(1)) {
-                                break;
-                            }
+                            let delay = retry_backoff.next_delay().min(interval);
+                            next_sleep = if remaining.is_zero() {
+                                Duration::from_millis(50)
+                            } else {
+                                delay.min(remaining).max(Duration::from_millis(50))
+                            };
                         }
                         RenewalAction::Degrade(error) => {
                             // A3-15: a denied claim (EBUSY) lands here even
@@ -544,8 +562,14 @@ mod tests {
         for code in [
             libc::ETIMEDOUT,
             libc::EHOSTUNREACH,
+            libc::ENETUNREACH,
             libc::EAGAIN,
+            libc::EWOULDBLOCK,
+            libc::EINTR,
             libc::ECONNRESET,
+            libc::ECONNREFUSED,
+            libc::EPIPE,
+            libc::ENOTCONN,
         ] {
             assert!(
                 matches!(
@@ -571,5 +595,181 @@ mod tests {
                 "errno {code}"
             );
         }
+    }
+
+    // P1-4: transient renewal failure must retry quickly without double-sleeping
+    // (1s + interval) and keep the mount healthy once the server responds.
+    #[test]
+    fn claim_guard_recovers_from_transient_failure_without_double_sleep() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_server = seen.clone();
+        let retry_gap = Arc::new(Mutex::new(None::<Duration>));
+        let retry_gap_server = retry_gap.clone();
+        let server = std::thread::spawn(move || {
+            let mut failed_at: Option<Instant> = None;
+            for step in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let mut b = [0u8; 1];
+                    if stream.read_exact(&mut b).is_err() {
+                        break;
+                    }
+                    head.push(b[0]);
+                }
+                let head_str = String::from_utf8_lossy(&head);
+                let len: usize = head_str
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length: ")
+                            .and_then(|v| v.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0u8; len];
+                let _ = stream.read_exact(&mut body);
+                seen_server.fetch_add(1, Ordering::AcqRel);
+                match step {
+                    0 => {
+                        // Lease = 12s => normal renewal interval = 3s.
+                        let resp = r#"{"ok":true,"result":{"epoch":5,"lease_seconds":12,"granted_flags":1}}"#;
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                            resp.len()
+                        )
+                        .unwrap();
+                    }
+                    1 => {
+                        // First renewal fails transiently with EOF/reset.
+                        failed_at = Some(Instant::now());
+                        drop(stream);
+                    }
+                    _ => {
+                        if let Some(at) = failed_at {
+                            *retry_gap_server.lock().unwrap() = Some(at.elapsed());
+                        }
+                        let resp = r#"{"ok":true,"result":{"epoch":5,"lease_seconds":12,"granted_flags":1}}"#;
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                            resp.len()
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        });
+
+        let client = Client::new(Config {
+            endpoints: vec![format!("http://{addr}")],
+            timeout: Duration::from_secs(2),
+            ..Config::default()
+        })
+        .unwrap();
+        let lease = ClaimLease::acquire(&client, 7, true, 0xCAFE).unwrap();
+        let guard = ClaimGuard::start(lease).unwrap();
+        let state = guard.state();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while seen.load(Ordering::Acquire) < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(seen.load(Ordering::Acquire), 3, "retry did not run");
+        assert!(
+            !state.degraded(),
+            "transient renewal failure must recover without degrading the mount"
+        );
+        let gap = retry_gap
+            .lock()
+            .unwrap()
+            .expect("retry timestamp recorded");
+        // Interval is 3s; old double-sleep waited 1s + 3s = 4s. Short backoff
+        // retries in ~250ms, strictly under 1.5s.
+        assert!(
+            gap < Duration::from_millis(1500),
+            "claim renewal double-slept after failure: gap={gap:?}"
+        );
+        drop(guard);
+        server.join().unwrap();
+    }
+
+    // P1-4: lease expiry check must use post-RPC timestamp, not pre-RPC `now`.
+    #[test]
+    fn claim_guard_degrades_when_slow_failed_rpc_crosses_lease_expiry() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for step in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let mut b = [0u8; 1];
+                    if stream.read_exact(&mut b).is_err() {
+                        break;
+                    }
+                    head.push(b[0]);
+                }
+                let head_str = String::from_utf8_lossy(&head);
+                let len: usize = head_str
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length: ")
+                            .and_then(|v| v.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0u8; len];
+                let _ = stream.read_exact(&mut body);
+                if step == 0 {
+                    // Lease = 2s => first renewal starts at ~1s (pre-RPC unexpired).
+                    let resp = r#"{"ok":true,"result":{"epoch":8,"lease_seconds":2,"granted_flags":1}}"#;
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                        resp.len()
+                    )
+                    .unwrap();
+                } else {
+                    // Stall past lease expiry (1.3s > remaining 1s), then drop.
+                    std::thread::sleep(Duration::from_millis(1300));
+                    drop(stream);
+                }
+            }
+        });
+
+        let client = Client::new(Config {
+            endpoints: vec![format!("http://{addr}")],
+            timeout: Duration::from_secs(3),
+            ..Config::default()
+        })
+        .unwrap();
+        let lease = ClaimLease::acquire(&client, 7, true, 0xBEEF).unwrap();
+        let guard = ClaimGuard::start(lease).unwrap();
+        let state = guard.state();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !state.degraded() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            state.degraded(),
+            "post-RPC expiry must immediately degrade the mount"
+        );
+        drop(guard);
+        server.join().unwrap();
     }
 }

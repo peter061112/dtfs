@@ -256,7 +256,7 @@ fn entry_wire_bytes(name: &[u8]) -> u64 {
     name.len() as u64 + 96
 }
 
-fn stat_pb(stat: &dtfs_core::model::Stat, generation: u64) -> pb::Stat {
+fn stat_pb(stat: &dtfs_core::model::Stat, generation: u64, xattr_hint: u8) -> pb::Stat {
     pb::Stat {
         ino: stat.ino,
         size: stat.size,
@@ -278,6 +278,7 @@ fn stat_pb(stat: &dtfs_core::model::Stat, generation: u64) -> pb::Stat {
         mtime_ns: stat.mtime_ns,
         ctime_ns: stat.ctime_ns,
         generation,
+        xattr_hint: xattr_hint as u32,
     }
 }
 
@@ -356,14 +357,21 @@ pub(crate) fn run(
                             truncated = true;
                             break;
                         }
-                        let child_generation =
-                            fs.inode(stat.ino).map(|node| node.generation).unwrap_or(0);
+                        let (child_generation, child_xattr_hint) = fs
+                            .inode(stat.ino)
+                            .map(|node| {
+                                (
+                                    node.generation,
+                                    if node.xattrs.is_empty() { 1u8 } else { 2u8 },
+                                )
+                            })
+                            .unwrap_or((0, 0));
                         if stat.kind == Kind::Dir {
                             queue.push_back(stat.ino);
                         }
                         entries.push(pb::DirEntry {
                             name: name.as_bytes().to_vec(),
-                            stat: Some(stat_pb(stat, child_generation)),
+                            stat: Some(stat_pb(stat, child_generation, child_xattr_hint)),
                         });
                         meta_bytes += wire;
                     }
@@ -398,16 +406,21 @@ pub(crate) fn run(
     // Hot blobs: recent count at/above the threshold, largest first, bounded
     // by file count and bytes. Over-select so size/ACL filtering still fills
     // the budget when some candidates are ineligible.
-    let candidates = state
-        .hot
-        .as_ref()
-        .map(|hot| {
-            hot.select(
-                budget.min_recent_reads,
-                (budget.max_files.saturating_mul(4)).clamp(1, 4096),
-            )
-        })
-        .unwrap_or_default();
+    // In `metadata_only` mode the server must NEVER read file data from BOS.
+    let candidates = if state.direct.metadata_only {
+        Vec::new()
+    } else {
+        state
+            .hot
+            .as_ref()
+            .map(|hot| {
+                hot.select(
+                    budget.min_recent_reads,
+                    (budget.max_files.saturating_mul(4)).clamp(1, 4096),
+                )
+            })
+            .unwrap_or_default()
+    };
     let mut blob_bytes: u64 = 0;
     let mut blob_files: usize = 0;
     for candidate in candidates {
@@ -807,16 +820,20 @@ pub(crate) fn native_execute(
     // (regular file, size caps, ACL) mirrors prepare_read_unmetered, and the
     // probe is unmetered so prefetch never reinforces its own hotness.
     if cursor.dirs_done && cursor.want_hot && cursor.hot.is_none() {
-        let candidates = state
-            .hot
-            .as_ref()
-            .map(|hot| {
-                hot.select(
-                    budget.min_recent_reads,
-                    (budget.max_files.saturating_mul(4)).clamp(1, 4096),
-                )
-            })
-            .unwrap_or_default();
+        let candidates = if state.direct.metadata_only {
+            Vec::new()
+        } else {
+            state
+                .hot
+                .as_ref()
+                .map(|hot| {
+                    hot.select(
+                        budget.min_recent_reads,
+                        (budget.max_files.saturating_mul(4)).clamp(1, 4096),
+                    )
+                })
+                .unwrap_or_default()
+        };
         cursor.hot = Some((candidates, 0));
     }
     let hot_count_at = out.len();
@@ -1755,5 +1772,32 @@ mod tests {
             parse_native_reply(&native_chunk(&hot_fixture, 7, &body).unwrap());
         assert!(reply.hot.is_empty());
         assert_ne!(reply.flags & 1, 0);
+    }
+
+    #[test]
+    fn s_p1_3_metadata_only_skips_hot_blob_reads_in_grpc_and_native_prefetch() {
+        let mut f = fixture();
+        Arc::get_mut(&mut f.state).unwrap().direct.metadata_only = true;
+        note_minutes(&f, f.a, &[55, 56, 57]);
+        let reads_before = f.state.fs.read().unwrap().chunks.reads.load(Ordering::Relaxed);
+
+        // gRPC MountPrefetch skips hot blob reads when metadata_only is true.
+        let (summary, _items) = run_collect(&f, request());
+        let summary = summary.unwrap();
+        assert_eq!(summary.blob_files, 0);
+        assert_eq!(summary.blob_bytes, 0);
+        assert_eq!(
+            f.state.fs.read().unwrap().chunks.reads.load(Ordering::Relaxed),
+            reads_before
+        );
+
+        // Native OP_PREFETCH(44) also skips hot blobs when metadata_only is true.
+        let body = wire_body(0, true);
+        let reply = parse_native_reply(&native_chunk(&f, 9, &body).unwrap());
+        assert!(reply.hot.is_empty());
+        assert_eq!(
+            f.state.fs.read().unwrap().chunks.reads.load(Ordering::Relaxed),
+            reads_before
+        );
     }
 }

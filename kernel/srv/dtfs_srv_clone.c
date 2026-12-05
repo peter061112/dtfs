@@ -36,27 +36,7 @@
 #include "dtfs_srv_clone.h"
 #include "dtfs_srv_tree.h"
 
-/* Reap-aware reference put, mirroring proto.c's dts_put(): the reference was
- * taken outside ns_lock, so drop it under the write lock and let an inode
- * that lost its last name in the meantime be reaped. */
-static void dts_clone_put(struct dts_inode *inode)
-{
-	if (!inode)
-		return;
-	down_write(&dtfs_srv.ns_lock);
-	dts_inode_put_locked(inode);
-	up_write(&dtfs_srv.ns_lock);
-}
-
-static void dts_clone_put2(struct dts_inode *a, struct dts_inode *b)
-{
-	down_write(&dtfs_srv.ns_lock);
-	if (a)
-		dts_inode_put_locked(a);
-	if (b)
-		dts_inode_put_locked(b);
-	up_write(&dtfs_srv.ns_lock);
-}
+/* Reap-aware reference drops use exported dts_put() / dts_put2(). */
 
 /* Test-only: widen the clone window so the VM size-refresh test can land a
  * concurrent append between the client's pre-RPC size snapshot and the
@@ -100,7 +80,7 @@ int dts_op_clone(u64 mount_id, const struct dtfs_request *req,
 	ret = dts_handle_acquire(src_fh, src_ino, mount_id, &hino, &open_flags);
 	if (ret)
 		return ret;
-	dts_clone_put(hino);
+	dts_put(hino);
 	ret = dts_handle_acquire(dst_fh, dst_ino, mount_id, &hino, &open_flags);
 	if (ret)
 		return ret;
@@ -108,10 +88,10 @@ int dts_op_clone(u64 mount_id, const struct dtfs_request *req,
 	 * authorize that, exactly like WRITE(10).  O_WRONLY and O_RDWR are
 	 * both fine (the client opens O_WRONLY when it has no live handle). */
 	if ((open_flags & O_ACCMODE) == O_RDONLY) {
-		dts_clone_put(hino);
+		dts_put(hino);
 		return -EBADF;
 	}
-	dts_clone_put(hino);
+	dts_put(hino);
 
 	src = dts_inode_get(src_ino);
 	dst = dts_inode_get(dst_ino);
@@ -160,8 +140,10 @@ int dts_op_clone(u64 mount_id, const struct dtfs_request *req,
 	}
 	mutex_unlock(&src->lock);
 	mutex_unlock(&dst->lock);
+	if (!ret)
+		dts_export_mark(dst);
 
 out:
-	dts_clone_put2(src, dst);
+	dts_put2(src, dst);
 	return ret;
 }

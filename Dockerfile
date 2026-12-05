@@ -15,6 +15,8 @@ COPY config ./config
 
 RUN cargo build --locked --release \
       --bin dtfs-server \
+      --bin dtfs-clientd \
+      --bin dtfs-s3 \
       --bin dtfs \
       --bin dtfs-csi \
       --bin dtfs-csi-operator \
@@ -29,6 +31,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder \
     /src/target/release/dtfs-server \
+    /src/target/release/dtfs-clientd \
+    /src/target/release/dtfs-s3 \
     /src/target/release/dtfs \
     /src/target/release/dtfs-csi \
     /src/target/release/dtfs-csi-operator \

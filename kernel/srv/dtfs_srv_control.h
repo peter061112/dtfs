@@ -29,7 +29,7 @@
 
 #define DTFS_SRV_GENL_NAME		"dtfs_srv"
 #define DTFS_SRV_GENL_VERSION		1U
-#define DTFS_SRV_CONTROL_VERSION	"0.2.0-m2"
+#define DTFS_SRV_CONTROL_VERSION	"0.2.1"
 #define DTFS_SRV_MCGRP_EVENTS		"events"
 
 /* GET_INFO 能力位：向用户态声明内核侧当前真正可用的控制面。 */

@@ -47,10 +47,6 @@
 #include "dtfs_srv_abi.h"
 #include "dtfs_srv_arbiter.h"
 
-/* retire() reason codes (H3: only these two callers exist). */
-#define DTFS_ARB_RETIRE_HANDOVER 1U
-#define DTFS_ARB_RETIRE_SHUTDOWN 2U
-
 /* Module parameters: the arbiter owns the configuration the first slot is
  * started with and the credential material handed to each active slot
  * through dtfs_slot_config.  auth_token follows the control-channel
@@ -671,6 +667,7 @@ static int arb_slot_register(const char *name, struct module *owner,
 		return -ENODEV;
 	}
 	slot->mod_ref = true;
+	mutex_lock(&arb_ho_lock);
 	mutex_lock(&arb_lock);
 	active = arb_active ? idr_find(&arb_slots, (int)arb_active) : NULL;
 	id = idr_alloc(&arb_slots, slot, 1, 0, GFP_KERNEL);
@@ -678,6 +675,7 @@ static int arb_slot_register(const char *name, struct module *owner,
 		slot->id = (u64)id;
 	mutex_unlock(&arb_lock);
 	if (id < 0) {
+		mutex_unlock(&arb_ho_lock);
 		module_put(owner);
 		kfree(slot);
 		return id;
@@ -690,11 +688,12 @@ static int arb_slot_register(const char *name, struct module *owner,
 		ret = ops->probe(&arb_cfg);
 		if (!ret) {
 			struct dtfs_epoch_block *blk;
-			u64 epoch = ++arb_epoch;
+			u64 epoch;
 
 			/* A13 H10: the counter block exists before start() so
 			 * the slot can attach to it while building FS state. */
 			mutex_lock(&arb_lock);
+			epoch = ++arb_epoch;
 			blk = arb_epoch_block_locked(epoch);
 			mutex_unlock(&arb_lock);
 			slot->epoch = epoch;
@@ -715,6 +714,7 @@ static int arb_slot_register(const char *name, struct module *owner,
 			mutex_lock(&arb_lock);
 			idr_remove(&arb_slots, (int)slot->id);
 			mutex_unlock(&arb_lock);
+			mutex_unlock(&arb_ho_lock);
 			module_put(owner);
 			kfree(slot);
 			return ret;
@@ -724,6 +724,7 @@ static int arb_slot_register(const char *name, struct module *owner,
 		(unsigned long long)slot->id, slot->name,
 		arb_active == slot->id ? "active" : "candidate");
 	*out_slot = slot->id;
+	mutex_unlock(&arb_ho_lock);
 	return 0;
 }
 
@@ -1158,10 +1159,14 @@ static int arb_handover_run(void)
 		(unsigned long long)arb_ho.id, old->name, new->name,
 		(unsigned long long)arb_ho.epoch_after,
 		(unsigned long long)(arb_ho.t_park_ns / NSEC_PER_MSEC),
-		(unsigned long long)((arb_ho.t_export_ns - arb_ho.t_park_ns) / NSEC_PER_MSEC),
-		(unsigned long long)((arb_ho.t_import_ns - arb_ho.t_export_ns) / NSEC_PER_MSEC),
-		(unsigned long long)((arb_ho.t_ready_ns - arb_ho.t_import_ns) / NSEC_PER_MSEC),
-		(unsigned long long)((arb_ho.t_commit_ns - arb_ho.t_ready_ns) / NSEC_PER_MSEC),
+		(unsigned long long)(arb_ho.t_export_ns > arb_ho.t_park_ns ?
+				     (arb_ho.t_export_ns - arb_ho.t_park_ns) / NSEC_PER_MSEC : 0),
+		(unsigned long long)(arb_ho.t_import_ns > arb_ho.t_export_ns ?
+				     (arb_ho.t_import_ns - arb_ho.t_export_ns) / NSEC_PER_MSEC : 0),
+		(unsigned long long)(arb_ho.t_ready_ns > arb_ho.t_import_ns ?
+				     (arb_ho.t_ready_ns - arb_ho.t_import_ns) / NSEC_PER_MSEC : 0),
+		(unsigned long long)(arb_ho.t_commit_ns > arb_ho.t_ready_ns ?
+				     (arb_ho.t_commit_ns - arb_ho.t_ready_ns) / NSEC_PER_MSEC : 0),
 		(unsigned long long)arb_ho.export_bytes);
 	goto out_done;
 
@@ -1172,6 +1177,11 @@ out_done:
 out_unlock:
 	mutex_unlock(&arb_ho_lock);
 	return ret;
+}
+
+static u64 arb_stage_ms(u64 end_ns, u64 start_ns)
+{
+	return end_ns > start_ns ? (end_ns - start_ns) / NSEC_PER_MSEC : 0;
 }
 
 /* Test-only teardown helper: drop every registered slot that is not the
@@ -1239,7 +1249,10 @@ static int arb_shutdown_run(void)
 	arb_epoch_seal_locked(slot->epoch);
 	arb_epoch_cur = NULL;
 	mutex_unlock(&arb_lock);
-	arb_handles_drop_owned(slot->id, true);
+	/* retire(SHUTDOWN) already ran dts_server_stop() closing the listener
+	 * and every client socket owned by the slot; drop any retained handle
+	 * table entries without double-releasing those sockets. */
+	arb_handles_drop_owned(slot->id, false);
 	if (slot->mod_ref) {
 		slot->mod_ref = false;
 		module_put(slot->owner);
@@ -1352,11 +1365,15 @@ static int arb_status_show(struct seq_file *m, void *unused)
 		   arb_ho.conns_adopted,
 		   (unsigned long long)arb_ho.export_bytes,
 		   (unsigned long long)arb_ho.export_records,
-		   (unsigned long long)(arb_ho.t_park_ns / NSEC_PER_MSEC),
-		   (unsigned long long)((arb_ho.t_export_ns - arb_ho.t_park_ns) / NSEC_PER_MSEC),
-		   (unsigned long long)((arb_ho.t_import_ns - arb_ho.t_export_ns) / NSEC_PER_MSEC),
-		   (unsigned long long)((arb_ho.t_ready_ns - arb_ho.t_import_ns) / NSEC_PER_MSEC),
-		   (unsigned long long)((arb_ho.t_commit_ns - arb_ho.t_ready_ns) / NSEC_PER_MSEC),
+		   (unsigned long long)(READ_ONCE(arb_ho.t_park_ns) / NSEC_PER_MSEC),
+		   (unsigned long long)arb_stage_ms(READ_ONCE(arb_ho.t_export_ns),
+						    READ_ONCE(arb_ho.t_park_ns)),
+		   (unsigned long long)arb_stage_ms(READ_ONCE(arb_ho.t_import_ns),
+						    READ_ONCE(arb_ho.t_export_ns)),
+		   (unsigned long long)arb_stage_ms(READ_ONCE(arb_ho.t_ready_ns),
+						    READ_ONCE(arb_ho.t_import_ns)),
+		   (unsigned long long)arb_stage_ms(READ_ONCE(arb_ho.t_commit_ns),
+						    READ_ONCE(arb_ho.t_ready_ns)),
 		   (unsigned long long)arb_ho.epoch_before,
 		   (unsigned long long)arb_ho.epoch_after,
 		   arb_ho.abort_stage, arb_ho.err, arb_ho.wd_timeouts,
@@ -1580,4 +1597,5 @@ module_init(dtfs_srv_arbiter_init);
 module_exit(dtfs_srv_arbiter_exit);
 
 MODULE_LICENSE("GPL");
+MODULE_VERSION("0.2.1");
 MODULE_DESCRIPTION("DTFS hot-upgrade arbiter (A13): slot registry, handle/blob tables, handover executor");

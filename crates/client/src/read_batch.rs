@@ -339,7 +339,7 @@ impl Client {
                 "{}/api/v1/read-batch",
                 self.0.config.endpoints[0].trim_end_matches('/')
             ))
-            .timeout(remaining)
+            .timeout(remaining.min(self.0.config.timeout))
             .header("content-type", "application/octet-stream")
             .body(frame);
         if !self.0.config.token.is_empty() {

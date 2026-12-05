@@ -1,7 +1,12 @@
 use crate::{now_ns, Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    ops::{Bound, RangeBounds},
+    sync::Arc,
+};
 pub const CHUNK: usize = 1024 * 1024;
+pub const INODE_PAGE_SHIFT: u32 = 12;
 pub const DIGEST_XATTR: &str = "user.sha256";
 pub const DIGEST_XATTR_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -15,7 +20,7 @@ pub enum Kind {
     Char,
     Block,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Stat {
     pub ino: u64,
     pub kind: Kind,
@@ -32,7 +37,7 @@ pub struct Stat {
     #[serde(default)]
     pub rdev: u32,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Acl {
     #[serde(default)]
     pub group_permissions: Option<u8>,
@@ -121,11 +126,22 @@ pub struct DirCookies {
     #[serde(skip)]
     pub ordered: bool,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl PartialEq for DirCookies {
+    fn eq(&self, other: &Self) -> bool {
+        self.next == other.next && self.by_name == other.by_name
+    }
+}
+impl Eq for DirCookies {}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Inode {
     pub stat: Stat,
     pub acl: Acl,
     pub chunks: Arc<BTreeMap<u64, String>>,
+    /// Per-chunk valid byte ceiling set by pure-metadata non-1MiB-aligned
+    /// `truncate` shrinks on durable chunks (avoids server-side chunk read +
+    /// unpublished local tail chunk in `metadata_only` Direct-BOS mode).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) chunk_valid_lens: Arc<BTreeMap<u64, u32>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) overlays: Arc<BTreeMap<u64, String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -183,6 +199,7 @@ impl Inode {
                 groups: BTreeMap::new(),
             },
             chunks: Arc::new(BTreeMap::new()),
+            chunk_valid_lens: Arc::default(),
             overlays: Arc::default(),
             overlay_groups: Arc::default(),
             children: Arc::new(BTreeMap::new()),
@@ -214,11 +231,13 @@ impl Inode {
                 }
             }
         }
-        if self.stat.kind == Kind::File {
+        if self.stat.kind == Kind::File && !self.xattrs.is_empty() {
             self.xattrs.remove(DIGEST_XATTR);
+            self.xattrs
+                .retain(|k, _| !k.starts_with("user.s3-checksum-"));
         }
     }
-    pub(crate) fn chunk_hashes(&self) -> impl Iterator<Item = &String> {
+    pub fn chunk_hashes(&self) -> impl Iterator<Item = &String> {
         self.chunks
             .values()
             .chain(self.overlays.values())
@@ -264,12 +283,618 @@ impl Inode {
         }
     }
 }
+/// Copy-on-write 4096-inode paged map backing `Tree.inodes`.
+///
+/// Cloning clones only the outer `page_id -> Arc<BTreeMap<u64, Arc<Inode>>>`
+/// table (~4,150 `Arc` clones at 17M inodes: ~50 us vs ~3.5 s for a flat
+/// `BTreeMap` clone). Mutating one inode copies at most its single 4096-entry
+/// page via `Arc::make_mut` when shared with a frozen checkpoint or snapshot.
+///
+/// Serde representation is a flat `{ino: Inode, ...}` map in ascending `u64`
+/// order, byte-for-byte identical to `BTreeMap<u64, Arc<Inode>>`.
+#[derive(Clone, Debug, Default)]
+pub struct InodeMap {
+    pages: BTreeMap<u64, Arc<BTreeMap<u64, Arc<Inode>>>>,
+    len: usize,
+}
+
+impl PartialEq for InodeMap {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len != other.len || self.pages.len() != other.pages.len() {
+            return false;
+        }
+        self.pages
+            .iter()
+            .zip(other.pages.iter())
+            .all(|((ka, pa), (kb, pb))| ka == kb && (Arc::ptr_eq(pa, pb) || pa == pb))
+    }
+}
+
+impl Eq for InodeMap {}
+
+impl InodeMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    pub fn get(&self, ino: &u64) -> Option<&Arc<Inode>> {
+        let page_id = *ino >> INODE_PAGE_SHIFT;
+        self.pages.get(&page_id).and_then(|page| page.get(ino))
+    }
+
+    pub fn get_mut(&mut self, ino: &u64) -> Option<&mut Arc<Inode>> {
+        let page_id = *ino >> INODE_PAGE_SHIFT;
+        let page = self.pages.get_mut(&page_id)?;
+        if !page.contains_key(ino) {
+            return None;
+        }
+        Arc::make_mut(page).get_mut(ino)
+    }
+
+    pub fn contains_key(&self, ino: &u64) -> bool {
+        self.get(ino).is_some()
+    }
+
+    pub fn insert(&mut self, ino: u64, val: Arc<Inode>) -> Option<Arc<Inode>> {
+        let page_id = ino >> INODE_PAGE_SHIFT;
+        let page = self
+            .pages
+            .entry(page_id)
+            .or_insert_with(|| Arc::new(BTreeMap::new()));
+        let prev = Arc::make_mut(page).insert(ino, val);
+        if prev.is_none() {
+            self.len += 1;
+        }
+        prev
+    }
+
+    pub fn remove(&mut self, ino: &u64) -> Option<Arc<Inode>> {
+        let page_id = *ino >> INODE_PAGE_SHIFT;
+        let page = self.pages.get_mut(&page_id)?;
+        if !page.contains_key(ino) {
+            return None;
+        }
+        let removed = Arc::make_mut(page).remove(ino)?;
+        self.len -= 1;
+        if page.is_empty() {
+            self.pages.remove(&page_id);
+        }
+        Some(removed)
+    }
+
+    pub fn clear(&mut self) {
+        self.pages.clear();
+        self.len = 0;
+    }
+
+    pub fn first_key_value(&self) -> Option<(&u64, &Arc<Inode>)> {
+        self.pages
+            .first_key_value()
+            .and_then(|(_, page)| page.first_key_value())
+    }
+
+    pub fn last_key_value(&self) -> Option<(&u64, &Arc<Inode>)> {
+        self.pages
+            .last_key_value()
+            .and_then(|(_, page)| page.last_key_value())
+    }
+
+    pub fn retain<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&u64, &mut Arc<Inode>) -> bool,
+    {
+        let mut new_len = 0usize;
+        self.pages.retain(|_, page| {
+            let map = Arc::make_mut(page);
+            map.retain(|k, v| f(k, v));
+            new_len += map.len();
+            !map.is_empty()
+        });
+        self.len = new_len;
+    }
+
+    pub fn append(&mut self, other: &mut Self) {
+        if other.is_empty() {
+            return;
+        }
+        let other_pages = std::mem::take(&mut other.pages);
+        other.len = 0;
+        for (page_id, other_page) in other_pages {
+            if other_page.is_empty() {
+                continue;
+            }
+            match self.pages.entry(page_id) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    self.len += other_page.len();
+                    slot.insert(other_page);
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    let mut incoming = Arc::unwrap_or_clone(other_page);
+                    let target = Arc::make_mut(slot.get_mut());
+                    let before = target.len();
+                    if target.last_key_value().is_none_or(|(&lk, _)| {
+                        incoming.first_key_value().is_none_or(|(&fk, _)| lk < fk)
+                    }) {
+                        target.append(&mut incoming);
+                    } else {
+                        target.extend(incoming);
+                    }
+                    self.len += target.len() - before;
+                }
+            }
+        }
+    }
+
+    pub fn iter(&self) -> InodeMapIter<'_> {
+        InodeMapIter {
+            pages: self.pages.iter(),
+            front: None,
+            back: None,
+            remaining: self.len,
+        }
+    }
+
+    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &u64> + ExactSizeIterator + '_ {
+        self.iter().map(|(k, _)| k)
+    }
+
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = &Arc<Inode>> + ExactSizeIterator + '_ {
+        self.iter().map(|(_, v)| v)
+    }
+
+    pub fn range<R>(&self, range: R) -> InodeMapRange<'_>
+    where
+        R: RangeBounds<u64>,
+    {
+        let lo = match range.start_bound() {
+            Bound::Unbounded => 0,
+            Bound::Included(&s) => s,
+            Bound::Excluded(&s) => match s.checked_add(1) {
+                Some(v) => v,
+                None => return InodeMapRange::empty(),
+            },
+        };
+        let hi = match range.end_bound() {
+            Bound::Unbounded => u64::MAX,
+            Bound::Included(&e) => e,
+            Bound::Excluded(&e) => match e.checked_sub(1) {
+                Some(v) => v,
+                None => return InodeMapRange::empty(),
+            },
+        };
+        if lo > hi {
+            return InodeMapRange::empty();
+        }
+        let start_page = lo >> INODE_PAGE_SHIFT;
+        let end_page = hi >> INODE_PAGE_SHIFT;
+        InodeMapRange {
+            pages: Some(self.pages.range(start_page..=end_page)),
+            front: None,
+            back: None,
+            lo,
+            hi,
+        }
+    }
+
+    pub fn pages(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &Arc<BTreeMap<u64, Arc<Inode>>>> + ExactSizeIterator + '_
+    {
+        self.pages.values()
+    }
+
+    pub fn page(&self, page_id: u64) -> Option<&Arc<BTreeMap<u64, Arc<Inode>>>> {
+        self.pages.get(&page_id)
+    }
+
+    pub fn page_ids(&self) -> impl DoubleEndedIterator<Item = u64> + ExactSizeIterator + '_ {
+        self.pages.keys().copied()
+    }
+
+    fn merge_page(&mut self, page_id: u64, mut batch: BTreeMap<u64, Arc<Inode>>) {
+        if batch.is_empty() {
+            return;
+        }
+        match self.pages.entry(page_id) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                self.len += batch.len();
+                slot.insert(Arc::new(batch));
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                let target = Arc::make_mut(slot.get_mut());
+                let before = target.len();
+                if target.last_key_value().is_none_or(|(&lk, _)| {
+                    batch.first_key_value().is_none_or(|(&fk, _)| lk < fk)
+                }) {
+                    target.append(&mut batch);
+                } else {
+                    target.extend(batch);
+                }
+                self.len += target.len() - before;
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct InodeMapIter<'a> {
+    pages: std::collections::btree_map::Iter<'a, u64, Arc<BTreeMap<u64, Arc<Inode>>>>,
+    front: Option<std::collections::btree_map::Iter<'a, u64, Arc<Inode>>>,
+    back: Option<std::collections::btree_map::Iter<'a, u64, Arc<Inode>>>,
+    remaining: usize,
+}
+
+impl<'a> Iterator for InodeMapIter<'a> {
+    type Item = (&'a u64, &'a Arc<Inode>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(front) = &mut self.front {
+                if let Some(item) = front.next() {
+                    self.remaining -= 1;
+                    return Some(item);
+                }
+                self.front = None;
+            }
+            if let Some((_, page)) = self.pages.next() {
+                self.front = Some(page.iter());
+                continue;
+            }
+            if let Some(back) = &mut self.back {
+                if let Some(item) = back.next() {
+                    self.remaining -= 1;
+                    return Some(item);
+                }
+                self.back = None;
+            }
+            return None;
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl DoubleEndedIterator for InodeMapIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(back) = &mut self.back {
+                if let Some(item) = back.next_back() {
+                    self.remaining -= 1;
+                    return Some(item);
+                }
+                self.back = None;
+            }
+            if let Some((_, page)) = self.pages.next_back() {
+                self.back = Some(page.iter());
+                continue;
+            }
+            if let Some(front) = &mut self.front {
+                if let Some(item) = front.next_back() {
+                    self.remaining -= 1;
+                    return Some(item);
+                }
+                self.front = None;
+            }
+            return None;
+        }
+    }
+}
+
+impl ExactSizeIterator for InodeMapIter<'_> {
+    fn len(&self) -> usize {
+        self.remaining
+    }
+}
+
+impl std::iter::FusedIterator for InodeMapIter<'_> {}
+
+pub struct InodeMapIntoIter {
+    pages: std::collections::btree_map::IntoIter<u64, Arc<BTreeMap<u64, Arc<Inode>>>>,
+    front: Option<std::collections::btree_map::IntoIter<u64, Arc<Inode>>>,
+    back: Option<std::collections::btree_map::IntoIter<u64, Arc<Inode>>>,
+    remaining: usize,
+}
+
+impl Iterator for InodeMapIntoIter {
+    type Item = (u64, Arc<Inode>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(front) = &mut self.front {
+                if let Some(item) = front.next() {
+                    self.remaining -= 1;
+                    return Some(item);
+                }
+                self.front = None;
+            }
+            if let Some((_, page)) = self.pages.next() {
+                self.front = Some(Arc::unwrap_or_clone(page).into_iter());
+                continue;
+            }
+            if let Some(back) = &mut self.back {
+                if let Some(item) = back.next() {
+                    self.remaining -= 1;
+                    return Some(item);
+                }
+                self.back = None;
+            }
+            return None;
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl DoubleEndedIterator for InodeMapIntoIter {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(back) = &mut self.back {
+                if let Some(item) = back.next_back() {
+                    self.remaining -= 1;
+                    return Some(item);
+                }
+                self.back = None;
+            }
+            if let Some((_, page)) = self.pages.next_back() {
+                self.back = Some(Arc::unwrap_or_clone(page).into_iter());
+                continue;
+            }
+            if let Some(front) = &mut self.front {
+                if let Some(item) = front.next_back() {
+                    self.remaining -= 1;
+                    return Some(item);
+                }
+                self.front = None;
+            }
+            return None;
+        }
+    }
+}
+
+impl ExactSizeIterator for InodeMapIntoIter {
+    fn len(&self) -> usize {
+        self.remaining
+    }
+}
+
+impl std::iter::FusedIterator for InodeMapIntoIter {}
+
+#[derive(Clone)]
+pub struct InodeMapRange<'a> {
+    pages: Option<std::collections::btree_map::Range<'a, u64, Arc<BTreeMap<u64, Arc<Inode>>>>>,
+    front: Option<std::collections::btree_map::Range<'a, u64, Arc<Inode>>>,
+    back: Option<std::collections::btree_map::Range<'a, u64, Arc<Inode>>>,
+    lo: u64,
+    hi: u64,
+}
+
+impl InodeMapRange<'_> {
+    fn empty() -> Self {
+        Self {
+            pages: None,
+            front: None,
+            back: None,
+            lo: 1,
+            hi: 0,
+        }
+    }
+}
+
+impl<'a> Iterator for InodeMapRange<'a> {
+    type Item = (&'a u64, &'a Arc<Inode>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(front) = &mut self.front {
+                if let Some(item) = front.next() {
+                    return Some(item);
+                }
+                self.front = None;
+            }
+            if let Some(pages) = &mut self.pages {
+                if let Some((_, page)) = pages.next() {
+                    self.front = Some(page.range(self.lo..=self.hi));
+                    continue;
+                }
+                self.pages = None;
+            }
+            if let Some(back) = &mut self.back {
+                if let Some(item) = back.next() {
+                    return Some(item);
+                }
+                self.back = None;
+            }
+            return None;
+        }
+    }
+}
+
+impl DoubleEndedIterator for InodeMapRange<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(back) = &mut self.back {
+                if let Some(item) = back.next_back() {
+                    return Some(item);
+                }
+                self.back = None;
+            }
+            if let Some(pages) = &mut self.pages {
+                if let Some((_, page)) = pages.next_back() {
+                    self.back = Some(page.range(self.lo..=self.hi));
+                    continue;
+                }
+                self.pages = None;
+            }
+            if let Some(front) = &mut self.front {
+                if let Some(item) = front.next_back() {
+                    return Some(item);
+                }
+                self.front = None;
+            }
+            return None;
+        }
+    }
+}
+
+impl std::iter::FusedIterator for InodeMapRange<'_> {}
+
+impl std::ops::Index<&u64> for InodeMap {
+    type Output = Arc<Inode>;
+
+    fn index(&self, ino: &u64) -> &Self::Output {
+        self.get(ino).expect("no entry found for inode")
+    }
+}
+
+impl IntoIterator for InodeMap {
+    type Item = (u64, Arc<Inode>);
+    type IntoIter = InodeMapIntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        InodeMapIntoIter {
+            pages: self.pages.into_iter(),
+            front: None,
+            back: None,
+            remaining: self.len,
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a InodeMap {
+    type Item = (&'a u64, &'a Arc<Inode>);
+    type IntoIter = InodeMapIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl Extend<(u64, Arc<Inode>)> for InodeMap {
+    fn extend<T: IntoIterator<Item = (u64, Arc<Inode>)>>(&mut self, iter: T) {
+        let mut active: Option<(u64, BTreeMap<u64, Arc<Inode>>)> = None;
+        for (ino, val) in iter {
+            let page_id = ino >> INODE_PAGE_SHIFT;
+            match &mut active {
+                Some((cur_id, batch)) if *cur_id == page_id => {
+                    batch.insert(ino, val);
+                }
+                _ => {
+                    if let Some((prev_id, prev_batch)) =
+                        active.replace((page_id, BTreeMap::from([(ino, val)])))
+                    {
+                        self.merge_page(prev_id, prev_batch);
+                    }
+                }
+            }
+        }
+        if let Some((prev_id, prev_batch)) = active {
+            self.merge_page(prev_id, prev_batch);
+        }
+    }
+}
+
+impl FromIterator<(u64, Arc<Inode>)> for InodeMap {
+    fn from_iter<T: IntoIterator<Item = (u64, Arc<Inode>)>>(iter: T) -> Self {
+        let mut map = Self::new();
+        map.extend(iter);
+        map
+    }
+}
+
+impl<const N: usize> From<[(u64, Arc<Inode>); N]> for InodeMap {
+    fn from(items: [(u64, Arc<Inode>); N]) -> Self {
+        Self::from_iter(items)
+    }
+}
+
+impl From<BTreeMap<u64, Arc<Inode>>> for InodeMap {
+    fn from(map: BTreeMap<u64, Arc<Inode>>) -> Self {
+        Self::from_iter(map)
+    }
+}
+
+impl Serialize for InodeMap {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.len))?;
+        for (ino, inode) in self.iter() {
+            map.serialize_entry(ino, inode)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for InodeMap {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct InodeMapVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for InodeMapVisitor {
+            type Value = InodeMap;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a map of inode numbers to inodes")
+            }
+
+            fn visit_map<M>(self, mut access: M) -> std::result::Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut map = InodeMap::new();
+                let mut active: Option<(u64, BTreeMap<u64, Arc<Inode>>)> = None;
+                while let Some((ino, inode)) = access.next_entry::<u64, Arc<Inode>>()? {
+                    let page_id = ino >> INODE_PAGE_SHIFT;
+                    match &mut active {
+                        Some((cur_id, batch)) if *cur_id == page_id => {
+                            batch.insert(ino, inode);
+                        }
+                        _ => {
+                            if let Some((prev_id, prev_batch)) =
+                                active.replace((page_id, BTreeMap::from([(ino, inode)])))
+                            {
+                                map.merge_page(prev_id, prev_batch);
+                            }
+                        }
+                    }
+                }
+                if let Some((prev_id, prev_batch)) = active {
+                    map.merge_page(prev_id, prev_batch);
+                }
+                Ok(map)
+            }
+        }
+
+        deserializer.deserialize_map(InodeMapVisitor)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Tree {
     pub root: u64,
     pub next_ino: u64,
     pub generation: u64,
-    pub inodes: BTreeMap<u64, Arc<Inode>>,
+    pub inodes: InodeMap,
 }
 impl Tree {
     pub fn new() -> Self {
@@ -278,7 +903,7 @@ impl Tree {
             root: 1,
             next_ino: 2,
             generation: 1,
-            inodes: BTreeMap::from([(1, Arc::new(root))]),
+            inodes: InodeMap::from([(1, Arc::new(root))]),
         }
     }
 }
@@ -650,5 +1275,256 @@ mod tests {
         let round_trip: Limits =
             serde_json::from_value(serde_json::to_value(&limits).unwrap()).unwrap();
         assert_eq!(round_trip.stage_timeout_ms, 2_000);
+    }
+
+    fn make_inode(ino: u64, name: &str) -> Arc<Inode> {
+        let mut node = Inode::new(ino, Kind::File, 0o644, &Identity::root());
+        node.name = name.to_owned();
+        node.stat.size = ino * 7;
+        Arc::new(node)
+    }
+
+    #[test]
+    fn inode_map_cow_clone_isolation_and_empty_page_cleanup() {
+        let mut map = InodeMap::new();
+        assert!(map.is_empty());
+        assert_eq!(map.len(), 0);
+        assert_eq!(map.page_count(), 0);
+
+        // Populate across 4 distinct 4096-inode pages: 0, 1, 2, 100.
+        let keys = [1u64, 4095, 4096, 4097, 8192, 409_600];
+        for &k in &keys {
+            assert!(map.insert(k, make_inode(k, &format!("f{k}"))).is_none());
+        }
+        assert_eq!(map.len(), keys.len());
+        assert_eq!(map.page_count(), 4);
+        assert_eq!(map.first_key_value().map(|(&k, _)| k), Some(1));
+        assert_eq!(map.last_key_value().map(|(&k, _)| k), Some(409_600));
+
+        // Clone shares every underlying page Arc pointer.
+        let snap = map.clone();
+        assert_eq!(map, snap);
+        for page_id in [0u64, 1, 2, 100] {
+            assert!(Arc::ptr_eq(
+                map.page(page_id).unwrap(),
+                snap.page(page_id).unwrap()
+            ));
+        }
+
+        // Lookup/miss on get_mut and remove must NOT COW-clone shared pages.
+        assert!(map.get_mut(&2).is_none());
+        assert!(map.remove(&2).is_none());
+        assert!(Arc::ptr_eq(map.page(0).unwrap(), snap.page(0).unwrap()));
+
+        // Mutating one inode in page 1 splits ONLY page 1; pages 0, 2, 100 remain shared.
+        Arc::make_mut(map.get_mut(&4096).unwrap()).name = "mutated".to_owned();
+        assert_ne!(map, snap);
+        assert!(!Arc::ptr_eq(map.page(1).unwrap(), snap.page(1).unwrap()));
+        assert!(Arc::ptr_eq(map.page(0).unwrap(), snap.page(0).unwrap()));
+        assert!(Arc::ptr_eq(map.page(2).unwrap(), snap.page(2).unwrap()));
+        assert!(Arc::ptr_eq(map.page(100).unwrap(), snap.page(100).unwrap()));
+        assert_eq!(map[&4096].name, "mutated");
+        assert_eq!(snap[&4096].name, "f4096");
+
+        // Removing the sole inode in page 2 drops that page completely.
+        assert!(map.remove(&8192).is_some());
+        assert_eq!(map.len(), keys.len() - 1);
+        assert_eq!(map.page_count(), 3);
+        assert!(map.page(2).is_none());
+        assert!(snap.contains_key(&8192));
+
+        // retain() drops pages that become empty and keeps len exact.
+        map.retain(|&ino, _| ino < 4096);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.page_count(), 1);
+        assert_eq!(map.keys().copied().collect::<Vec<_>>(), vec![1, 4095]);
+
+        map.clear();
+        assert!(map.is_empty());
+        assert_eq!(map.page_count(), 0);
+        assert_eq!(snap.len(), keys.len());
+    }
+
+    #[test]
+    fn inode_map_iter_range_double_ended_and_bulk_ops_match_btreemap() {
+        let mut flat = BTreeMap::new();
+        let mut paged = InodeMap::new();
+        // Mix ascending, descending, boundary, and sparse keys across 6 pages.
+        for ino in [
+            0u64, 1, 4094, 4095, 4096, 4097, 8191, 8192, 12_288, 12_289, 20_480, 20_481,
+        ]
+        .into_iter()
+        .rev()
+        {
+            let node = make_inode(ino, &format!("n{ino}"));
+            flat.insert(ino, node.clone());
+            paged.insert(ino, node);
+        }
+
+        assert_eq!(
+            paged.iter().map(|(&k, _)| k).collect::<Vec<_>>(),
+            flat.iter().map(|(&k, _)| k).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            paged.iter().rev().map(|(&k, _)| k).collect::<Vec<_>>(),
+            flat.iter().rev().map(|(&k, _)| k).collect::<Vec<_>>()
+        );
+
+        // Interleaved front/back double-ended iteration on both iter() and into_iter().
+        let mut it = paged.iter();
+        let mut fit = flat.iter();
+        let mut step = 0;
+        loop {
+            assert_eq!(it.len(), fit.len());
+            let (a, b) = if step % 2 == 0 {
+                (it.next().map(|(&k, _)| k), fit.next().map(|(&k, _)| k))
+            } else {
+                (
+                    it.next_back().map(|(&k, _)| k),
+                    fit.next_back().map(|(&k, _)| k),
+                )
+            };
+            assert_eq!(a, b);
+            if a.is_none() {
+                break;
+            }
+            step += 1;
+        }
+
+        let mut owned_it = paged.clone().into_iter();
+        let mut flat_owned_it = flat.clone().into_iter();
+        step = 0;
+        loop {
+            assert_eq!(owned_it.len(), flat_owned_it.len());
+            let (a, b) = if step % 2 == 0 {
+                (
+                    owned_it.next().map(|(k, _)| k),
+                    flat_owned_it.next().map(|(k, _)| k),
+                )
+            } else {
+                (
+                    owned_it.next_back().map(|(k, _)| k),
+                    flat_owned_it.next_back().map(|(k, _)| k),
+                )
+            };
+            assert_eq!(a, b);
+            if a.is_none() {
+                break;
+            }
+            step += 1;
+        }
+
+        // Range queries including page boundaries, unbounded, excluded, and empty bounds.
+        assert_eq!(
+            paged.range(4095..8192).map(|(&k, _)| k).collect::<Vec<_>>(),
+            flat.range(4095..8192).map(|(&k, _)| k).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            paged
+                .range(4095..=8192)
+                .rev()
+                .map(|(&k, _)| k)
+                .collect::<Vec<_>>(),
+            flat.range(4095..=8192)
+                .rev()
+                .map(|(&k, _)| k)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            paged.range(8192..).map(|(&k, _)| k).collect::<Vec<_>>(),
+            flat.range(8192..).map(|(&k, _)| k).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            paged.range(..4096).map(|(&k, _)| k).collect::<Vec<_>>(),
+            flat.range(..4096).map(|(&k, _)| k).collect::<Vec<_>>()
+        );
+        assert!(paged.range(5000..5000).next().is_none());
+        assert!(paged.range((Bound::Excluded(u64::MAX), Bound::Unbounded)).next().is_none());
+        assert!(paged.range((Bound::Unbounded, Bound::Excluded(0))).next().is_none());
+        assert_eq!(
+            paged
+                .range((Bound::Excluded(4095), Bound::Excluded(12_289)))
+                .map(|(&k, _)| k)
+                .collect::<Vec<_>>(),
+            vec![4096, 4097, 8191, 8192, 12_288]
+        );
+
+        // append() across overlapping and disjoint pages.
+        let mut left = InodeMap::from_iter([
+            (1, make_inode(1, "l1")),
+            (4095, make_inode(4095, "l4095")),
+            (4096, make_inode(4096, "old")),
+        ]);
+        let mut right = InodeMap::from_iter([
+            (4096, make_inode(4096, "new")),
+            (4097, make_inode(4097, "r4097")),
+            (16_384, make_inode(16_384, "r16384")),
+        ]);
+        left.append(&mut right);
+        assert!(right.is_empty());
+        assert_eq!(left.page_count(), 3);
+        assert_eq!(left.len(), 5);
+        assert_eq!(left[&4096].name, "new");
+        assert_eq!(
+            left.keys().copied().collect::<Vec<_>>(),
+            vec![1, 4095, 4096, 4097, 16_384]
+        );
+    }
+
+    #[test]
+    fn inode_map_serde_and_checkpoint_codec_byte_identical_to_btreemap() {
+        #[derive(Serialize, Deserialize)]
+        struct LegacyTree {
+            root: u64,
+            next_ino: u64,
+            generation: u64,
+            inodes: BTreeMap<u64, Arc<Inode>>,
+        }
+
+        let mut flat = BTreeMap::new();
+        let mut paged = InodeMap::new();
+        for ino in [1u64, 2, 4095, 4096, 4097, 8192, 20_000] {
+            let mut node = Inode::new(ino, if ino == 1 { Kind::Dir } else { Kind::File }, 0o644, &Identity::root());
+            node.name = format!("entry-{ino}");
+            node.stat.size = ino * 13;
+            let arc = Arc::new(node);
+            flat.insert(ino, arc.clone());
+            paged.insert(ino, arc);
+        }
+
+        let legacy = LegacyTree {
+            root: 1,
+            next_ino: 20_001,
+            generation: 42,
+            inodes: flat.clone(),
+        };
+        let modern = Tree {
+            root: 1,
+            next_ino: 20_001,
+            generation: 42,
+            inodes: paged.clone(),
+        };
+
+        // 1. Plain JSON bytes are byte-for-byte identical.
+        let legacy_json = serde_json::to_vec(&legacy).unwrap();
+        let modern_json = serde_json::to_vec(&modern).unwrap();
+        assert_eq!(legacy_json, modern_json);
+
+        // 2. Compressed checkpoint_codec v1 envelopes are byte-for-byte identical.
+        let legacy_z = crate::checkpoint_codec::encode(&legacy, 1 << 20).unwrap();
+        let modern_z = crate::checkpoint_codec::encode(&modern, 1 << 20).unwrap();
+        assert_eq!(legacy_z, modern_z);
+
+        // 3. Cross-deserialization both ways (legacy -> modern, modern -> legacy, and via serde_json::Value).
+        let decoded_modern: Tree = crate::checkpoint_codec::decode(&legacy_z, 1 << 20).unwrap();
+        assert_eq!(decoded_modern.inodes, paged);
+        assert_eq!(decoded_modern.inodes.page_count(), 4);
+
+        let decoded_legacy: LegacyTree = crate::checkpoint_codec::decode(&modern_z, 1 << 20).unwrap();
+        assert_eq!(decoded_legacy.inodes, flat);
+
+        let val = serde_json::to_value(&legacy).unwrap();
+        let from_val: Tree = serde_json::from_value(val).unwrap();
+        assert_eq!(from_val.inodes, paged);
     }
 }

@@ -29,6 +29,7 @@ pub struct MultiBucketBackend {
     data: Vec<usize>,
     authority: usize,
     fixed: bool,
+    skip_head_dedup: bool,
     name: String,
     /// Reads served from a non-routed bucket after a shard remap.
     pub route_fallbacks: std::sync::atomic::AtomicU64,
@@ -87,11 +88,21 @@ impl MultiBucketBackend {
             data,
             authority,
             fixed,
+            skip_head_dedup: false,
             name,
             route_fallbacks: std::sync::atomic::AtomicU64::new(0),
             dedup_skips: std::sync::atomic::AtomicU64::new(0),
             dedup_skip_bytes: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Configure whether content-addressed PUTs (`chunks/`, `group-packs/`)
+    /// skip the synchronous cross-bucket `HEAD` existence probe and write
+    /// directly to `bucket_for(key)`. Default is `false` for backward
+    /// compatibility.
+    pub fn with_skip_head_dedup(mut self, skip: bool) -> Self {
+        self.skip_head_dedup = skip;
+        self
     }
 
     fn is_content_key(key: &str) -> bool {
@@ -103,14 +114,15 @@ impl MultiBucketBackend {
 
     /// Global single-copy write: content-addressed objects are skipped when
     /// they already exist in ANY bucket (a remap may route the same key to a
-    /// different bucket; reads fall back across buckets).
+    /// different bucket; reads fall back across buckets), unless
+    /// `skip_head_dedup` is enabled.
     fn put_dedup(
         &self,
         key: &str,
         bytes: u64,
         write: impl FnOnce(&dyn Backend) -> Result<()>,
     ) -> Result<()> {
-        if Self::is_content_key(key) && self.exists(key)? {
+        if !self.skip_head_dedup && Self::is_content_key(key) && self.exists(key)? {
             self.dedup_skips
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.dedup_skip_bytes
@@ -759,6 +771,88 @@ mod tests {
 
         mb.delete_batch(&expected_keys).unwrap();
         assert!(mb.list_prefix_meta("chunks/").unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_skip_head_dedup_bypasses_exists_probe_on_put() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct CountingBackend {
+            inner: FileBackend,
+            exists_calls: AtomicU64,
+            put_calls: AtomicU64,
+        }
+        impl Backend for CountingBackend {
+            fn exists(&self, key: &str) -> Result<bool> {
+                self.exists_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.exists(key)
+            }
+            fn get(&self, key: &str, max: usize) -> Result<Vec<u8>> {
+                self.inner.get(key, max)
+            }
+            fn put(&self, key: &str, value: &[u8]) -> Result<()> {
+                self.put_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.put(key, value)
+            }
+            fn name(&self) -> &str {
+                "counting-file"
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "dtfs-mb-skip-head-{}-{}",
+            std::process::id(),
+            crate::now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make = |name: &str| {
+            Arc::new(CountingBackend {
+                inner: FileBackend::new(dir.join(name)).unwrap(),
+                exists_calls: AtomicU64::new(0),
+                put_calls: AtomicU64::new(0),
+            })
+        };
+        let b0 = make("b0");
+        let b1 = make("b1");
+        let b2 = make("b2");
+
+        let mb = MultiBucketBackend::with_layout(
+            vec![
+                BucketEntry {
+                    role: BucketRole::Metadata,
+                    prefix: "dtfs/m".into(),
+                    backend: b0.clone(),
+                },
+                BucketEntry {
+                    role: BucketRole::Data,
+                    prefix: "dtfs/d1".into(),
+                    backend: b1.clone(),
+                },
+                BucketEntry {
+                    role: BucketRole::Data,
+                    prefix: "dtfs/d2".into(),
+                    backend: b2.clone(),
+                },
+            ],
+            true,
+        )
+        .unwrap()
+        .with_skip_head_dedup(true);
+
+        let key = "chunks/111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000";
+        mb.put(key, b"payload-1").unwrap();
+        mb.put(key, b"payload-1").unwrap();
+        assert_eq!(b0.exists_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(b1.exists_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(b2.exists_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            b1.put_calls.load(Ordering::Relaxed) + b2.put_calls.load(Ordering::Relaxed),
+            2
+        );
+        assert_eq!(mb.dedup_skips.load(Ordering::Relaxed), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

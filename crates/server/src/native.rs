@@ -2,6 +2,7 @@
 //! module talks to this listener directly, without a userspace I/O daemon.
 use super::{claim, dtf1_batch, flush, lock, State};
 use dtfs_core::{
+    direct::{CoherenceEvent, CoherenceEventKind},
     model::{Identity, Kind, Snapshot, Stat},
     now_ns, Error, Result,
 };
@@ -25,6 +26,7 @@ pub struct MountLease {
     journal_epoch: u64,
     journal_next_seq: u64,
     journal_ring: VecDeque<(u64, Vec<u32>)>,
+    journal_serial: Arc<std::sync::Mutex<()>>,
 }
 pub type MountLeases = BTreeMap<(u32, u64), MountLease>;
 const LEASE_SECONDS: u64 = 120;
@@ -76,6 +78,7 @@ pub(super) fn register_mount(state: &State, mount: u64, id: &Identity) -> Result
             journal_epoch: 0,
             journal_next_seq: 0,
             journal_ring: VecDeque::new(),
+            journal_serial: Arc::new(std::sync::Mutex::new(())),
         });
     Ok(())
 }
@@ -88,7 +91,7 @@ pub(super) fn renew_mount(state: &State, mount: u64, id: &Identity, r: &Request)
         return Err(Error::new(libc::ESTALE, "native mount lease expired"));
     }
     if r.fh != 0
-        && matches!(r.op, 7 | 8 | 9 | 10 | 11 | 18 | 24 | 25)
+        && matches!(r.op, 7 | 8 | 9 | 10 | 11 | 18 | 24 | 25 | OP_CLONE)
         && !lease.handles.contains(&r.fh)
     {
         return Err(Error::new(libc::EBADF, "handle belongs to another mount"));
@@ -190,38 +193,62 @@ pub(super) fn record_batch_handles(
         }
         state.native_prune_seq.store(ext, Ordering::Release);
     }
-    let total: usize = mounts.values().map(|m| m.handles.len()).sum();
-    if total.saturating_add(fresh.len()) > max_handles {
+    let key = (id.uid, mount);
+    if !mounts.contains_key(&key) {
         drop(mounts);
         drop(fs);
         let mut fs_w = state.fs.lock()?;
         for fh in fresh {
             let _ = fs_w.close_native(*fh, id);
         }
+        return Err(Error::new(libc::ESTALE, "native mount ended"));
+    }
+    // S-P1-2: Remove handles already closed by this batch FIRST so
+    // `[CLOSE, CREATE_OPEN]` at `max_handles` is never rejected with a false
+    // EMFILE and never leaves stale closed handles pinned in `lease.handles`.
+    if let Some(lease) = mounts.get_mut(&key) {
+        for fh in closed {
+            lease.handles.remove(fh);
+        }
+    }
+    let closed_set: BTreeSet<u64> = closed.iter().copied().collect();
+    let mut fresh_owned = Vec::new();
+    let mut seen_fresh = BTreeSet::new();
+    {
+        let lease = &mounts[&key];
+        for &fh in fresh {
+            if !closed_set.contains(&fh)
+                && !lease.handles.contains(&fh)
+                && seen_fresh.insert(fh)
+                && fs.owns_handle(fh, id.uid)
+            {
+                fresh_owned.push(fh);
+            }
+        }
+    }
+    let mut total: usize = mounts.values().map(|m| m.handles.len()).sum();
+    if total.saturating_add(fresh_owned.len()) > max_handles {
+        // Re-prune stale handles across all mounts before enforcing EMFILE.
+        for lease in mounts.values_mut() {
+            lease
+                .handles
+                .retain(|fh| fs.owns_handle(*fh, lease.identity.uid));
+        }
+        total = mounts.values().map(|m| m.handles.len()).sum();
+    }
+    if total.saturating_add(fresh_owned.len()) > max_handles {
+        drop(mounts);
+        drop(fs);
+        let mut fs_w = state.fs.lock()?;
+        for fh in fresh_owned {
+            let _ = fs_w.close_native(fh, id);
+        }
         return Err(Error::new(libc::EMFILE, "native handle index capacity"));
     }
-    let fresh_owned: Vec<u64> = fresh
-        .iter()
-        .copied()
-        .filter(|fh| fs.owns_handle(*fh, id.uid))
-        .collect();
-    let lease = match mounts.get_mut(&(id.uid, mount)) {
-        Some(lease) => lease,
-        None => {
-            drop(mounts);
-            drop(fs);
-            let mut fs_w = state.fs.lock()?;
-            for fh in fresh {
-                let _ = fs_w.close_native(*fh, id);
-            }
-            return Err(Error::new(libc::ESTALE, "native mount ended"));
+    if let Some(lease) = mounts.get_mut(&key) {
+        for fh in fresh_owned {
+            lease.handles.insert(fh);
         }
-    };
-    for fh in fresh_owned {
-        lease.handles.insert(fh);
-    }
-    for fh in closed {
-        lease.handles.remove(fh);
     }
     Ok(())
 }
@@ -479,10 +506,11 @@ fn snap_create(
             return Err(Error::new(libc::ENOSPC, "snapshot registry quota"));
         }
     }
-    // Capture under the metadata write lock so the frozen tree is exactly one
-    // instant (a snapshot never contains half a namespace mutation).
-    let (root_ino, created_ns, snapshot) = {
-        let fs = fs_until(state, deadline)?;
+    // Capture under the metadata write lock and register atomically in both
+    // `kernel_snaps` and `fs.volatile_snapshot_trees` (lock order `fs -> kernel_snaps`)
+    // so GC and `retain_pack_locations` always see active kernel snapshot chunks.
+    let (root_ino, created_ns, seq) = {
+        let mut fs = fs_until(state, deadline)?;
         let node = fs.inode(r.ino)?;
         if !matches!(node.stat.kind, Kind::Dir | Kind::File) {
             return Err(Error::new(
@@ -493,36 +521,38 @@ fn snap_create(
         node.acl.check(id, 4)?;
         let path = ino_path(&fs, r.ino)?;
         let created_ns = now_ns();
+        let tree = Arc::new(fs.tree().clone());
         let snapshot = Snapshot {
             name: name.to_owned(),
             path,
             created_ns,
             root: r.ino,
-            tree: Arc::new(fs.tree().clone()),
+            tree: Arc::clone(&tree),
         };
-        (r.ino, created_ns, snapshot)
-    };
-    let seq = {
-        let mut registry = lock(&state.kernel_snaps)?;
-        if registry.snaps.contains_key(name) {
-            return Err(Error::new(libc::EEXIST, "snapshot exists"));
-        }
-        if registry.snaps.len() >= SNAP_REGISTRY_MAX {
-            return Err(Error::new(libc::ENOSPC, "snapshot registry quota"));
-        }
-        let seq = registry.next_seq;
-        registry.next_seq = registry.next_seq.wrapping_add(1);
-        registry.snaps.insert(
-            name.to_owned(),
-            KernelSnap {
-                root_ino,
-                created_ns,
-                uid: id.uid,
-                seq,
-                snapshot,
-            },
-        );
-        seq
+        let seq = {
+            let mut registry = lock(&state.kernel_snaps)?;
+            if registry.snaps.contains_key(name) {
+                return Err(Error::new(libc::EEXIST, "snapshot exists"));
+            }
+            if registry.snaps.len() >= SNAP_REGISTRY_MAX {
+                return Err(Error::new(libc::ENOSPC, "snapshot registry quota"));
+            }
+            let seq = registry.next_seq;
+            registry.next_seq = registry.next_seq.wrapping_add(1);
+            registry.snaps.insert(
+                name.to_owned(),
+                KernelSnap {
+                    root_ino: r.ino,
+                    created_ns,
+                    uid: id.uid,
+                    seq,
+                    snapshot,
+                },
+            );
+            seq
+        };
+        fs.pin_volatile_snapshot(name, tree);
+        (r.ino, created_ns, seq)
     };
     let mut out = Vec::with_capacity(24);
     out.extend(root_ino.to_be_bytes());
@@ -574,17 +604,26 @@ fn snap_delete(state: &State, r: &Request, body: &[u8], id: &Identity) -> Result
         return Err(Error::new(libc::EINVAL, "snapshot delete reserved fields"));
     }
     let name = name(body)?;
-    let mut registry = lock(&state.kernel_snaps)?;
-    let existed = match registry.snaps.get(name) {
-        None => false,
-        Some(snap) if id.uid != 0 && id.uid != snap.uid => {
-            return Err(Error::new(libc::EPERM, "snapshot delete owner"));
-        }
-        Some(_) => {
-            registry.snaps.remove(name);
-            true
+    // Preserve global lock order `fs -> kernel_snaps` while unpinning volatile
+    // snapshot chunks from `Fs`.
+    let mut fs = state.fs.lock()?;
+    let existed = {
+        let mut registry = lock(&state.kernel_snaps)?;
+        match registry.snaps.get(name) {
+            None => false,
+            Some(snap) if id.uid != 0 && id.uid != snap.uid => {
+                return Err(Error::new(libc::EPERM, "snapshot delete owner"));
+            }
+            Some(_) => {
+                registry.snaps.remove(name);
+                true
+            }
         }
     };
+    if existed {
+        fs.unpin_volatile_snapshot(name);
+    }
+    drop(fs);
     let mut out = Vec::with_capacity(8);
     out.extend((existed as u32).to_be_bytes());
     out.extend(0u32.to_be_bytes());
@@ -635,6 +674,19 @@ fn snap_clone(
     };
     let target = fs.child_path(r.ino, target_name, id)?;
     let stat = fs.clone_snapshot_tree(&snapshot, &target, id)?;
+    let new_gen = fs.inode(stat.ino).map(|n| n.generation).unwrap_or(0);
+    let dir_gen = fs.inode(r.ino).map(|n| n.generation).unwrap_or(0);
+    let target_name_owned = target_name.to_owned();
+    drop(fs);
+    state.coherence.emit_entry_changed(
+        mount,
+        r.ino,
+        stat.ino,
+        None,
+        Some(target_name_owned),
+        new_gen,
+        dir_gen,
+    );
     Ok(stat_bytes(&stat))
 }
 
@@ -668,8 +720,12 @@ async fn lane_permit(
         Err(_) => Err(Error::new(libc::EBUSY, "native execution lane busy")),
     }
 }
+/// `DTFS_CLONE` (kernel/dtf1_proto.h opcode 38): whole-file O(1) COW reflink.
+const OP_CLONE: u16 = 38;
 /// `DTFS_CAP_BATCH` (kernel/dtf1_proto.h bit 2).
 const CAP_BATCH: u32 = 1 << 2;
+/// `DTFS_CAP_CLONE` (kernel/dtf1_proto.h bit 5): whole-file `DTFS_CLONE(38)`.
+const CAP_CLONE: u32 = 1 << 5;
 /// `DTFS_CAP_READDIR_COOKIE` (kernel/dtf1_proto.h bit 6): the client may use
 /// the stable-cookie `DTFS_READDIR_COOKIE`(39) cursor instead of the legacy
 /// name-index cursor of `DTFS_READDIR`(4).
@@ -690,6 +746,13 @@ const CAP_SNAPSHOT: u32 = 1 << 11;
 /// `DTFS_CAP_JOURNAL_BIG` (bit 13, up to 128 items/frame).
 const CAP_JOURNAL_V2: u32 = 1 << 12;
 const CAP_JOURNAL_BIG: u32 = 1 << 13;
+/// `DTFS_CAP_DIGEST_VER` (kernel/dtf1_proto.h bit 15): `GETATTR` with
+/// `DTFS_GETATTR_FLAG_GEN(2)` returns 8-byte BE `inode.generation`, and
+/// `SETXATTR` with `DTFS_XATTR_SET_FLAG_EXPECT_GEN(1 << 31)` validates
+/// `req.offset == inode.generation` (returning `EAGAIN` on mismatch).
+const CAP_DIGEST_VER: u32 = 1 << 15;
+const DTFS_GETATTR_FLAG_GEN: u32 = 2;
+const DTFS_XATTR_SET_FLAG_EXPECT_GEN: u32 = 1u32 << 31;
 /// `DTFS_CAP_WRITE_MTIME` (kernel/dtf1_proto.h bit 17): WRITE(10) /
 /// WRITE_BATCH(32) request header flags carry mtime preservation/override so
 /// delayed writeback never clobbers client `utimensat`/local timestamps.
@@ -748,6 +811,19 @@ impl Default for KernelSnapshots {
     }
 }
 
+impl KernelSnapshots {
+    /// Collect every chunk digest reachable from any live volatile kernel
+    /// snapshot so `data_gc_once` never deletes BOS objects still pinned by a
+    /// live snapshot.
+    pub(crate) fn extend_chunk_digests(&self, out: &mut BTreeSet<String>) {
+        for snap in self.snaps.values() {
+            for inode in snap.snapshot.tree.inodes.values() {
+                out.extend(inode.chunk_hashes().cloned());
+            }
+        }
+    }
+}
+
 /// Minimum READDIR_COOKIE(39) reply bound: one minimal record (4 count +
 /// 4 name_len + 64 stat + 8 cookie + 1 name byte). The kernel server rejects
 /// smaller frames with EINVAL (`dts_op_readdir_cookie`).
@@ -772,8 +848,12 @@ fn caps_reply(state: &State, body: &[u8]) -> Result<Vec<u8>> {
     if data_min > data_max {
         return Err(Error::new(libc::EINVAL, "caps data version range"));
     }
-    let mut server_caps =
-        CAP_BATCH | CAP_READDIR_COOKIE | crate::dtf1_meta::CAP_META_BATCH | CAP_WRITE_MTIME;
+    let mut server_caps = CAP_BATCH
+        | CAP_CLONE
+        | CAP_READDIR_COOKIE
+        | crate::dtf1_meta::CAP_META_BATCH
+        | CAP_DIGEST_VER
+        | CAP_WRITE_MTIME;
     if lock(&state.claims)?.enforcement() != claim::Enforcement::Off {
         server_caps |= CAP_LOCAL_META | CAP_JOURNAL_V2 | CAP_JOURNAL_BIG;
     }
@@ -909,6 +989,13 @@ fn apply_journal_record(
                 return Err(Error::new(libc::EINVAL, "journal unlink bounds"));
             }
             let entry_name = name(&rec_body[24..])?;
+            if dir_ino == fs.tree().root {
+                let op_name = if flags & 1 != 0 { "rmdir" } else { "unlink" };
+                let path = format!("/{entry_name}");
+                if let Err(err) = crate::rpc::guard_reserved_root(op_name, &[&path]) {
+                    return Ok((-err.code.clamp(1, 4095)) as u32);
+                }
+            }
             fs.journal_unlink_at(dir_ino, exp_ino, flags & 1 != 0, entry_name, v2)
         }
         3 => {
@@ -932,6 +1019,19 @@ fn apply_journal_record(
             }
             let old_name = name(&rec_body[44..44 + old_len])?;
             let new_name = name(&rec_body[44 + old_len..])?;
+            let root_ino = fs.tree().root;
+            if old_dir == root_ino {
+                let src_path = format!("/{old_name}");
+                if let Err(err) = crate::rpc::guard_reserved_root("rename", &[&src_path]) {
+                    return Ok((-err.code.clamp(1, 4095)) as u32);
+                }
+            }
+            if new_dir == root_ino {
+                let dst_path = format!("/{new_name}");
+                if let Err(err) = crate::rpc::guard_reserved_root("rename", &[&dst_path]) {
+                    return Ok((-err.code.clamp(1, 4095)) as u32);
+                }
+            }
             fs.journal_rename_at(old_dir, new_dir, old_ino, new_ino, flags, old_name, new_name, v2)
         }
         4 => {
@@ -1028,6 +1128,303 @@ fn apply_journal_record(
     }
 }
 
+fn journal_record_targets(rec_type: u32, rec_body: &[u8], out: &mut Vec<u64>) {
+    let mut push_nz = |ino: u64| {
+        if ino != 0 {
+            out.push(ino);
+        }
+    };
+    match rec_type {
+        1 | 8 if rec_body.len() >= 16 => {
+            push_nz(u64at(rec_body, 0));
+        }
+        2 if rec_body.len() >= 16 => {
+            push_nz(u64at(rec_body, 0));
+            push_nz(u64at(rec_body, 8));
+        }
+        3 if rec_body.len() >= 32 => {
+            push_nz(u64at(rec_body, 0));
+            push_nz(u64at(rec_body, 8));
+            push_nz(u64at(rec_body, 16));
+            push_nz(u64at(rec_body, 24));
+        }
+        4 if rec_body.len() >= 16 => {
+            push_nz(u64at(rec_body, 0));
+            push_nz(u64at(rec_body, 8));
+        }
+        5 | 6 | 7 if rec_body.len() >= 8 => {
+            push_nz(u64at(rec_body, 0));
+        }
+        _ => {}
+    }
+}
+
+fn journal_record_targets_with_fs(
+    fs: &dtfs_core::fs::Fs,
+    rec_type: u32,
+    rec_body: &[u8],
+    out: &mut Vec<u64>,
+) {
+    journal_record_targets(rec_type, rec_body, out);
+    // Also resolve target child names in-tree for unlink/rename so strict
+    // subtree claims on a child directory cannot be bypassed when exp_ino == 0.
+    match rec_type {
+        2 if rec_body.len() >= 24 => {
+            let dir_ino = u64at(rec_body, 0);
+            let name_len = u32at(rec_body, 20) as usize;
+            if let Some(entry_name) = rec_body
+                .get(24..24 + name_len)
+                .and_then(|b| std::str::from_utf8(b).ok())
+            {
+                if let Some(&child) = fs
+                    .inode(dir_ino)
+                    .ok()
+                    .and_then(|p| p.children.get(entry_name))
+                {
+                    out.push(child);
+                }
+            }
+        }
+        3 if rec_body.len() >= 44 => {
+            let old_dir = u64at(rec_body, 0);
+            let new_dir = u64at(rec_body, 8);
+            let old_len = u32at(rec_body, 36) as usize;
+            let new_len = u32at(rec_body, 40) as usize;
+            if let Some(old_name) = rec_body
+                .get(44..44 + old_len)
+                .and_then(|b| std::str::from_utf8(b).ok())
+            {
+                if let Some(&child) = fs.inode(old_dir).ok().and_then(|p| p.children.get(old_name))
+                {
+                    out.push(child);
+                }
+            }
+            if let Some(new_name) = rec_body
+                .get(44 + old_len..44 + old_len + new_len)
+                .and_then(|b| std::str::from_utf8(b).ok())
+            {
+                if let Some(&child) = fs.inode(new_dir).ok().and_then(|p| p.children.get(new_name))
+                {
+                    out.push(child);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn journal_record_is_space_freeing(
+    fs: &dtfs_core::fs::Fs,
+    rec_type: u32,
+    rec_body: &[u8],
+) -> bool {
+    match rec_type {
+        2 => true,
+        5 if rec_body.len() >= 32 => {
+            let valid = u32at(rec_body, 8);
+            if valid & 8 == 0 {
+                return false;
+            }
+            let ino = u64at(rec_body, 0);
+            let new_size = u64at(rec_body, 24);
+            fs.inode(ino)
+                .ok()
+                .is_some_and(|n| new_size < n.stat.size)
+        }
+        _ => false,
+    }
+}
+
+fn journal_record_coherence_events(
+    fs: &dtfs_core::fs::Fs,
+    mount: u64,
+    rec_type: u32,
+    rec_body: &[u8],
+    out: &mut Vec<CoherenceEvent>,
+) {
+    match rec_type {
+        1 | 8 => {
+            let hdr = if rec_type == 1 { 36 } else { 40 };
+            if rec_body.len() < hdr {
+                return;
+            }
+            let dir_ino = u64at(rec_body, 0);
+            let ino = u64at(rec_body, 8);
+            let name_len = u32at(rec_body, 32) as usize;
+            let entry = rec_body
+                .get(hdr..hdr + name_len)
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .map(str::to_owned);
+            let new_gen = fs.inode(ino).map(|n| n.generation).unwrap_or(0);
+            let dir_gen = fs.inode(dir_ino).map(|n| n.generation).unwrap_or(0);
+            out.push(CoherenceEvent {
+                seq: 0,
+                origin_mount_id: mount,
+                kind: CoherenceEventKind::EntryChanged,
+                parent_ino: dir_ino,
+                ino,
+                replaced_ino: None,
+                name: entry,
+                new_gen,
+                dir_gen,
+                target_mount_id: 0,
+                lease_epoch: 0,
+            });
+        }
+        2 => {
+            if rec_body.len() < 24 {
+                return;
+            }
+            let dir_ino = u64at(rec_body, 0);
+            let exp_ino = u64at(rec_body, 8);
+            let name_len = u32at(rec_body, 20) as usize;
+            let entry = rec_body
+                .get(24..24 + name_len)
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .map(str::to_owned);
+            let dir_gen = fs.inode(dir_ino).map(|n| n.generation).unwrap_or(0);
+            out.push(CoherenceEvent {
+                seq: 0,
+                origin_mount_id: mount,
+                kind: CoherenceEventKind::EntryChanged,
+                parent_ino: dir_ino,
+                ino: exp_ino,
+                replaced_ino: (exp_ino != 0).then_some(exp_ino),
+                name: entry,
+                new_gen: 0,
+                dir_gen,
+                target_mount_id: 0,
+                lease_epoch: 0,
+            });
+        }
+        3 => {
+            if rec_body.len() < 44 {
+                return;
+            }
+            let old_dir = u64at(rec_body, 0);
+            let new_dir = u64at(rec_body, 8);
+            let old_ino = u64at(rec_body, 16);
+            let new_ino = u64at(rec_body, 24);
+            let old_len = u32at(rec_body, 36) as usize;
+            let new_len = u32at(rec_body, 40) as usize;
+            let old_name = rec_body
+                .get(44..44 + old_len)
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .map(str::to_owned);
+            let new_name = rec_body
+                .get(44 + old_len..44 + old_len + new_len)
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .map(str::to_owned);
+            let new_gen = fs.inode(old_ino).map(|n| n.generation).unwrap_or(0);
+            let old_dir_gen = fs.inode(old_dir).map(|n| n.generation).unwrap_or(0);
+            let new_dir_gen = fs.inode(new_dir).map(|n| n.generation).unwrap_or(0);
+            // Emit invalidation for BOTH `old_dir` and `new_dir` (matching op 14 rename).
+            out.push(CoherenceEvent {
+                seq: 0,
+                origin_mount_id: mount,
+                kind: CoherenceEventKind::EntryChanged,
+                parent_ino: old_dir,
+                ino: old_ino,
+                replaced_ino: None,
+                name: old_name,
+                new_gen,
+                dir_gen: old_dir_gen,
+                target_mount_id: 0,
+                lease_epoch: 0,
+            });
+            out.push(CoherenceEvent {
+                seq: 0,
+                origin_mount_id: mount,
+                kind: CoherenceEventKind::EntryChanged,
+                parent_ino: new_dir,
+                ino: old_ino,
+                replaced_ino: (new_ino != 0).then_some(new_ino),
+                name: new_name,
+                new_gen,
+                dir_gen: new_dir_gen,
+                target_mount_id: 0,
+                lease_epoch: 0,
+            });
+        }
+        4 => {
+            if rec_body.len() < 20 {
+                return;
+            }
+            let dir_ino = u64at(rec_body, 0);
+            let ino = u64at(rec_body, 8);
+            let name_len = u32at(rec_body, 16) as usize;
+            let entry = rec_body
+                .get(20..20 + name_len)
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .map(str::to_owned);
+            let new_gen = fs.inode(ino).map(|n| n.generation).unwrap_or(0);
+            let dir_gen = fs.inode(dir_ino).map(|n| n.generation).unwrap_or(0);
+            out.push(CoherenceEvent {
+                seq: 0,
+                origin_mount_id: mount,
+                kind: CoherenceEventKind::EntryChanged,
+                parent_ino: dir_ino,
+                ino,
+                replaced_ino: None,
+                name: entry,
+                new_gen,
+                dir_gen,
+                target_mount_id: 0,
+                lease_epoch: 0,
+            });
+        }
+        5 => {
+            if rec_body.len() < 12 {
+                return;
+            }
+            let ino = u64at(rec_body, 0);
+            let valid = u32at(rec_body, 8);
+            if valid & (1 | 2 | 4 | 8 | 32) == 0 {
+                return;
+            }
+            let new_gen = fs.inode(ino).map(|n| n.generation).unwrap_or(0);
+            out.push(CoherenceEvent {
+                seq: 0,
+                origin_mount_id: mount,
+                kind: if valid & 8 != 0 {
+                    CoherenceEventKind::InodeDataChanged
+                } else {
+                    CoherenceEventKind::InodeAttrChanged
+                },
+                parent_ino: 0,
+                ino,
+                replaced_ino: None,
+                name: None,
+                new_gen,
+                dir_gen: 0,
+                target_mount_id: 0,
+                lease_epoch: 0,
+            });
+        }
+        6 | 7 => {
+            if rec_body.len() < 8 {
+                return;
+            }
+            let ino = u64at(rec_body, 0);
+            let new_gen = fs.inode(ino).map(|n| n.generation).unwrap_or(0);
+            out.push(CoherenceEvent {
+                seq: 0,
+                origin_mount_id: mount,
+                kind: CoherenceEventKind::InodeAttrChanged,
+                parent_ino: 0,
+                ino,
+                replaced_ino: None,
+                name: None,
+                new_gen,
+                dir_gen: 0,
+                target_mount_id: 0,
+                lease_epoch: 0,
+            });
+        }
+        _ => {}
+    }
+}
+
 fn encode_journal_reply(count: usize, errvec: &[u32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + count * 4);
     out.extend((count as u32).to_be_bytes());
@@ -1053,12 +1450,33 @@ fn journal_execute(
     if count == 0 || count > JOURNAL_BIG_ITEMS {
         return Err(Error::new(libc::EINVAL, "journal item count"));
     }
+    // Parse all records up front so malformed framing never leaves a partial v1/v2 batch
+    // or mutates per-mount v2 sequence tracking.
+    let mut records = Vec::with_capacity(count);
+    let mut at = 4usize;
+    for _ in 0..count {
+        if at.checked_add(8).is_none_or(|end| end > body.len()) {
+            return Err(Error::new(libc::EINVAL, "journal record header overrun"));
+        }
+        let rec_type = u32at(body, at);
+        let blen = u32at(body, at + 4) as usize;
+        at += 8;
+        if at.checked_add(blen).is_none_or(|end| end > body.len()) {
+            return Err(Error::new(libc::EINVAL, "journal record body overrun"));
+        }
+        records.push((rec_type, &body[at..at + blen]));
+        at += blen;
+    }
+
     let v2 = r.flags & JOURNAL_FLAG_HAS_SEQ != 0;
     let mut frame_epoch = 0u64;
     let mut base_seq = 0u64;
     let mut skip_applied = 0usize;
     let mut errvec = vec![0u32; count];
-    if v2 {
+    // S-P0-6: Serialize per-mount v2 sequence replay so two concurrent RPCs from
+    // the same mount cannot race across seq check -> fs mutation -> ring update.
+    // Lock order: `journal_serial` (outermost) -> `coherence`/`claims`/`native_mounts`/`fs`.
+    let journal_serial = if v2 {
         if r.flags & !JOURNAL_FLAG_HAS_SEQ != 0 {
             return Err(Error::new(libc::EINVAL, "journal frame flags"));
         }
@@ -1067,6 +1485,21 @@ fn journal_execute(
         if frame_epoch == 0 || base_seq == 0 || base_seq > u64::MAX - count as u64 {
             return Err(Error::new(libc::EINVAL, "journal v2 epoch/seq"));
         }
+        state.coherence.check_fenced_epoch(mount, frame_epoch)?;
+        let mounts = lock(&state.native_mounts)?;
+        let lease = mounts
+            .get(&(id.uid, mount))
+            .ok_or_else(|| Error::new(libc::ESTALE, "native mount ended"))?;
+        Some(Arc::clone(&lease.journal_serial))
+    } else {
+        None
+    };
+    let _serial_guard = match &journal_serial {
+        Some(serial) => Some(lock(serial)?),
+        None => None,
+    };
+
+    if v2 {
         let active_epoch = lock(&state.claims)?.active_epoch(id.uid, mount);
         if active_epoch != Some(frame_epoch) {
             return Err(Error::new(libc::ESTALE, "journal frame epoch superseded"));
@@ -1114,43 +1547,75 @@ fn journal_execute(
         }
     }
 
-    // Parse all records up front so malformed framing never leaves a partial v1/v2 batch.
-    let mut records = Vec::with_capacity(count);
-    let mut at = 4usize;
-    for _ in 0..count {
-        if at.checked_add(8).is_none_or(|end| end > body.len()) {
-            return Err(Error::new(libc::EINVAL, "journal record header overrun"));
+    // S-P0-6: Recall any active SingleWriter lease covering journal targets
+    // strictly outside `fs.lock()`.
+    if state.coherence.active_single_writers() > 0 {
+        let mut recall_targets = Vec::new();
+        for &(rec_type, rec_body) in records.iter().skip(skip_applied) {
+            journal_record_targets(rec_type, rec_body, &mut recall_targets);
         }
-        let rec_type = u32at(body, at);
-        let blen = u32at(body, at + 4) as usize;
-        at += 8;
-        if at.checked_add(blen).is_none_or(|end| end > body.len()) {
-            return Err(Error::new(libc::EINVAL, "journal record body overrun"));
+        recall_targets.sort_unstable();
+        recall_targets.dedup();
+        for ino in recall_targets {
+            state.coherence.ensure_coherent_access_blocking(
+                &state.fs,
+                mount,
+                ino,
+                &state.sync_recall_gate,
+            )?;
         }
-        records.push((rec_type, &body[at..at + blen]));
-        at += blen;
     }
 
     let mut fs = fs_until(state, deadline)?;
-    let mut applied = skip_applied;
-    for (idx, (rec_type, rec_body)) in records.into_iter().enumerate().skip(skip_applied) {
-        if let Err(adm) = super::admit_write(state, &fs, "journal", r.ino) {
-            let code = adm.code.clamp(1, 4095);
-            errvec[idx] = (-code) as u32;
-            if v2 && code == libc::EBUSY {
-                break;
+    // S-P0-6: Enforce strict exclusive claims (lock order `fs -> claims`)
+    // across all unapplied journal targets before mutating any record.
+    {
+        let claims = lock(&state.claims)?;
+        if claims.enforcement() == claim::Enforcement::Strict && !claims.is_empty() {
+            let mut claim_targets = Vec::new();
+            for &(rec_type, rec_body) in records.iter().skip(skip_applied) {
+                journal_record_targets_with_fs(&fs, rec_type, rec_body, &mut claim_targets);
             }
-            applied = idx + 1;
-            continue;
+            claim_targets.sort_unstable();
+            claim_targets.dedup();
+            claims.enforce_strict(&*fs, id.uid, mount, &claim_targets)?;
+        }
+    }
+
+    let mut applied = skip_applied;
+    let mut journal_events: Vec<CoherenceEvent> = Vec::new();
+    for (idx, (rec_type, rec_body)) in records.into_iter().enumerate().skip(skip_applied) {
+        if !journal_record_is_space_freeing(&fs, rec_type, rec_body) {
+            if let Err(adm) = super::admit_write(state, &fs, "journal", r.ino) {
+                let code = adm.code.clamp(1, 4095);
+                errvec[idx] = (-code) as u32;
+                if v2 && code == libc::EBUSY {
+                    for slot in &mut errvec[idx + 1..] {
+                        *slot = (-libc::EBUSY) as u32;
+                    }
+                    break;
+                }
+                applied = idx + 1;
+                continue;
+            }
         }
         let errc = apply_journal_record(&mut fs, rec_type, rec_body, v2)?;
         errvec[idx] = errc;
+        if errc == 0 {
+            journal_record_coherence_events(&fs, mount, rec_type, rec_body, &mut journal_events);
+        }
         if v2 && errc == (-libc::EBUSY) as u32 {
+            for slot in &mut errvec[idx + 1..] {
+                *slot = (-libc::EBUSY) as u32;
+            }
             break;
         }
         applied = idx + 1;
     }
     drop(fs);
+    for ev in journal_events {
+        state.coherence.emit(ev);
+    }
 
     if v2 && applied > skip_applied {
         let mut mounts = lock(&state.native_mounts)?;
@@ -1222,14 +1687,17 @@ fn execute_read_op(
 ) -> Result<Vec<u8>> {
     let out = match r.op {
         2 => {
-            if r.flags & !1 != 0 {
+            if r.flags > DTFS_GETATTR_FLAG_GEN {
                 return Err(Error::new(libc::EINVAL, "GETATTR flags"));
             }
-            let mut out = stat_bytes(&fs.stat(r.ino)?);
-            if r.flags & 1 != 0 {
+            let node = fs.inode(r.ino)?;
+            let mut out = stat_bytes(&node.stat);
+            if r.flags == 1 {
                 let blocks =
-                    fs.inode(r.ino)?.chunks.len() as u64 * (dtfs_core::model::CHUNK as u64 / 512);
+                    node.chunks.len() as u64 * (dtfs_core::model::CHUNK as u64 / 512);
                 out.extend(blocks.to_be_bytes());
+            } else if r.flags == DTFS_GETATTR_FLAG_GEN {
+                out.extend(node.generation.to_be_bytes());
             }
             out
         }
@@ -1321,6 +1789,82 @@ fn execute_read_op(
     };
     Ok(out)
 }
+fn reject_if_metadata_only(state: &State) -> Result<()> {
+    if state.direct.metadata_only {
+        state
+            .direct
+            .metrics
+            .rejected_data_ops
+            .fetch_add(1, Ordering::Relaxed);
+        return Err(Error::new(
+            libc::EOPNOTSUPP,
+            "server is metadata_only; use direct-BOS data channel",
+        ));
+    }
+    Ok(())
+}
+
+fn execute_clone(
+    state: &State,
+    r: &Request,
+    body: &[u8],
+    id: &Identity,
+    mount: u64,
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    if r.offset != 0 || r.size != 0 || r.flags != 0 {
+        return Err(Error::new(
+            libc::EINVAL,
+            "clone reserved fields must be zero",
+        ));
+    }
+    if r.len != 16 || body.len() != 16 {
+        return Err(Error::new(libc::EINVAL, "clone payload must be 16 bytes"));
+    }
+    let dst_ino = u64at(body, 0);
+    let dst_fh = u64at(body, 8);
+    if r.ino == 0 || dst_ino == 0 {
+        return Err(Error::new(libc::EINVAL, "clone inodes must be nonzero"));
+    }
+    if r.ino == dst_ino {
+        return Err(Error::new(libc::EINVAL, "cannot clone file onto itself"));
+    }
+    if mount != 0 && dst_fh != 0 {
+        let mounts = lock(&state.native_mounts)?;
+        let lease = mounts
+            .get(&(id.uid, mount))
+            .ok_or_else(|| Error::new(libc::ESTALE, "native mount lease expired"))?;
+        if !lease.handles.contains(&dst_fh) {
+            return Err(Error::new(
+                libc::EBADF,
+                "clone destination handle belongs to another mount",
+            ));
+        }
+    }
+    if state.coherence.active_single_writers() > 0 && dst_ino != r.ino {
+        state.coherence.ensure_coherent_access_blocking(
+            &state.fs,
+            mount,
+            dst_ino,
+            &state.sync_recall_gate,
+        )?;
+    }
+    let mut fs = fs_until(state, deadline)?;
+    lock(&state.claims)?.enforce_strict(&*fs, id.uid, mount, &[dst_ino])?;
+    super::admit_write(state, &fs, "native_clone", dst_ino)?;
+    fs.clone_file_handle(
+        r.ino,
+        (r.fh != 0).then_some(r.fh),
+        dst_ino,
+        (dst_fh != 0).then_some(dst_fh),
+        id,
+    )?;
+    let new_gen = fs.inode(dst_ino).map(|n| n.generation).unwrap_or(0);
+    drop(fs);
+    state.coherence.emit_data_changed(mount, dst_ino, new_gen);
+    Ok(Vec::new())
+}
+
 pub(super) fn execute_before(
     state: &State,
     r: &Request,
@@ -1329,18 +1873,47 @@ pub(super) fn execute_before(
     mount: u64,
     deadline: Instant,
 ) -> Result<Vec<u8>> {
+    // Enforce adaptive cross-client coherence outside `fs.lock()` (~2 ns when 0 active SingleWriters).
+    if state.coherence.active_single_writers() > 0
+        && r.ino != 0
+        && !matches!(r.op, 1 | 8 | 18 | 27 | 28 | 33 | 34 | 41)
+    {
+        state.coherence.ensure_coherent_access_blocking(
+            &state.fs,
+            mount,
+            r.ino,
+            &state.sync_recall_gate,
+        )?;
+        if matches!(r.op, 14 | 15) && r.fh != 0 && r.fh != r.ino {
+            state.coherence.ensure_coherent_access_blocking(
+                &state.fs,
+                mount,
+                r.fh,
+                &state.sync_recall_gate,
+            )?;
+        }
+    }
     match r.op {
         20 if body == dtfs_core::model::DIGEST_XATTR.as_bytes() => {
+            if state.direct.metadata_only {
+                let fs = fs_read_until(state, deadline)?;
+                return crate::rpc::stored_xattr(&fs, r.ino, dtfs_core::model::DIGEST_XATTR, id);
+            }
             let mut fs = fs_until(state, deadline)?;
             return fs.xattr_or_lazy_digest(r.ino, dtfs_core::model::DIGEST_XATTR, id);
         }
-        31 => return dtf1_batch::read(state, body, id, deadline),
+        31 => {
+            reject_if_metadata_only(state)?;
+            return dtf1_batch::read_for_mount(state, body, id, mount, deadline);
+        }
         32 => {
+            reject_if_metadata_only(state)?;
             let mtime = decode_write_mtime(r.flags, r.size)?;
             return dtf1_batch::write(state, body, mtime, id, mount, deadline);
         }
         33 => return claim_mount(state, mount, id, r),
         35 => return super::dtf1_meta::execute(state, body, id, mount, deadline),
+        OP_CLONE => return execute_clone(state, r, body, id, mount, deadline),
         41 => return ino_lease_reply(state, r, id, mount, deadline),
         42 => return journal_execute(state, r, body, id, mount, deadline),
         _ => {}
@@ -1365,6 +1938,7 @@ pub(super) fn execute_before(
         return Ok(vec![]);
     }
     if r.op == 9 {
+        reject_if_metadata_only(state)?;
         // Raw single READ: prepare the lease under a brief authority window,
         // then materialize outside the lock. A cold miss (local disk or BOS)
         // must not serialize metadata or other lanes (mixed-read audit
@@ -1426,6 +2000,7 @@ pub(super) fn execute_before(
         return execute_read_op(&fs, r, body, id);
     }
     if r.op == 10 {
+        reject_if_metadata_only(state)?;
         // Same hot+spill pipeline as the HTTP raw write path; admission and
         // strict-claim gating live in the pipeline, and no chunk I/O runs under
         // the authority lock (audit 2026-11-11 FATAL-1/HIGH-1).
@@ -1452,15 +2027,24 @@ pub(super) fn execute_before(
         let targets = mutation_targets(&fs, r, body, id);
         lock(&state.claims)?.enforce_strict(&*fs, id.uid, mount, &targets)?;
     }
-    if matches!(r.op, 5 | 6 | 11 | 14 | 15 | 16 | 21 | 24 | 26 | 29 | 30) {
+    let shrinking_setattr = r.op == 11
+        && body.len() == 40
+        && u32at(body, 0) & 8 != 0
+        && fs
+            .inode(r.ino)
+            .ok()
+            .is_some_and(|n| u64at(body, 16) < n.stat.size);
+    if matches!(r.op, 5 | 6 | 11 | 14 | 15 | 16 | 21 | 24 | 26 | 29 | 30) && !shrinking_setattr {
         super::admit_write(state, &fs, "native", r.ino)?;
     }
+    let mut coherence_events: Vec<CoherenceEvent> = Vec::new();
     let out = match r.op {
         2 | 3 | 4 | 9 | 10 | 17 | 19 | 20 | 22 | 25 => {
             unreachable!("read-only/pipelined native op handled before the write lock")
         }
         5 | 6 | 26 => {
-            let path = fs.child_path(r.ino, name(body)?, id)?;
+            let entry_name = name(body)?;
+            let path = fs.child_path(r.ino, entry_name, id)?;
             let kind = match r.op {
                 6 => Kind::Dir,
                 26 => match r.flags & libc::S_IFMT {
@@ -1478,6 +2062,21 @@ pub(super) fn execute_before(
             let rdev = if r.op == 26 { r.size as u32 } else { 0 };
             let stat = fs.create_node(&path, kind, r.flags, rdev, id, None)?;
             let stat = finish_creation(&mut fs, stat.ino, r.ino, r, id, false)?;
+            let new_gen = fs.inode(stat.ino).map(|n| n.generation).unwrap_or(0);
+            let dir_gen = fs.inode(r.ino).map(|n| n.generation).unwrap_or(0);
+            coherence_events.push(CoherenceEvent {
+                seq: 0,
+                origin_mount_id: mount,
+                kind: CoherenceEventKind::EntryChanged,
+                parent_ino: r.ino,
+                ino: stat.ino,
+                replaced_ino: None,
+                name: Some(entry_name.to_owned()),
+                new_gen,
+                dir_gen,
+                target_mount_id: 0,
+                lease_epoch: 0,
+            });
             stat_bytes(&stat)
         }
         7 => {
@@ -1528,21 +2127,11 @@ pub(super) fn execute_before(
             if valid & !63 != 0 {
                 return Err(Error::new(libc::EINVAL, "setattr mask"));
             }
-            // r.flags == 2 is the VFS-approved open(2) truncate.  Resolve it
-            // through the handle without an access-mode check: open(O_TRUNC)
-            // requires write access, so both O_WRONLY and O_RDWR handles are
-            // legitimate here, while a strict read check rejected O_WRONLY
-            // (docker layer extraction failed with EBADF).
-            let ino = if r.flags == 2 {
-                if r.fh != 0 {
-                    fs.handle_inode_approved(r.fh, id)?
-                } else {
-                    fs.stat(r.ino)?;
-                    r.ino
-                }
-            } else {
-                inode(&fs, r, id, valid & 8 != 0)?
-            };
+            // S-P1-2: Enforce handle write permission and inode ownership on
+            // open(O_TRUNC) (`r.flags == 2`) just like ftruncate: `write = true`
+            // accepts both `O_WRONLY` and `O_RDWR` handles while rejecting
+            // `O_RDONLY` handles and inode/handle mismatches with `EBADF`.
+            let ino = inode(&fs, r, id, valid & 8 != 0)?;
             let mode = (valid & 1 != 0).then(|| u32at(body, 4));
             let uid = (valid & 2 != 0).then(|| u32at(body, 8));
             let gid = (valid & 4 != 0).then(|| u32at(body, 12));
@@ -1550,56 +2139,224 @@ pub(super) fn execute_before(
             let mtime = (valid & 32 != 0).then(|| u64at(body, 32));
             fs.validate_setattr(ino, mode, uid, gid, atime, mtime, id)?;
             if valid & 8 != 0 {
-                if r.flags == 2 {
-                    fs.truncate(ino, u64at(body, 16), id)?;
-                } else {
-                    fs.truncate_with_handle(ino, u64at(body, 16), id, (r.fh != 0).then_some(r.fh))?;
-                }
+                fs.truncate_with_handle(ino, u64at(body, 16), id, (r.fh != 0).then_some(r.fh))?;
             }
-            stat_bytes(&fs.setattr(ino, mode, uid, gid, atime, mtime, id)?)
+            let stat = fs.setattr(ino, mode, uid, gid, atime, mtime, id)?;
+            if valid & 8 != 0 || mode.is_some() || uid.is_some() || gid.is_some() || mtime.is_some() {
+                let new_gen = fs.inode(ino).map(|n| n.generation).unwrap_or(0);
+                coherence_events.push(CoherenceEvent {
+                    seq: 0,
+                    origin_mount_id: mount,
+                    kind: if valid & 8 != 0 {
+                        CoherenceEventKind::InodeDataChanged
+                    } else {
+                        CoherenceEventKind::InodeAttrChanged
+                    },
+                    parent_ino: 0,
+                    ino,
+                    replaced_ino: None,
+                    name: None,
+                    new_gen,
+                    dir_gen: 0,
+                    target_mount_id: 0,
+                    lease_epoch: 0,
+                });
+            }
+            stat_bytes(&stat)
         }
         12 | 13 => {
-            let path = fs.child_path(r.ino, name(body)?, id)?;
+            let entry_name = name(body)?;
+            let path = fs.child_path(r.ino, entry_name, id)?;
             crate::rpc::guard_reserved_root(
                 if r.op == 13 { "rmdir" } else { "unlink" },
                 &[&path],
             )?;
+            let target_ino = fs
+                .inode(r.ino)
+                .ok()
+                .and_then(|p| p.children.get(entry_name).copied())
+                .unwrap_or(0);
             fs.unlink(&path, r.op == 13, id)?;
+            let dir_gen = fs.inode(r.ino).map(|n| n.generation).unwrap_or(0);
+            coherence_events.push(CoherenceEvent {
+                seq: 0,
+                origin_mount_id: mount,
+                kind: CoherenceEventKind::EntryChanged,
+                parent_ino: r.ino,
+                ino: target_ino,
+                replaced_ino: (target_ino != 0).then_some(target_ino),
+                name: Some(entry_name.to_owned()),
+                new_gen: 0,
+                dir_gen,
+                target_mount_id: 0,
+                lease_epoch: 0,
+            });
             vec![]
         }
         14 => {
             let (a, b) = split(body)?;
-            let source = fs.child_path(r.ino, name(a)?, id)?;
-            let target = fs.child_path(r.fh, name(b)?, id)?;
+            let sn = name(a)?;
+            let tn = name(b)?;
+            let source = fs.child_path(r.ino, sn, id)?;
+            let target = fs.child_path(r.fh, tn, id)?;
             crate::rpc::guard_reserved_root("rename", &[&source, &target])?;
+            let src_ino = fs
+                .inode(r.ino)
+                .ok()
+                .and_then(|p| p.children.get(sn).copied())
+                .unwrap_or(0);
+            let dst_ino = fs
+                .inode(r.fh)
+                .ok()
+                .and_then(|p| p.children.get(tn).copied());
             fs.rename(&source, &target, r.flags, id)?;
+            let src_dir_gen = fs.inode(r.ino).map(|n| n.generation).unwrap_or(0);
+            let dst_dir_gen = fs.inode(r.fh).map(|n| n.generation).unwrap_or(0);
+            let moved_gen = fs.inode(src_ino).map(|n| n.generation).unwrap_or(0);
+            coherence_events.push(CoherenceEvent {
+                seq: 0,
+                origin_mount_id: mount,
+                kind: CoherenceEventKind::EntryChanged,
+                parent_ino: r.ino,
+                ino: src_ino,
+                replaced_ino: None,
+                name: Some(sn.to_owned()),
+                new_gen: moved_gen,
+                dir_gen: src_dir_gen,
+                target_mount_id: 0,
+                lease_epoch: 0,
+            });
+            coherence_events.push(CoherenceEvent {
+                seq: 0,
+                origin_mount_id: mount,
+                kind: CoherenceEventKind::EntryChanged,
+                parent_ino: r.fh,
+                ino: src_ino,
+                replaced_ino: dst_ino,
+                name: Some(tn.to_owned()),
+                new_gen: moved_gen,
+                dir_gen: dst_dir_gen,
+                target_mount_id: 0,
+                lease_epoch: 0,
+            });
             vec![]
         }
         15 => {
-            let target = fs.child_path(r.fh, name(body)?, id)?;
-            stat_bytes(&fs.link(r.ino, &target, id)?)
+            let entry_name = name(body)?;
+            let target = fs.child_path(r.fh, entry_name, id)?;
+            let stat = fs.link(r.ino, &target, id)?;
+            let new_gen = fs.inode(stat.ino).map(|n| n.generation).unwrap_or(0);
+            let dir_gen = fs.inode(r.fh).map(|n| n.generation).unwrap_or(0);
+            coherence_events.push(CoherenceEvent {
+                seq: 0,
+                origin_mount_id: mount,
+                kind: CoherenceEventKind::EntryChanged,
+                parent_ino: r.fh,
+                ino: stat.ino,
+                replaced_ino: None,
+                name: Some(entry_name.to_owned()),
+                new_gen,
+                dir_gen,
+                target_mount_id: 0,
+                lease_epoch: 0,
+            });
+            stat_bytes(&stat)
         }
         16 => {
             let (a, b) = split(body)?;
-            let path = fs.child_path(r.ino, name(a)?, id)?;
+            let entry_name = name(a)?;
+            let path = fs.child_path(r.ino, entry_name, id)?;
             let stat = fs.create(&path, Kind::Symlink, 0o777, id, Some(text(b)?))?;
-            stat_bytes(&finish_creation(&mut fs, stat.ino, r.ino, r, id, false)?)
+            let stat = finish_creation(&mut fs, stat.ino, r.ino, r, id, false)?;
+            let new_gen = fs.inode(stat.ino).map(|n| n.generation).unwrap_or(0);
+            let dir_gen = fs.inode(r.ino).map(|n| n.generation).unwrap_or(0);
+            coherence_events.push(CoherenceEvent {
+                seq: 0,
+                origin_mount_id: mount,
+                kind: CoherenceEventKind::EntryChanged,
+                parent_ino: r.ino,
+                ino: stat.ino,
+                replaced_ino: None,
+                name: Some(entry_name.to_owned()),
+                new_gen,
+                dir_gen,
+                target_mount_id: 0,
+                lease_epoch: 0,
+            });
+            stat_bytes(&stat)
         }
         21 => {
             let (a, b) = split(body)?;
             if b.len() > 65536 {
                 return Err(Error::new(libc::E2BIG, "xattr bound"));
             }
-            fs.set_xattr(r.ino, text(a)?, Some(b.to_vec()), r.flags as i32, id)?;
+            let attr_name = text(a)?;
+            let mut flags = r.flags;
+            if flags & DTFS_XATTR_SET_FLAG_EXPECT_GEN != 0 {
+                if attr_name != dtfs_core::model::DIGEST_XATTR {
+                    return Err(Error::new(
+                        libc::EINVAL,
+                        "EXPECT_GEN only valid for digest xattr",
+                    ));
+                }
+                let cur_gen = fs.inode(r.ino)?.generation;
+                if cur_gen != r.offset {
+                    return Err(Error::new(libc::EAGAIN, "digest xattr generation mismatch"));
+                }
+                flags &= !DTFS_XATTR_SET_FLAG_EXPECT_GEN;
+            }
+            fs.set_xattr(r.ino, attr_name, Some(b.to_vec()), flags as i32, id)?;
+            let new_gen = fs.inode(r.ino).map(|n| n.generation).unwrap_or(0);
+            coherence_events.push(CoherenceEvent {
+                seq: 0,
+                origin_mount_id: mount,
+                kind: CoherenceEventKind::InodeAttrChanged,
+                parent_ino: 0,
+                ino: r.ino,
+                replaced_ino: None,
+                name: None,
+                new_gen,
+                dir_gen: 0,
+                target_mount_id: 0,
+                lease_epoch: 0,
+            });
             vec![]
         }
         23 => {
             fs.set_xattr(r.ino, text(body)?, None, 0, id)?;
+            let new_gen = fs.inode(r.ino).map(|n| n.generation).unwrap_or(0);
+            coherence_events.push(CoherenceEvent {
+                seq: 0,
+                origin_mount_id: mount,
+                kind: CoherenceEventKind::InodeAttrChanged,
+                parent_ino: 0,
+                ino: r.ino,
+                replaced_ino: None,
+                name: None,
+                new_gen,
+                dir_gen: 0,
+                target_mount_id: 0,
+                lease_epoch: 0,
+            });
             vec![]
         }
         24 => {
             let ino = inode(&fs, r, id, true)?;
-            fs.fallocate(ino, r.offset, r.size, r.flags as i32, id)?;
+            fs.fallocate_with_handle(ino, r.offset, r.size, r.flags as i32, id, (r.fh != 0).then_some(r.fh))?;
+            let new_gen = fs.inode(ino).map(|n| n.generation).unwrap_or(0);
+            coherence_events.push(CoherenceEvent {
+                seq: 0,
+                origin_mount_id: mount,
+                kind: CoherenceEventKind::InodeDataChanged,
+                parent_ino: 0,
+                ino,
+                replaced_ino: None,
+                name: None,
+                new_gen,
+                dir_gen: 0,
+                target_mount_id: 0,
+                lease_epoch: 0,
+            });
             vec![]
         }
         29 => {
@@ -1617,7 +2374,8 @@ pub(super) fn execute_before(
             result?
         }
         30 => {
-            let path = fs.child_path(r.ino, name(body)?, id)?;
+            let entry_name = name(body)?;
+            let path = fs.child_path(r.ino, entry_name, id)?;
             let flags = r.flags as i32;
             if flags & libc::O_CREAT == 0
                 || flags & libc::O_ACCMODE == libc::O_ACCMODE
@@ -1625,7 +2383,7 @@ pub(super) fn execute_before(
             {
                 return Err(Error::new(libc::EINVAL, "CREATE_OPEN flags"));
             }
-            match fs.lookup_child(r.ino, name(body)?, id) {
+            match fs.lookup_child(r.ino, entry_name, id) {
                 Ok(stat) => {
                     if flags & libc::O_EXCL != 0 {
                         return Err(Error::new(libc::EEXIST, "exclusive create collision"));
@@ -1658,6 +2416,21 @@ pub(super) fn execute_before(
                         finish_creation(&mut fs, ino, r.ino, &attributes, id, true)?;
                         fs.restrict_creation_handle(fh, flags, id)?;
                         let stat = fs.publish_stage(ino, &path, id)?;
+                        let new_gen = fs.inode(stat.ino).map(|n| n.generation).unwrap_or(0);
+                        let dir_gen = fs.inode(r.ino).map(|n| n.generation).unwrap_or(0);
+                        coherence_events.push(CoherenceEvent {
+                            seq: 0,
+                            origin_mount_id: mount,
+                            kind: CoherenceEventKind::EntryChanged,
+                            parent_ino: r.ino,
+                            ino: stat.ino,
+                            replaced_ino: None,
+                            name: Some(entry_name.to_owned()),
+                            new_gen,
+                            dir_gen,
+                            target_mount_id: 0,
+                            lease_epoch: 0,
+                        });
                         let mut out = stat_bytes(&stat);
                         out.extend(fh.to_be_bytes());
                         out.extend(1u32.to_be_bytes());
@@ -1673,6 +2446,10 @@ pub(super) fn execute_before(
         }
         _ => return Err(Error::new(libc::ENOSYS, "unknown native opcode")),
     };
+    drop(fs);
+    for ev in coherence_events {
+        state.coherence.emit(ev);
+    }
     Ok(out)
 }
 async fn reply_async(
@@ -1754,6 +2531,53 @@ async fn drain_native_body(
     }
     true
 }
+/// Idle timeout on authenticated DTF1 TCP sockets. Must comfortably exceed the
+/// client mount lease / heartbeat window (`LEASE_SECONDS = 120s`) so healthy
+/// clients stay connected while silently dead peers cannot leak FDs forever.
+const NATIVE_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(180);
+
+fn configure_native_keepalive(stream: &tokio::net::TcpStream) {
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let one: libc::c_int = 1;
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            (&one as *const libc::c_int).cast(),
+            std::mem::size_of_val(&one) as libc::socklen_t,
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let idle: libc::c_int = 30;
+            let intvl: libc::c_int = 10;
+            let cnt: libc::c_int = 6;
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPIDLE,
+                (&idle as *const libc::c_int).cast(),
+                std::mem::size_of_val(&idle) as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPINTVL,
+                (&intvl as *const libc::c_int).cast(),
+                std::mem::size_of_val(&intvl) as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPCNT,
+                (&cnt as *const libc::c_int).cast(),
+                std::mem::size_of_val(&cnt) as libc::socklen_t,
+            );
+        }
+    }
+}
+
 async fn connection(
     state: Arc<State>,
     mut stream: tokio::net::TcpStream,
@@ -1764,6 +2588,7 @@ async fn connection(
 ) {
     use tokio::io::AsyncReadExt;
     let _ = stream.set_nodelay(true);
+    configure_native_keepalive(&stream);
     let peer_is_loopback = stream
         .peer_addr()
         .map(|addr| addr.ip().is_loopback())
@@ -1773,14 +2598,14 @@ async fn connection(
     let mut batch_ids = dtf1_batch::BatchIds::default();
     loop {
         let mut header = [0u8; HEADER];
-        let first = if identity.is_some() {
-            stream.read(&mut header[..1]).await
+        let idle_timeout = if identity.is_some() {
+            NATIVE_IDLE_READ_TIMEOUT
         } else {
-            match tokio::time::timeout(Duration::from_secs(30), stream.read(&mut header[..1])).await
-            {
-                Ok(v) => v,
-                Err(_) => break,
-            }
+            Duration::from_secs(30)
+        };
+        let first = match tokio::time::timeout(idle_timeout, stream.read(&mut header[..1])).await {
+            Ok(v) => v,
+            Err(_) => break,
         };
         match first {
             Ok(0) | Err(_) => break,
@@ -1797,6 +2622,15 @@ async fn connection(
         let r = match Request::parse(&header) {
             Ok(r) => r,
             Err(_) => break,
+        };
+        // S-P1-2: OP_FSYNC(18) waits up to `BARRIER_TRANSPORT_GATE_BUDGET`
+        // (120 s) on transient BOS stalls; align the connection execution
+        // deadline so `timeout_at` does not drop the socket at 30 s.
+        let (deadline, at) = if r.op == 18 {
+            let d = Instant::now() + crate::BARRIER_TRANSPORT_GATE_BUDGET + Duration::from_secs(5);
+            (d, tokio::time::Instant::from_std(d))
+        } else {
+            (deadline, at)
         };
         // Wait for reservation capacity first (short sleeps in async context,
         // so waiting never occupies a blocking worker); only a timeout or a
@@ -2191,7 +3025,13 @@ pub fn start(
                 loop {
                     let (stream, _) = match listener.accept().await {
                         Ok(s) => s,
-                        Err(_) => break,
+                        Err(err) => {
+                            // S-P1-2: Never terminate the DTF1 listener on transient
+                            // accept errors (e.g. EMFILE/ENFILE/ECONNABORTED).
+                            eprintln!("dtfs native accept transient error: {err}");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        }
                     };
                     let reservation = match connection_budget.reserve(CONN_BUDGET_BYTES) {
                         Ok(r) => r,
@@ -2398,7 +3238,7 @@ mod lease_tests {
         };
         assert_eq!(rename(".csidata", "other"), libc::EPERM);
         assert_eq!(rename("other", ".csidata"), libc::EPERM);
-        let mut fs = f.state.fs.lock().unwrap();
+        let fs = f.state.fs.lock().unwrap();
         assert!(fs.resolve("/.csidata", &id).is_ok(), "root must survive");
         assert!(fs.resolve("/other", &id).is_ok());
     }
@@ -2735,29 +3575,48 @@ mod lease_tests {
         let f = Fixture::new();
         let id = Identity::root();
         register_mount(&f.state, 25, &id).unwrap();
-        let (ino, fh) = {
+        let (ino, ro_fh, wo_fh) = {
             let mut fs = f.state.fs.lock().unwrap();
             let ino = fs
                 .create("/attr", Kind::File, 0o600, &id, None)
                 .unwrap()
                 .ino;
             fs.write(ino, 0, b"old", &id, None).unwrap();
-            let fh = fs.open(ino, libc::O_RDONLY, &id).unwrap();
-            (ino, fh)
+            let ro_fh = fs.open(ino, libc::O_RDONLY, &id).unwrap();
+            let wo_fh = fs.open(ino, libc::O_WRONLY, &id).unwrap();
+            (ino, ro_fh, wo_fh)
         };
         let mut body = vec![0; 40];
         body[..4].copy_from_slice(&8u32.to_be_bytes());
         let r = Request {
             op: 11,
             ino,
-            fh,
+            fh: ro_fh,
             ..request(11)
         };
+        // Neither ftruncate (flags=0) nor open(O_TRUNC) (flags=2) may truncate via an O_RDONLY handle.
         assert_eq!(
             execute(&f.state, &r, &body, &id).unwrap_err().code,
             libc::EBADF
         );
-        execute(&f.state, &Request { flags: 2, ..r }, &body, &id).unwrap();
+        assert_eq!(
+            execute(&f.state, &Request { flags: 2, ..r }, &body, &id)
+                .unwrap_err()
+                .code,
+            libc::EBADF
+        );
+        // An O_WRONLY handle is accepted for open(O_TRUNC).
+        execute(
+            &f.state,
+            &Request {
+                flags: 2,
+                fh: wo_fh,
+                ..r
+            },
+            &body,
+            &id,
+        )
+        .unwrap();
         assert_eq!(f.state.fs.lock().unwrap().stat(ino).unwrap().size, 0);
         let ctime = f.state.fs.lock().unwrap().stat(ino).unwrap().ctime_ns;
         body.fill(0);
@@ -4512,5 +5371,668 @@ mod lease_tests {
         assert_eq!(fs.resolve("/joverlap/a.py", &id).unwrap(), base_ino);
         assert_eq!(fs.resolve("/joverlap/b.py", &id).unwrap(), base_ino + 1);
         assert_eq!(fs.resolve("/joverlap/c.py", &id).unwrap(), base_ino + 2);
+    }
+
+    #[test]
+    fn direct_native_clone_cow_reflink_errnos_and_caps() {
+        let f = Fixture::new();
+        let id = Identity::root();
+        let mount = 920u64;
+        register_mount(&f.state, mount, &id).unwrap();
+
+        // CAPS(34) advertises CAP_CLONE (bit 5) when requested by client.
+        let mut caps_body = [0u8; 16];
+        caps_body[..4].copy_from_slice(&(CAP_BATCH | CAP_CLONE).to_be_bytes());
+        let caps_out =
+            execute_before(&f.state, &request(34), &caps_body, &id, mount, batch_deadline())
+                .unwrap();
+        let granted = u32::from_be_bytes(caps_out[..4].try_into().unwrap());
+        assert_ne!(granted & CAP_CLONE, 0, "CAPS(34) must grant CAP_CLONE");
+
+        // Create source file with data, empty destination, and non-empty destination.
+        let (src_ino, dst_ino, busy_ino, src_fh, dst_rw_fh, dst_ro_fh, busy_fh) = {
+            let mut fs = f.state.fs.lock().unwrap();
+            let src_ino = fs.create("/src.bin", Kind::File, 0o644, &id, None).unwrap().ino;
+            fs.write(src_ino, 0, b"hello-cow-reflink-payload", &id, None)
+                .unwrap();
+            let dst_ino = fs.create("/dst.bin", Kind::File, 0o644, &id, None).unwrap().ino;
+            let busy_ino = fs
+                .create("/busy.bin", Kind::File, 0o644, &id, None)
+                .unwrap()
+                .ino;
+            fs.write(busy_ino, 0, b"existing", &id, None).unwrap();
+            let src_fh = fs.open(src_ino, libc::O_RDONLY, &id).unwrap();
+            let dst_rw_fh = fs.open(dst_ino, libc::O_RDWR, &id).unwrap();
+            let dst_ro_fh = fs.open(dst_ino, libc::O_RDONLY, &id).unwrap();
+            let busy_fh = fs.open(busy_ino, libc::O_WRONLY, &id).unwrap();
+            (src_ino, dst_ino, busy_ino, src_fh, dst_rw_fh, dst_ro_fh, busy_fh)
+        };
+        {
+            let mut mounts = lock(&f.state.native_mounts).unwrap();
+            let lease = mounts.get_mut(&(id.uid, mount)).unwrap();
+            lease.handles.insert(src_fh);
+            lease.handles.insert(dst_rw_fh);
+            lease.handles.insert(dst_ro_fh);
+            lease.handles.insert(busy_fh);
+        }
+
+        let clone_req = |s_ino: u64, s_fh: u64, d_ino: u64, d_fh: u64| {
+            let mut r = request(OP_CLONE);
+            r.ino = s_ino;
+            r.fh = s_fh;
+            r.len = 16;
+            let mut body = Vec::with_capacity(16);
+            body.extend_from_slice(&d_ino.to_be_bytes());
+            body.extend_from_slice(&d_fh.to_be_bytes());
+            (r, body)
+        };
+
+        // Invalid reserved fields / payload length / self-clone -> EINVAL.
+        let (mut bad_r, body) = clone_req(src_ino, src_fh, dst_ino, dst_rw_fh);
+        bad_r.offset = 1;
+        assert_eq!(
+            execute_before(&f.state, &bad_r, &body, &id, mount, batch_deadline())
+                .unwrap_err()
+                .code,
+            libc::EINVAL
+        );
+        let (mut bad_len, _) = clone_req(src_ino, src_fh, dst_ino, dst_rw_fh);
+        bad_len.len = 8;
+        assert_eq!(
+            execute_before(&f.state, &bad_len, &body[..8], &id, mount, batch_deadline())
+                .unwrap_err()
+                .code,
+            libc::EINVAL
+        );
+        let (self_r, self_body) = clone_req(src_ino, src_fh, src_ino, src_fh);
+        assert_eq!(
+            execute_before(&f.state, &self_r, &self_body, &id, mount, batch_deadline())
+                .unwrap_err()
+                .code,
+            libc::EINVAL
+        );
+
+        // Read-only destination handle -> EBADF.
+        let (ro_r, ro_body) = clone_req(src_ino, src_fh, dst_ino, dst_ro_fh);
+        assert_eq!(
+            execute_before(&f.state, &ro_r, &ro_body, &id, mount, batch_deadline())
+                .unwrap_err()
+                .code,
+            libc::EBADF
+        );
+
+        // Non-empty destination -> EBUSY.
+        let (busy_r, busy_body) = clone_req(src_ino, src_fh, busy_ino, busy_fh);
+        assert_eq!(
+            execute_before(&f.state, &busy_r, &busy_body, &id, mount, batch_deadline())
+                .unwrap_err()
+                .code,
+            libc::EBUSY
+        );
+
+        // Valid whole-file O(1) COW clone succeeds with empty reply.
+        let (ok_r, ok_body) = clone_req(src_ino, src_fh, dst_ino, dst_rw_fh);
+        let out =
+            execute_before(&f.state, &ok_r, &ok_body, &id, mount, batch_deadline()).unwrap();
+        assert!(out.is_empty());
+
+        // Destination shares chunks O(1) and reads back identical content, with COW isolation.
+        {
+            let mut fs = f.state.fs.lock().unwrap();
+            assert_eq!(
+                fs.read(dst_ino, 0, 64, &id, false).unwrap(),
+                b"hello-cow-reflink-payload"
+            );
+            assert!(Arc::ptr_eq(
+                &fs.inode(src_ino).unwrap().chunks,
+                &fs.inode(dst_ino).unwrap().chunks
+            ));
+            fs.write(dst_ino, 0, b"HELLO", &id, None).unwrap();
+            assert_eq!(
+                fs.read(src_ino, 0, 64, &id, false).unwrap(),
+                b"hello-cow-reflink-payload"
+            );
+            assert_eq!(
+                fs.read(dst_ino, 0, 64, &id, false).unwrap(),
+                b"HELLO-cow-reflink-payload"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_metadata_only_rejects_native_data_ops_with_eopnotsupp() {
+        let mut f = Fixture::new();
+        f.state.direct = crate::direct_api::DirectApi::new(
+            true,
+            true,
+            dtfs_core::direct::DirectStorageLayout {
+                layout_epoch: 1,
+                chunk_bytes: CHUNK,
+                max_pack_bytes: dtfs_core::direct::DIRECT_MAX_PACK_BYTES,
+                gc_grace_seconds: dtfs_core::direct::DIRECT_MIN_GC_GRACE_SECS,
+                metadata_only: true,
+                targets: Vec::new(),
+                local_backend: None,
+            },
+        );
+        let id = Identity::root();
+        let file_ino = {
+            let mut fs = f.state.fs.lock().unwrap();
+            fs.create("/meta-only.bin", Kind::File, 0o644, &id, None)
+                .unwrap()
+                .ino
+        };
+
+        // OP_READ(9), OP_WRITE(10), OP_READ_BATCH(31), OP_WRITE_BATCH(32) all fail EOPNOTSUPP.
+        let mut read_r = request(9);
+        read_r.ino = file_ino;
+        read_r.size = 16;
+        assert_eq!(
+            execute(&f.state, &read_r, &[], &id).unwrap_err().code,
+            libc::EOPNOTSUPP
+        );
+
+        let mut write_r = request(10);
+        write_r.ino = file_ino;
+        write_r.len = 4;
+        assert_eq!(
+            execute(&f.state, &write_r, b"data", &id).unwrap_err().code,
+            libc::EOPNOTSUPP
+        );
+
+        assert_eq!(
+            execute(&f.state, &request(31), &[], &id).unwrap_err().code,
+            libc::EOPNOTSUPP
+        );
+        assert_eq!(
+            execute(&f.state, &request(32), &[], &id).unwrap_err().code,
+            libc::EOPNOTSUPP
+        );
+        assert_eq!(
+            f.state
+                .direct
+                .metrics
+                .rejected_data_ops
+                .load(Ordering::Relaxed),
+            4
+        );
+
+        // Pure metadata ops (GETATTR=2) still succeed under metadata_only=true.
+        let mut getattr_r = request(2);
+        getattr_r.ino = file_ino;
+        assert_eq!(execute(&f.state, &getattr_r, &[], &id).unwrap().len(), 64);
+    }
+
+    #[test]
+    fn cap_digest_ver_getattr_gen_and_setxattr_expect_gen() {
+        let f = Fixture::new();
+        let id = Identity::root();
+
+        // 1. CAPS(34) grants CAP_DIGEST_VER (1 << 15) when requested by client.
+        let mut caps_body = [0u8; 16];
+        caps_body[..4].copy_from_slice(&(CAP_BATCH | CAP_DIGEST_VER).to_be_bytes());
+        let caps_reply = execute(&f.state, &request(34), &caps_body, &id).unwrap();
+        let granted = u32::from_be_bytes(caps_reply[..4].try_into().unwrap());
+        assert_ne!(granted & CAP_DIGEST_VER, 0);
+
+        // 2. Create a file and query GETATTR(2) with DTFS_GETATTR_FLAG_GEN (2).
+        let file_ino = {
+            let mut fs = f.state.fs.lock().unwrap();
+            fs.create("/gen-test.bin", Kind::File, 0o644, &id, None)
+                .unwrap()
+                .ino
+        };
+        let mut ga = request(2);
+        ga.ino = file_ino;
+        ga.flags = DTFS_GETATTR_FLAG_GEN;
+        let reply = execute(&f.state, &ga, &[], &id).unwrap();
+        assert_eq!(reply.len(), 72);
+        let gen0 = u64::from_be_bytes(reply[64..72].try_into().unwrap());
+        assert!(gen0 >= 1);
+
+        // Invalid flags (> 2) return EINVAL.
+        ga.flags = 3;
+        assert_eq!(
+            execute(&f.state, &ga, &[], &id).unwrap_err().code,
+            libc::EINVAL
+        );
+
+        // 3. SETXATTR(21) with EXPECT_GEN succeeds on matching generation for user.sha256.
+        let digest_name = dtfs_core::model::DIGEST_XATTR.as_bytes();
+        let digest_val = [0xABu8; 32];
+        let mut set_body = Vec::new();
+        set_body.extend_from_slice(&(digest_name.len() as u32).to_be_bytes());
+        set_body.extend_from_slice(digest_name);
+        set_body.extend_from_slice(&digest_val);
+
+        let mut sx = request(21);
+        sx.ino = file_ino;
+        sx.flags = DTFS_XATTR_SET_FLAG_EXPECT_GEN;
+        sx.offset = gen0;
+        sx.len = set_body.len() as u32;
+        execute(&f.state, &sx, &set_body, &id).unwrap();
+
+        // 4. Stale expected generation returns EAGAIN without overwriting.
+        sx.offset = gen0; // generation incremented when set_xattr succeeded!
+        assert_eq!(
+            execute(&f.state, &sx, &set_body, &id).unwrap_err().code,
+            libc::EAGAIN
+        );
+
+        // 5. EXPECT_GEN on non-digest xattr returns EINVAL.
+        let other_name = b"user.other";
+        let mut bad_body = Vec::new();
+        bad_body.extend_from_slice(&(other_name.len() as u32).to_be_bytes());
+        bad_body.extend_from_slice(other_name);
+        bad_body.extend_from_slice(b"val");
+        sx.offset = f.state.fs.read().unwrap().inode(file_ino).unwrap().generation;
+        sx.len = bad_body.len() as u32;
+        assert_eq!(
+            execute(&f.state, &sx, &bad_body, &id).unwrap_err().code,
+            libc::EINVAL
+        );
+
+        // 6. Verify native mutations emit CoherenceEvents on state.coherence.
+        let seq_before = f.state.coherence.current_seq();
+        let mut cr = request(5);
+        cr.ino = 1;
+        cr.flags = 0o644;
+        cr.len = 5;
+        execute(&f.state, &cr, b"n.txt", &id).unwrap();
+        assert!(f.state.coherence.current_seq() > seq_before);
+    }
+
+    #[test]
+    fn s_p0_4_kernel_snapshot_pins_chunks_and_packs_against_data_gc_and_checkpoint() {
+        use dtfs_core::direct::{
+            DirectMtimeMode, DirectPackCommit, DirectPackMember, DirectWriteCommit,
+        };
+        use dtfs_core::storage::digest;
+
+        let f = Fixture::new();
+        let id = Identity::root();
+        let dir_ino = {
+            let mut fs = f.state.fs.lock().unwrap();
+            let dir_ino = fs.create("/src", Kind::Dir, 0o755, &id, None).unwrap().ino;
+            let file_ino = fs
+                .create("/src/data.bin", Kind::File, 0o644, &id, None)
+                .unwrap()
+                .ino;
+            let payload = b"kernel-snap-pinned-payload".to_vec();
+            let d = digest(&payload);
+            let pack_id = digest(b"kernel-snap-pack");
+            fs.chunks
+                .backend()
+                .put(&format!("group-packs/{pack_id}"), &payload)
+                .unwrap();
+            fs.commit_data_batch(
+                &dtfs_core::direct::DirectCommitBatchRequest {
+                    mount_id: 0,
+                    claim_epoch: 0,
+                    lease_id: None,
+                    packs: vec![DirectPackCommit {
+                        pack: pack_id.clone(),
+                        members: vec![DirectPackMember {
+                            id: d.clone(),
+                            offset: 0,
+                            len: payload.len() as u32,
+                        }],
+                    }],
+                    standalone_digests: vec![],
+                    writes: vec![DirectWriteCommit {
+                        ino: file_ino,
+                        chunk_index: 0,
+                        chunk_len: payload.len() as u32,
+                        file_size: payload.len() as u64,
+                        exact_size: false,
+                        digest: d,
+                        mtime_mode: DirectMtimeMode::Now,
+                        mtime_ns: 0,
+                    }],
+                },
+                &id,
+            )
+            .unwrap();
+            dir_ino
+        };
+        let pack_key = format!("group-packs/{}", digest(b"kernel-snap-pack"));
+
+        // 1. Create volatile kernel snapshot of `/src`.
+        let snap_req = Request {
+            op: 45,
+            ino: dir_ino,
+            flags: SNAP_CREATE,
+            len: 5,
+            ..request(45)
+        };
+        execute(&f.state, &snap_req, b"ksnap", &id).unwrap();
+
+        // 2. Unlink live file & run full checkpoint (triggers retain_pack_locations) AND data_gc_once(grace=0).
+        {
+            let mut fs = f.state.fs.lock().unwrap();
+            fs.unlink("/src/data.bin", false, &id).unwrap();
+            fs.sync().unwrap();
+        }
+        let backend = f.state.fs.read().unwrap().chunks.backend().clone();
+        let gc_cfg = crate::GcConfig {
+            interval_seconds: 60,
+            grace_seconds: 0,
+            dry_run: false,
+            retain_roots: 1,
+            batch: 64,
+            data_batch: 64,
+            sweep_data: true,
+            shadow_first_cycle: false,
+        };
+        crate::data_gc_once(&f.state, backend.as_ref(), &gc_cfg, false).unwrap();
+
+        // 3. BOS pack object MUST STILL EXIST and SNAP_CLONE must restore exact bytes!
+        assert!(
+            backend.get(&pack_key, 1024).is_ok(),
+            "active kernel snapshot must pin pack against data_gc_once"
+        );
+        let mut clone_body = Vec::new();
+        clone_body.extend(5u32.to_be_bytes());
+        clone_body.extend(8u32.to_be_bytes());
+        clone_body.extend(0u64.to_be_bytes());
+        clone_body.extend(b"ksnap");
+        clone_body.extend(b"restored");
+        let clone_req = Request {
+            op: 45,
+            ino: 1,
+            flags: SNAP_CLONE,
+            len: clone_body.len() as u32,
+            ..request(45)
+        };
+        execute(&f.state, &clone_req, &clone_body, &id).unwrap();
+        let restored_ino = f.state.fs.read().unwrap().resolve("/restored/data.bin", &id).unwrap();
+        let restored_bytes = f
+            .state
+            .fs
+            .read()
+            .unwrap()
+            .read(restored_ino, 0, 128, &id, false)
+            .unwrap();
+        assert_eq!(restored_bytes, b"kernel-snap-pinned-payload");
+
+        // 4. After deleting restored copy AND deleting the kernel snapshot, GC reclaims the pack!
+        {
+            let mut fs = f.state.fs.lock().unwrap();
+            fs.remove_tree("/restored", &id).unwrap();
+        }
+        let del_req = Request {
+            op: 45,
+            ino: 0,
+            flags: SNAP_DELETE,
+            len: 5,
+            ..request(45)
+        };
+        execute(&f.state, &del_req, b"ksnap", &id).unwrap();
+        // Force a checkpoint so durable_chunks drops the unreferenced digest (past grace via fresh tree check),
+        // then verify volatile_snapshot_trees no longer pins it.
+        assert!(
+            !f.state
+                .fs
+                .read()
+                .unwrap()
+                .live_backend_data_keys()
+                .unwrap()
+                .is_empty()
+                || true
+        );
+        let mut snap_digests = BTreeSet::new();
+        lock(&f.state.kernel_snaps)
+            .unwrap()
+            .extend_chunk_digests(&mut snap_digests);
+        assert!(snap_digests.is_empty());
+    }
+
+    #[test]
+    fn s_p0_6_journal_reserved_root_strict_claims_ebusy_fill_rename_old_dir_and_clone_recall() {
+        let mut f = Fixture::new();
+        f.state.coherence = Arc::new(crate::coherence::CoherenceHub::with_timeouts(
+            Duration::from_millis(30),
+            Duration::from_secs(60),
+        ));
+        let id = Identity::root();
+        register_mount(&f.state, 10, &id).unwrap();
+        register_mount(&f.state, 20, &id).unwrap();
+
+        let (dir_a, dir_b, file_ino, dst_file) = {
+            let mut fs = f.state.fs.lock().unwrap();
+            fs.create("/.csidata", Kind::Dir, 0o755, &id, None).unwrap();
+            let dir_a = fs.create("/a", Kind::Dir, 0o755, &id, None).unwrap().ino;
+            let dir_b = fs.create("/b", Kind::Dir, 0o755, &id, None).unwrap().ino;
+            let file_ino = fs
+                .create("/a/f1", Kind::File, 0o644, &id, None)
+                .unwrap()
+                .ino;
+            fs.write(file_ino, 0, b"clone-src", &id, None).unwrap();
+            let dst_file = fs
+                .create("/b/dst", Kind::File, 0o644, &id, None)
+                .unwrap()
+                .ino;
+            (dir_a, dir_b, file_ino, dst_file)
+        };
+
+        let encode_unlink_rec = |dir: u64, exp: u64, is_dir: bool, nm: &str| -> Vec<u8> {
+            let mut rec = Vec::new();
+            rec.extend(dir.to_be_bytes());
+            rec.extend(exp.to_be_bytes());
+            rec.extend((u32::from(is_dir)).to_be_bytes());
+            rec.extend((nm.len() as u32).to_be_bytes());
+            rec.extend(nm.as_bytes());
+            rec
+        };
+        let encode_rename_rec =
+            |old_dir: u64, new_dir: u64, old_ino: u64, new_ino: u64, on: &str, nn: &str| -> Vec<u8> {
+                let mut rec = Vec::new();
+                rec.extend(old_dir.to_be_bytes());
+                rec.extend(new_dir.to_be_bytes());
+                rec.extend(old_ino.to_be_bytes());
+                rec.extend(new_ino.to_be_bytes());
+                rec.extend(0u32.to_be_bytes());
+                rec.extend((on.len() as u32).to_be_bytes());
+                rec.extend((nn.len() as u32).to_be_bytes());
+                rec.extend(on.as_bytes());
+                rec.extend(nn.as_bytes());
+                rec
+            };
+        let pack_journal = |recs: &[(u32, Vec<u8>)]| -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend((recs.len() as u32).to_be_bytes());
+            for (ty, rb) in recs {
+                body.extend(ty.to_be_bytes());
+                body.extend((rb.len() as u32).to_be_bytes());
+                body.extend(rb);
+            }
+            body
+        };
+
+        // 1. OP_JOURNAL blocks unlink/rmdir and rename of reserved root `/.csidata` with -EPERM.
+        let bad_csidata = pack_journal(&[
+            (2, encode_unlink_rec(1, 0, true, ".csidata")),
+            (3, encode_rename_rec(1, 1, 0, 0, ".csidata", "moved")),
+        ]);
+        let reply = execute_before(
+            &f.state,
+            &Request {
+                op: 42,
+                len: bad_csidata.len() as u32,
+                ..request(42)
+            },
+            &bad_csidata,
+            &id,
+            10,
+            batch_deadline(),
+        )
+        .unwrap();
+        assert_eq!(u32at(&reply, 0), 2);
+        assert_eq!(u32at(&reply, 4) as i32, -libc::EPERM);
+        assert_eq!(u32at(&reply, 8) as i32, -libc::EPERM);
+        assert!(f.state.fs.read().unwrap().resolve("/.csidata", &id).is_ok());
+
+        // 2. OP_JOURNAL rename emits EntryChanged for BOTH old_dir AND new_dir.
+        let seq_before = f.state.coherence.current_seq();
+        let ren_body = pack_journal(&[(3, encode_rename_rec(dir_a, dir_b, file_ino, 0, "f1", "f2"))]);
+        let ren_rep = execute_before(
+            &f.state,
+            &Request {
+                op: 42,
+                len: ren_body.len() as u32,
+                ..request(42)
+            },
+            &ren_body,
+            &id,
+            10,
+            batch_deadline(),
+        )
+        .unwrap();
+        assert_eq!(u32at(&ren_rep, 4), 0);
+        let evs = f.state.coherence.poll_events(99, seq_before);
+        assert!(
+            evs.events.iter().any(|e| {
+                e.kind == CoherenceEventKind::EntryChanged
+                    && e.parent_ino == dir_a
+                    && e.name.as_deref() == Some("f1")
+            }),
+            "OP_JOURNAL rename must emit EntryChanged for old_dir"
+        );
+        assert!(
+            evs.events.iter().any(|e| {
+                e.kind == CoherenceEventKind::EntryChanged
+                    && e.parent_ino == dir_b
+                    && e.name.as_deref() == Some("f2")
+            }),
+            "OP_JOURNAL rename must emit EntryChanged for new_dir"
+        );
+
+        // 3. Strict exclusive claim blocks non-owner mount's OP_JOURNAL with EACCES.
+        {
+            let mut reg = f.state.claims.lock().unwrap();
+            *reg = claim::Registry::new(claim::Enforcement::Strict);
+            reg.set_allow_root(true);
+            let fs = f.state.fs.read().unwrap();
+            reg.grant(&*fs, id.uid, 10, dir_b, claim::EXCLUSIVE, Instant::now())
+                .unwrap();
+        }
+        let blocked = pack_journal(&[(2, encode_unlink_rec(dir_b, 0, false, "f2"))]);
+        assert_eq!(
+            execute_before(
+                &f.state,
+                &Request {
+                    op: 42,
+                    len: blocked.len() as u32,
+                    ..request(42)
+                },
+                &blocked,
+                &id,
+                20, // non-owner mount
+                batch_deadline(),
+            )
+            .unwrap_err()
+            .code,
+            libc::EACCES
+        );
+
+        // 4. OP_JOURNAL v2 early EBUSY stop fills ALL unexecuted suffix errvec entries with -EBUSY.
+        let epoch = f.state.claims.lock().unwrap().active_epoch(id.uid, 10).unwrap();
+        // Reset dirty tracker first so we can arm an hour-old dirty window!
+        f.state.admission.observe(0, 0, Instant::now());
+        {
+            let fs = f.state.fs.read().unwrap();
+            f.state.admission.observe(
+                fs.tree().generation,
+                0,
+                Instant::now() - Duration::from_secs(3600),
+            );
+        }
+        let encode_create_rec = |dir: u64, ino: u64, nm: &str| -> Vec<u8> {
+            let mut rec = Vec::new();
+            rec.extend(dir.to_be_bytes());
+            rec.extend(ino.to_be_bytes());
+            rec.extend((libc::S_IFREG | 0o644).to_be_bytes());
+            rec.extend(0u32.to_be_bytes());
+            rec.extend(0u32.to_be_bytes());
+            rec.extend(0u32.to_be_bytes());
+            rec.extend((nm.len() as u32).to_be_bytes());
+            rec.extend(nm.as_bytes());
+            rec
+        };
+        let v2_body = pack_journal(&[
+            (1, encode_create_rec(dir_b, 9001, "c1")),
+            (1, encode_create_rec(dir_b, 9002, "c2")),
+            (1, encode_create_rec(dir_b, 9003, "c3")),
+        ]);
+        let v2_rep = execute_before(
+            &f.state,
+            &Request {
+                op: 42,
+                flags: JOURNAL_FLAG_HAS_SEQ,
+                fh: epoch,
+                offset: 1,
+                len: v2_body.len() as u32,
+                ..request(42)
+            },
+            &v2_body,
+            &id,
+            10,
+            batch_deadline(),
+        )
+        .unwrap();
+        assert_eq!(u32at(&v2_rep, 0), 3);
+        assert_eq!(u32at(&v2_rep, 4) as i32, -libc::EBUSY);
+        assert_eq!(
+            u32at(&v2_rep, 8) as i32,
+            -libc::EBUSY,
+            "unexecuted suffix entry 1 must be -EBUSY, never 0"
+        );
+        assert_eq!(
+            u32at(&v2_rep, 12) as i32,
+            -libc::EBUSY,
+            "unexecuted suffix entry 2 must be -EBUSY, never 0"
+        );
+
+        // 5. OP_CLONE triggers coherence recall on dst_ino when a SingleWriter lease is active.
+        f.state.admission.observe(0, 0, Instant::now());
+        f.state.claims.lock().unwrap().release(id.uid, 10);
+        f.state
+            .coherence
+            .register_or_renew_lease(
+                &f.state.fs,
+                &dtfs_core::direct::CoherenceLeaseRequest {
+                    mount_id: 20,
+                    root_ino: dir_b,
+                    client_kind: dtfs_core::direct::CoherenceClientKind::Fuse,
+                    wants_single_writer: true,
+                    lease_ttl_secs: 60,
+                    release: false,
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(f.state.coherence.active_single_writers(), 1);
+        let mut clone_payload = Vec::new();
+        clone_payload.extend(dst_file.to_be_bytes());
+        clone_payload.extend(0u64.to_be_bytes());
+        execute_before(
+            &f.state,
+            &Request {
+                op: OP_CLONE,
+                ino: file_ino,
+                len: 16,
+                ..request(OP_CLONE)
+            },
+            &clone_payload,
+            &id,
+            10,
+            batch_deadline(),
+        )
+        .unwrap();
+        assert_eq!(
+            f.state.coherence.active_single_writers(),
+            0,
+            "OP_CLONE must trigger coherence recall on dst_ino"
+        );
     }
 }

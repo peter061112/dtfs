@@ -260,7 +260,11 @@ impl Client {
                 endpoint.trim_end_matches('/')
             ))
             // One peer attempt cannot consume the whole authority fallback budget.
-            .timeout((remaining / 2).min(Duration::from_secs(1)))
+            .timeout(
+                (remaining / 2)
+                    .min(Duration::from_secs(1))
+                    .min(self.0.config.timeout),
+            )
             .bearer_auth(&self.0.config.token)
             .header("content-type", "application/json")
             .header("content-length", body.len())
@@ -304,7 +308,7 @@ impl Client {
             response
                 .take(MAX_RAW_ERROR + 1)
                 .read_to_end(&mut bytes)
-                .map_err(|_| Error::new(libc::EIO, "peer error body"))?;
+                .map_err(|error| Self::body_read_error(&error, "peer error body"))?;
             if bytes.len() as u64 > MAX_RAW_ERROR {
                 return Err(invalid());
             }
@@ -325,10 +329,10 @@ impl Client {
         }
         response
             .read_exact(output)
-            .map_err(|_| Error::new(libc::EIO, "short peer read"))?;
+            .map_err(|error| Self::body_read_error(&error, "short peer read"))?;
         if response
             .read(&mut [0; 1])
-            .map_err(|_| Error::new(libc::EIO, "peer read framing"))?
+            .map_err(|error| Self::body_read_error(&error, "peer read framing"))?
             != 0
         {
             return Err(invalid());
@@ -1029,5 +1033,57 @@ mod tests {
             overflow,
             false,
         ).is_err());
+    }
+
+    // P2-8: mid-body read failure on a peer extent must classify as retryable
+    // transport (`EHOSTUNREACH`/`ETIMEDOUT` via `body_read_error`), not `EIO`.
+    #[test]
+    fn truncated_peer_extent_body_maps_to_transport_not_eio() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            // Announce 8 bytes of octet-stream, send 2 bytes, then close.
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 8\r\nConnection: close\r\n\r\nab",
+            );
+            let _ = stream.flush();
+        });
+        let client = Client::new(Config {
+            endpoints: vec![
+                "http://127.0.0.1:1".into(),
+                format!("http://{peer_addr}"),
+            ],
+            raw_http_io: true,
+            peer_reads: true,
+            timeout: Duration::from_secs(2),
+            ..Config::default()
+        })
+        .unwrap();
+        let extent = Extent {
+            offset: 0,
+            size: 8,
+            extent_size: 8,
+            base: Some("a".repeat(64)),
+            overlay: None,
+            page: None,
+        };
+        let mut out = vec![0u8; 8];
+        let err = client
+            .peer_extent_request(
+                &extent,
+                &mut out,
+                Instant::now() + Duration::from_secs(2),
+                1,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, libc::EHOSTUNREACH, "{}", err.message);
+        assert_ne!(err.code, libc::EIO);
+        server.join().unwrap();
     }
 }

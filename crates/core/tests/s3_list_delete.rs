@@ -148,10 +148,15 @@ fn list_prefix_rejects_traversal_and_delete_rejects_bad_keys() {
 
 #[test]
 fn server_errors_map_to_eio() {
-    let (endpoint, _requests) = mock_server(vec![MockResponse {
-        status: "500 Internal Server Error",
-        body: "<Error></Error>".into(),
-    }]);
+    // S3Backend performs up to 3 bounded retries (4 attempts) on transient 5xx.
+    let (endpoint, _requests) = mock_server(
+        (0..4)
+            .map(|_| MockResponse {
+                status: "500 Internal Server Error",
+                body: "<Error></Error>".into(),
+            })
+            .collect(),
+    );
     let s3 = backend(&endpoint, "dtfs/base", "ERR");
     let error = s3.list_prefix("chunks/").unwrap_err();
     assert_eq!(error.code, libc::EIO);
@@ -159,23 +164,27 @@ fn server_errors_map_to_eio() {
 
 #[test]
 fn head_and_delete_surface_backend_failures() {
-    let (endpoint, requests) = mock_server(vec![
-        MockResponse {
+    let mut responses: Vec<MockResponse> = (0..4)
+        .map(|_| MockResponse {
             status: "503 Service Unavailable",
             body: String::new(),
-        },
-        MockResponse {
-            status: "404 Not Found",
-            body: String::new(),
-        },
-        MockResponse {
-            status: "200 OK",
-            body: "<DeleteResult><Error><Code>AccessDenied</Code></Error></DeleteResult>".into(),
-        },
-    ]);
+        })
+        .collect();
+    responses.push(MockResponse {
+        status: "404 Not Found",
+        body: String::new(),
+    });
+    responses.push(MockResponse {
+        status: "200 OK",
+        body: "<DeleteResult><Error><Code>AccessDenied</Code></Error></DeleteResult>".into(),
+    });
+    let (endpoint, requests) = mock_server(responses);
     let s3 = backend(&endpoint, "dtfs/base", "PARTIAL_DEL");
     assert!(s3.exists("chunks/aa").is_err());
     assert!(!s3.exists("chunks/aa").unwrap());
+    for _ in 0..4 {
+        assert!(requests.recv().unwrap().starts_with("HEAD "));
+    }
     assert!(requests.recv().unwrap().starts_with("HEAD "));
     assert!(s3.delete_batch(&["chunks/aa".into()]).is_err());
 }

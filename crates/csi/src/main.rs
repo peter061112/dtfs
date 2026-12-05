@@ -13,6 +13,7 @@ use std::path::PathBuf;
 struct NodeOptions {
     registration_socket: Option<PathBuf>,
     plugin_socket: PathBuf,
+    driver_name: String,
 }
 
 fn node_options() -> Result<NodeOptions, String> {
@@ -25,6 +26,10 @@ fn node_options() -> Result<NodeOptions, String> {
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/plugin/csi.sock"));
+    let mut driver_name = std::env::var("DTFS_CSI_DRIVER_NAME")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| dtfs_csi::capabilities::DRIVER_NAME.to_owned());
     let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
         match argument.as_str() {
@@ -40,12 +45,18 @@ fn node_options() -> Result<NodeOptions, String> {
                         .ok_or_else(|| "--plugin-socket needs a path".to_string())?,
                 );
             }
+            "--driver-name" => {
+                driver_name = args
+                    .next()
+                    .ok_or_else(|| "--driver-name needs a value".to_string())?;
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
     Ok(NodeOptions {
         registration_socket,
         plugin_socket,
+        driver_name,
     })
 }
 
@@ -106,6 +117,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
         }
     };
+    driver = driver.with_driver_name(&options.driver_name)?;
+    if let Some(raw_enabled) = std::env::var("DTFS_ENABLED_DRIVERS")
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        let list: Vec<String> = raw_enabled
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        driver = driver.with_enabled_drivers(list)?;
+    }
+    if let Some(raw_shared) = std::env::var("DTFS_CSI_SHARED_MOUNT_ROOT")
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        driver = driver.with_shared_mount_root(PathBuf::from(raw_shared))?;
+    }
+    if let Some(raw_cache_root) = std::env::var("DTFS_CSI_DEFAULT_CACHE_ROOT")
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        driver = driver.with_default_cache_root(PathBuf::from(raw_cache_root))?;
+    }
+    if let Some(raw_clientd) = std::env::var("DTFS_CLIENTD_BINARY")
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        driver = driver.with_clientd_binary(PathBuf::from(raw_clientd));
+    }
+    if let Some(raw_bind_host) = std::env::var("DTFS_CLIENTD_BIND_HOST")
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        driver = driver.with_clientd_bind_host(raw_bind_host);
+    }
+    if let Some(raw_fuse_rpc) = std::env::var("DTFS_FUSE_RPC_ENDPOINT")
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        driver = driver.with_fuse_rpc_endpoint(raw_fuse_rpc);
+    }
+    if let Some(raw_cgroup) = std::env::var("DTFS_CSI_CGROUP_ROOT")
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        driver = driver.with_cgroup_root(PathBuf::from(raw_cgroup));
+    }
+    if let Some(raw_delegate) = std::env::var("DTFS_FUSE_DELEGATE_SOCKET")
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        driver = driver.with_fuse_delegate_socket(PathBuf::from(raw_delegate));
+    }
     if let Some(raw_profiles) = std::env::var("DTFS_CSI_BIND_PROFILES")
         .ok()
         .filter(|value| !value.is_empty())
@@ -131,10 +196,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(raw) => dtfs_csi::kernel::KernelNodePolicy::parse(&raw)?,
                 None => dtfs_csi::kernel::KernelNodePolicy::default(),
             };
-            driver = driver.with_kernel_mount(
+            let mut kernel_mount =
                 dtfs_csi::kernel::KernelMount::new(&server, PathBuf::from(guard))?
-                    .with_policy(allowed_prefixes, node_policy)?,
-            );
+                    .with_policy(allowed_prefixes, node_policy)?;
+            if let Some(raw_data_server) = std::env::var("DTFS_KERNEL_DATA_SERVER")
+                .ok()
+                .filter(|value| !value.is_empty())
+            {
+                kernel_mount = kernel_mount.with_data_server(&raw_data_server)?;
+            }
+            driver = driver.with_kernel_mount(kernel_mount);
         }
         (None, None) => {}
         _ => return Err(
@@ -196,7 +267,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 registration_socket,
                 internal_dir.clone(),
                 dtfs_csi::registration::RegistrationService::new(
-                    "csi.dtfs.io",
+                    &options.driver_name,
                     options.plugin_socket.to_string_lossy(),
                 ),
                 dtfs_csi::registration::wait_for_shutdown(shutdown_rx.clone()),

@@ -1,7 +1,9 @@
 //! CSI 1.9 controller and node services. Native mounts require live Spot attestation.
 pub mod capabilities;
+pub mod cgroup;
 pub mod kernel;
 pub mod registration;
+pub mod shared_mount;
 pub mod udsguard;
 use kernel::KernelMount;
 // Registry state must live on an independent durable local volume, not a DTFS PVC.
@@ -80,6 +82,8 @@ struct MountRecord {
     source: String,
     readonly: bool,
     kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_mount_id: Option<String>,
 }
 impl MountRecord {
     fn owns_stage(
@@ -102,6 +106,8 @@ struct Registry {
     snapshots: BTreeMap<String, SnapshotRecord>,
     #[serde(default)]
     mounts: BTreeMap<String, MountRecord>,
+    #[serde(default)]
+    shared_mounts: BTreeMap<String, shared_mount::SharedMountRecord>,
 }
 #[derive(Clone)]
 pub struct Driver {
@@ -131,6 +137,15 @@ pub struct Driver {
     http_enabled: bool,
     kernel_mount: Option<KernelMount>,
     bind_profiles: Option<BTreeMap<String, String>>,
+    driver_name: String,
+    enabled_drivers: Option<Vec<String>>,
+    shared_mount_root: Option<PathBuf>,
+    default_cache_root: PathBuf,
+    clientd_binary: Option<PathBuf>,
+    clientd_bind_host: String,
+    fuse_rpc_endpoint: Option<String>,
+    cgroup_root: Option<PathBuf>,
+    fuse_delegate_socket: Option<PathBuf>,
     _state_lock: Arc<std::fs::File>,
 }
 fn default_driver() -> String {
@@ -139,7 +154,7 @@ fn default_driver() -> String {
 fn matches_driver(driver: &str, filesystem: &str) -> bool {
     matches!(
         (driver, filesystem),
-        ("fuse", "fuse.dtfs") | ("kernel", "dtfs") | ("bind", "dtfs")
+        ("fuse", "fuse.dtfs") | ("kernel", "dtfs") | ("bind", "dtfs" | "fuse.dtfs")
     )
 }
 fn is_dtfs(filesystem: &str) -> bool {
@@ -284,7 +299,7 @@ fn is_legacy_volume_id(volume_id: &str) -> bool {
         && volume_id.starts_with("vol-")
         && volume_id[4..].bytes().all(|b| b.is_ascii_hexdigit())
 }
-/// Backend root path for either CSI volume-handle form.
+/// Backend root path for either CSI volume-handle form (legacy default `/volumes/<id>`).
 fn volume_root(volume_id: &str) -> Option<String> {
     if let Some(id8) = csidata_id8(volume_id) {
         Some(format!("{CSIDATA_ROOT}/{id8}"))
@@ -293,6 +308,19 @@ fn volume_root(volume_id: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Backend root path honoring SC-scoped exclusive kernel roots (`/volumes/sc-<slug>/<id>`).
+fn volume_root_for_params(volume_id: &str, params: &BTreeMap<String, String>) -> Option<String> {
+    if let Some(id8) = csidata_id8(volume_id) {
+        return Some(format!("{CSIDATA_ROOT}/{id8}"));
+    }
+    if is_legacy_volume_id(volume_id) {
+        let driver = params.get("driver").map(String::as_str).unwrap_or("fuse");
+        let parent = shared_mount::shared_server_root_for_params(driver, params);
+        return Some(format!("{parent}/{volume_id}"));
+    }
+    None
 }
 /// Draw an 8-character `[A-Za-z0-9]` id from the OS CSPRNG (62^8 space).
 fn random_id8() -> Result<String, Status> {
@@ -329,28 +357,41 @@ fn canonical_absolute_path(path: &str) -> Option<String> {
     (cleaned != "/").then_some(cleaned)
 }
 
-/// True when `base` is covered by a `dtfs` mount in `/proc/self/mountinfo`.
+/// True when `base` is covered by a topmost `dtfs` or `fuse.dtfs` mount in
+/// `/proc/self/mountinfo` (longest mountpoint prefix, ties broken by the LAST
+/// matching entry for stacked mounts).
 fn mountinfo_covers_dtfs(mountinfo: &str, base: &str) -> bool {
-    let base = base.trim_end_matches('/');
+    let base = normalize_mount_path_lexical(base);
+    let base = base.as_str();
+    let mut best: Option<(usize, &str)> = None;
     for line in mountinfo.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() <= 5 {
+            continue;
+        }
         let Some(separator) = fields.iter().position(|field| *field == "-") else {
             continue;
         };
-        if fields.len() <= separator + 1 || fields[separator + 1] != "dtfs" {
+        let Some(fstype) = fields.get(separator + 1).copied() else {
             continue;
-        }
-        let mount_point = decode_mount(fields[4]);
-        let mount_point = mount_point.trim_end_matches('/');
-        if base == mount_point
-            || base
-                .strip_prefix(mount_point)
-                .is_some_and(|rest| rest.starts_with('/'))
-        {
-            return true;
+        };
+        let mount_point = normalize_mount_path_lexical(&decode_mount(fields[4]));
+        let covers = if mount_point == "/" {
+            base.starts_with('/')
+        } else {
+            base == mount_point
+                || base
+                    .strip_prefix(mount_point.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+        if covers {
+            let len = mount_point.len();
+            if best.map(|(best_len, _)| len >= best_len).unwrap_or(true) {
+                best = Some((len, fstype));
+            }
         }
     }
-    false
+    best.map(|(_, fs)| is_dtfs(fs)).unwrap_or(false)
 }
 
 const DEFAULT_BIND_BASE: &str = "/srv/dtfs/.csidata";
@@ -585,7 +626,12 @@ fn volume(v: &VolumeRecord) -> Volume {
                     },
                 )),
             })
-        } else if let Some(s) = v.source.strip_prefix("/volumes/") {
+        } else if let Some(s) = v
+            .source
+            .strip_prefix("/volumes/")
+            .and_then(|rest| rest.rsplit('/').next())
+            .filter(|seg| is_legacy_volume_id(seg))
+        {
             Some(VolumeContentSource {
                 r#type: Some(volume_content_source::Type::Volume(
                     volume_content_source::VolumeSource {
@@ -878,7 +924,7 @@ impl MountContract {
     /// Reject field combinations the requested driver cannot honor. Every
     /// rejection names the parameter so a PVC stays Pending with an
     /// actionable event instead of failing late at NodeStage.
-    fn validate_for_driver(&self, driver: &str) -> Result<(), Status> {
+    fn validate_for_driver(&self, driver: &str, fuse_v2_explicit: bool) -> Result<(), Status> {
         if *self == Self::default() {
             return Ok(());
         }
@@ -925,6 +971,7 @@ impl MountContract {
             ));
         }
         if self.exclusive == Some(true)
+            && !fuse_v2_explicit
             && self.cache_profile != Some(ContractCacheProfile::IsolatedWriteback)
         {
             return Err(invalid(
@@ -986,6 +1033,43 @@ impl MountContract {
     }
 }
 
+const FUSE_V2_PARAMS: &[&str] = &[
+    "fuse_engine",
+    "data_plane",
+    "clientd_addr",
+    "rpc_endpoint",
+    "cache_dir",
+    "allow_other",
+    "allow_weakened_fsync",
+    "fuse_passthrough",
+    "fuse_io_uring",
+    "fuse_splice",
+    "metrics_listen",
+    "coherence_endpoint",
+];
+
+const FUSE_V2_ONLY_PARAMS: &[&str] = &[
+    "clientd_addr",
+    "cache_dir",
+    "fuse_passthrough",
+    "fuse_io_uring",
+    "fuse_splice",
+    "metrics_listen",
+    "coherence_endpoint",
+];
+
+fn is_fuse_v2_params(p: &BTreeMap<String, String>) -> bool {
+    p.get("driver").map(String::as_str).unwrap_or("fuse") == "fuse"
+        && p.get("fuse_engine").map(String::as_str) != Some("legacy")
+        && p.get("data_plane").map(String::as_str) != Some("legacy")
+        && (matches!(p.get("fuse_engine").map(String::as_str), Some("v2" | "auto"))
+            || matches!(
+                p.get("data_plane").map(String::as_str),
+                Some("embedded" | "clientd")
+            )
+            || FUSE_V2_ONLY_PARAMS.iter().any(|key| p.contains_key(*key)))
+}
+
 fn validate_parameters(p: &BTreeMap<String, String>) -> Result<(), Status> {
     for (k, v) in p {
         // CSI-reserved context keys injected by the external-provisioner and
@@ -1016,9 +1100,65 @@ fn validate_parameters(p: &BTreeMap<String, String>) -> Result<(), Status> {
                     return Err(invalid("rpc_slots must be 1..64"));
                 }
             }
-            "cache_bytes" | "read_bps" | "write_bps" | "link_capacity_bps" | "list_entries" => {
+            "cache_bytes" | "cache_memory_bytes" | "cache_disk_bytes" | "disk_cache_bytes"
+            | "ram_read_bytes" | "ram_write_bytes" => {
+                shared_mount::parse_byte_quantity(v)
+                    .map_err(|msg| invalid(&msg))?;
+            }
+            "read_bps" | "write_bps" | "bandwidth_bps" | "link_capacity_bps" => {
+                shared_mount::parse_rate_bps(v).map_err(|msg| invalid(&msg))?;
+            }
+            "list_entries" => {
                 v.parse::<u64>()
                     .map_err(|_| invalid("invalid numeric volume parameter"))?;
+            }
+            "shared_mount" if v == "true" || v == "false" => {}
+            "mount_key" => {
+                if !shared_mount::is_valid_mount_key(v) {
+                    return Err(invalid("mount_key must match [A-Za-z0-9._-]{1,64}"));
+                }
+            }
+            "cache_path" => {
+                if canonical_absolute_path(v).as_deref() != Some(v.as_str()) {
+                    return Err(invalid(
+                        "cache_path must be a canonical absolute non-root path",
+                    ));
+                }
+            }
+            "cpu_limit" => {
+                cgroup::parse_cpu_limit_milli(v).map_err(|msg| invalid(&msg))?;
+            }
+            "max_conn_pool" => {
+                let pool = v
+                    .parse::<u64>()
+                    .map_err(|_| invalid("invalid max_conn_pool"))?;
+                if !(1..=shared_mount::MAX_CONN_POOL_LIMIT).contains(&pool) {
+                    return Err(invalid("max_conn_pool must be 1..=512"));
+                }
+            }
+            "bos_max_concurrency" | "bos_pool_idle_per_host" => {
+                let n = v
+                    .parse::<u64>()
+                    .map_err(|_| invalid("invalid BOS pool parameter"))?;
+                if !(1..=1024).contains(&n) {
+                    return Err(invalid("BOS pool parameter must be 1..=1024"));
+                }
+            }
+            "rpc_connections" => {
+                let conns = v
+                    .parse::<u64>()
+                    .map_err(|_| invalid("invalid rpc_connections"))?;
+                if !(1..=64).contains(&conns) {
+                    return Err(invalid("rpc_connections must be 1..=64"));
+                }
+            }
+            "fuse_workers" => {
+                let workers = v
+                    .parse::<u64>()
+                    .map_err(|_| invalid("invalid fuse_workers"))?;
+                if !(1..=32).contains(&workers) {
+                    return Err(invalid("fuse_workers must be 1..=32"));
+                }
             }
             "read_percent" | "write_percent" => {
                 let percent = v
@@ -1029,6 +1169,91 @@ fn validate_parameters(p: &BTreeMap<String, String>) -> Result<(), Status> {
                 }
             }
             "csidata" if v == "true" || v == "false" => {}
+            // FUSE v2 Direct-BOS StorageClass parameters (optional; omitted => byte-identical argv).
+            "fuse_engine" => {
+                if !matches!(v.as_str(), "auto" | "v2" | "legacy") {
+                    return Err(invalid("fuse_engine must be auto, v2, or legacy"));
+                }
+            }
+            "data_plane" => {
+                if !matches!(v.as_str(), "auto" | "embedded" | "clientd" | "legacy") {
+                    return Err(invalid(
+                        "data_plane must be auto, embedded, clientd, or legacy",
+                    ));
+                }
+            }
+            "clientd_addr" => {
+                v.parse::<std::net::SocketAddr>()
+                    .map_err(|_| invalid("clientd_addr must be a valid IP:port SocketAddr"))?;
+            }
+            "rpc_endpoint" => {
+                let valid = !v.is_empty()
+                    && v.len() <= 512
+                    && !v.chars().any(|c| c.is_whitespace() || c == '\0')
+                    && match v.split_once("://") {
+                        Some((scheme, rest)) => {
+                            matches!(scheme, "http" | "https")
+                                && !rest.trim_end_matches('/').is_empty()
+                        }
+                        None => !v.trim_end_matches('/').is_empty() && !v.contains('/'),
+                    };
+                if !valid {
+                    return Err(invalid("invalid rpc_endpoint"));
+                }
+            }
+            "cache_dir" => {
+                if canonical_absolute_path(v).as_deref() != Some(v.as_str()) {
+                    return Err(invalid(
+                        "cache_dir must be a canonical absolute non-root path",
+                    ));
+                }
+            }
+            "allow_other" => {
+                if !matches!(v.as_str(), "true" | "false") {
+                    return Err(invalid("allow_other must be true or false"));
+                }
+            }
+            "allow_weakened_fsync" => {
+                if !matches!(v.as_str(), "true" | "false") {
+                    return Err(invalid("allow_weakened_fsync must be true or false"));
+                }
+            }
+            "fuse_passthrough" => {
+                if !matches!(v.as_str(), "auto" | "on" | "off") {
+                    return Err(invalid("fuse_passthrough must be auto, on, or off"));
+                }
+            }
+            "fuse_io_uring" => {
+                if !matches!(v.as_str(), "auto" | "on" | "off") {
+                    return Err(invalid("fuse_io_uring must be auto, on, or off"));
+                }
+            }
+            "fuse_splice" => {
+                if !matches!(v.as_str(), "auto" | "on" | "off") {
+                    return Err(invalid("fuse_splice must be auto, on, or off"));
+                }
+            }
+            "metrics_listen" => {
+                v.parse::<std::net::SocketAddr>()
+                    .map_err(|_| invalid("metrics_listen must be a valid IP:port SocketAddr"))?;
+            }
+            "coherence_endpoint" => {
+                if !matches!(v.as_str(), "off" | "none" | "false") {
+                    let rest = v
+                        .strip_prefix("http://")
+                        .or_else(|| v.strip_prefix("https://"))
+                        .unwrap_or(v.as_str());
+                    if rest.is_empty()
+                        || rest.contains("://")
+                        || rest.chars().any(|c| c.is_whitespace() || c == '\0')
+                        || !rest.contains(':')
+                    {
+                        return Err(invalid(
+                            "coherence_endpoint must be off or a valid host:port / http(s)://host:port",
+                        ));
+                    }
+                }
+            }
             // A01 mount-contract parameters (QA-001 A01) plus kernel local_meta.
             // Values and driver combinations are checked by `MountContract` below.
             "fsync" | "dtfs.io/fsync" => {}
@@ -1066,26 +1291,91 @@ fn validate_parameters(p: &BTreeMap<String, String>) -> Result<(), Status> {
         }
     }
     let driver = p.get("driver").map(String::as_str).unwrap_or("fuse");
+    if driver != "fuse" {
+        if let Some(param) = FUSE_V2_PARAMS.iter().find(|key| p.contains_key(**key)) {
+            return Err(invalid(&format!("{param} requires driver=fuse")));
+        }
+    } else {
+        let fuse_engine = p.get("fuse_engine").map(String::as_str);
+        let data_plane = p.get("data_plane").map(String::as_str);
+        if fuse_engine == Some("v2") && data_plane == Some("legacy") {
+            return Err(invalid("fuse_engine=v2 conflicts with data_plane=legacy"));
+        }
+        if fuse_engine == Some("legacy") && matches!(data_plane, Some("embedded" | "clientd")) {
+            return Err(invalid(
+                "fuse_engine=legacy conflicts with FUSE v2 data_plane",
+            ));
+        }
+        if data_plane == Some("embedded") && p.contains_key("clientd_addr") {
+            return Err(invalid(
+                "clientd_addr cannot be used with data_plane=embedded",
+            ));
+        }
+        if (fuse_engine == Some("legacy") || data_plane == Some("legacy"))
+            && FUSE_V2_ONLY_PARAMS.iter().any(|key| p.contains_key(*key))
+        {
+            return Err(invalid(
+                "FUSE v2 parameters conflict with legacy engine/data_plane",
+            ));
+        }
+    }
+    let fuse_v2_capable = is_fuse_v2_params(p);
     let contract = MountContract::parse(p)?;
-    contract.validate_for_driver(driver)?;
+    contract.validate_for_driver(driver, fuse_v2_capable)?;
     if p.contains_key("bind_profile") && p.contains_key("bind_base") {
         return Err(invalid("bind_profile and bind_base are mutually exclusive"));
     }
     if p.contains_key("bind_profile") && driver != "bind" {
         return Err(invalid("bind_profile requires driver=bind"));
     }
-    if driver == "bind" && p.contains_key("cache_bytes") {
-        return Err(invalid("cache_bytes is not supported with driver=bind"));
+    if driver == "bind"
+        && [
+            "cache_bytes",
+            "cache_memory_bytes",
+            "cache_disk_bytes",
+            "disk_cache_bytes",
+            "ram_read_bytes",
+            "ram_write_bytes",
+            "cache_path",
+            "cpu_limit",
+            "max_conn_pool",
+            "bos_max_concurrency",
+            "bos_pool_idle_per_host",
+            "bandwidth_bps",
+        ]
+        .iter()
+        .any(|key| p.contains_key(*key))
+    {
+        return Err(invalid(
+            "cache/rate/cpu/pool parameters are not supported with driver=bind",
+        ));
+    }
+    for (primary, alias) in [
+        ("cache_path", "cache_dir"),
+        ("cache_disk_bytes", "disk_cache_bytes"),
+        ("cache_memory_bytes", "cache_bytes"),
+    ] {
+        if let (Some(a), Some(b)) = (p.get(primary), p.get(alias)) {
+            if a != b {
+                return Err(invalid(&format!(
+                    "{primary} and {alias} conflict; specify only one"
+                )));
+            }
+        }
+    }
+    if driver != "fuse"
+        && (p.contains_key("data_transport")
+            || p.contains_key("max_inflight")
+            || p.contains_key("rpc_connections")
+            || p.contains_key("fuse_workers"))
+    {
+        return Err(invalid(
+            "data_transport, max_inflight, rpc_connections and fuse_workers are FUSE parameters",
+        ));
     }
     if driver == "kernel" {
-        if p.contains_key("data_transport") || p.contains_key("max_inflight") {
-            return Err(invalid(
-                "data_transport and max_inflight are FUSE parameters",
-            ));
-        }
-        if let Some(cache) = p.get("cache_bytes") {
-            let cache = cache
-                .parse::<u64>()
+        if let Some(cache) = p.get("cache_bytes").or_else(|| p.get("cache_memory_bytes")) {
+            let cache = shared_mount::parse_byte_quantity(cache)
                 .map_err(|_| invalid("invalid cache_bytes"))?;
             if !(4096..=1 << 40).contains(&cache) {
                 return Err(invalid("kernel cache_bytes must be 4KiB..1TiB"));
@@ -1095,18 +1385,15 @@ fn validate_parameters(p: &BTreeMap<String, String>) -> Result<(), Status> {
         return Err(invalid("rpc_slots is a native kernel parameter"));
     }
     if p.get("csidata").map(String::as_str) == Some("true")
-        && !matches!(
-            p.get("driver").map(String::as_str),
-            Some("kernel") | Some("bind")
-        )
+        && !(matches!(driver, "kernel" | "bind") || is_fuse_v2_params(p))
     {
         return Err(invalid(
-            "csidata volumes require driver=kernel or driver=bind",
+            "csidata volumes require driver=kernel, driver=bind, or FUSE v2 (driver=fuse with fuse_engine=v2/data_plane=embedded)",
         ));
     }
     if (p.contains_key("read_percent") || p.contains_key("write_percent"))
         && p.get("link_capacity_bps")
-            .and_then(|v| v.parse::<u64>().ok())
+            .and_then(|v| shared_mount::parse_rate_bps(v).ok())
             .unwrap_or(0)
             == 0
     {
@@ -1130,19 +1417,117 @@ fn append_kernel_mount_args(
     }
 }
 
-fn append_fuse_transport_args(cmd: &mut Command, params: &BTreeMap<String, String>) {
+/// Deterministic per-volume subdirectory under the StorageClass `cache_dir`
+/// so multiple FUSE v2 PVCs on one node never wipe each other's `stage/` spill
+/// files or collide on `cas/`.
+fn scoped_fuse_v2_cache_dir(base: &str, volume_id: &str) -> String {
+    let digest = format!("{:x}", Sha256::digest(volume_id.as_bytes()));
+    format!("{}/{}", base.trim_end_matches('/'), &digest[..16])
+}
+
+/// Remove only the per-volume 16-hex subdirectory created under `base`.
+fn cleanup_scoped_fuse_v2_cache_dir(base: &str, volume_id: &str) {
+    let Some(canon_base) = canonical_absolute_path(base) else {
+        return;
+    };
+    let scoped = PathBuf::from(scoped_fuse_v2_cache_dir(&canon_base, volume_id));
+    if scoped.parent() != Some(Path::new(&canon_base)) {
+        return;
+    }
+    match std::fs::remove_dir_all(&scoped) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            eprintln!(
+                "dtfs-csi: warning: failed to remove per-volume FUSE v2 cache dir {} for {}: {err}",
+                scoped.display(),
+                volume_id
+            );
+        }
+    }
+}
+
+fn append_fuse_transport_args(
+    cmd: &mut Command,
+    params: &BTreeMap<String, String>,
+    volume_id: &str,
+    default_rpc_endpoint: Option<&str>,
+) {
     if let Some(transport) = params.get("data_transport") {
         cmd.arg("--data-transport").arg(transport);
     }
     if let Some(inflight) = params.get("max_inflight") {
         cmd.arg("--max-inflight").arg(inflight);
     }
+    for (param, flag) in [
+        ("fuse_engine", "--fuse-engine"),
+        ("data_plane", "--data-plane"),
+        ("clientd_addr", "--clientd-addr"),
+    ] {
+        if let Some(value) = params.get(param) {
+            cmd.arg(flag).arg(value);
+        }
+    }
+    if let Some(value) = params
+        .get("rpc_endpoint")
+        .map(String::as_str)
+        .or(default_rpc_endpoint)
+    {
+        cmd.arg("--rpc-endpoint").arg(value);
+    }
+    if let Some(base) = params.get("cache_dir") {
+        let scoped = scoped_fuse_v2_cache_dir(base, volume_id);
+        cmd.arg("--cache-dir").arg(scoped);
+    }
+    // CSI FUSE mounts run in the node plugin while K8s pods frequently execute
+    // as non-root UIDs; pass `--allow-other true` by default unless explicitly
+    // disabled (`allow_other: "false"`).
+    let allow_other = params
+        .get("allow_other")
+        .map(String::as_str)
+        .unwrap_or("true");
+    cmd.arg("--allow-other").arg(allow_other);
+    for (param, flag) in [
+        ("allow_weakened_fsync", "--allow-weakened-fsync"),
+        ("fuse_passthrough", "--fuse-passthrough"),
+        ("fuse_io_uring", "--fuse-io-uring"),
+        ("fuse_splice", "--fuse-splice"),
+        ("rpc_connections", "--rpc-connections"),
+        ("fuse_workers", "--fuse-workers"),
+        ("bos_max_concurrency", "--bos-max-concurrency"),
+        ("bos_pool_idle_per_host", "--bos-pool-idle-per-host"),
+    ] {
+        if let Some(value) = params.get(param) {
+            cmd.arg(flag).arg(value);
+        }
+    }
+    // Never forward a static IP:port `metrics_listen` across multiple PVs on
+    // the same node (PVC #2 would collide with EADDRINUSE). Only ephemeral `:0`
+    // addresses are forwarded safely.
+    if let Some(value) = params.get("metrics_listen") {
+        match value.parse::<std::net::SocketAddr>() {
+            Ok(addr) if addr.port() == 0 => {
+                cmd.arg("--metrics-listen").arg(value);
+            }
+            Ok(_) => {
+                eprintln!(
+                    "dtfs-csi: ignoring static metrics_listen={value} for volume {volume_id} \
+                     to prevent multi-PVC bind collisions (use :0 for ephemeral metrics ports)"
+                );
+            }
+            Err(_) => {}
+        }
+    }
+    if let Some(value) = params.get("coherence_endpoint") {
+        cmd.arg("--coherence-endpoint").arg(value);
+    }
 }
 
 fn effective_rate(p: &BTreeMap<String, String>, direction: &str) -> Result<Option<u64>, Status> {
     let absolute = p
         .get(&format!("{direction}_bps"))
-        .map(|v| v.parse::<u64>().map_err(|_| invalid("invalid rate")))
+        .or_else(|| p.get("bandwidth_bps"))
+        .map(|v| shared_mount::parse_rate_bps(v).map_err(|_| invalid("invalid rate")))
         .transpose()?;
     let percentage = p
         .get(&format!("{direction}_percent"))
@@ -1152,9 +1537,10 @@ fn effective_rate(p: &BTreeMap<String, String>, direction: &str) -> Result<Optio
                 .map_err(|_| invalid("invalid percentage"))?;
             let capacity = p
                 .get("link_capacity_bps")
-                .ok_or_else(|| invalid("missing link capacity"))?
-                .parse::<u64>()
-                .map_err(|_| invalid("invalid link capacity"))?;
+                .ok_or_else(|| invalid("missing link capacity"))
+                .and_then(|raw| {
+                    shared_mount::parse_rate_bps(raw).map_err(|_| invalid("invalid link capacity"))
+                })?;
             Ok(((capacity as u128) * (percent as u128) / 100) as u64)
         })
         .transpose()?;
@@ -1215,11 +1601,21 @@ impl Driver {
         if state_file.exists() && state_file.metadata()?.len() > 16 * 1024 * 1024 {
             return Err("registry exceeds 16 MiB limit".into());
         }
-        let state = if state_file.exists() {
+        let mut state: Registry = if state_file.exists() {
             serde_json::from_slice(&std::fs::read(&state_file)?)?
         } else {
             Registry::default()
         };
+        // Normalize any legacy unnormalized mount keys/sources loaded from disk.
+        let mut normalized_mounts = BTreeMap::new();
+        for (key, mut rec) in state.mounts {
+            let norm_key = normalize_mount_path_lexical(&key);
+            if rec.kind == "publish" && rec.source.starts_with('/') {
+                rec.source = normalize_mount_path_lexical(&rec.source);
+            }
+            normalized_mounts.insert(norm_key, rec);
+        }
+        state.mounts = normalized_mounts;
         // A3-29: seed the registry file at startup (fail-closed delete gate
         // must not wedge a node that has not staged anything yet).
         write_state_file(&state_file, &state)?;
@@ -1241,13 +1637,19 @@ impl Driver {
         if node_id.is_empty() || node_id.len() > 256 {
             return Err("node id must be between 1 and 256 bytes".into());
         }
+        // Keep idle pool timeout (10s) below dtfs-server's 15s IDLE_TIMEOUT so
+        // pooled connections are retired before the server prunes them.
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(5))
+            .pool_idle_timeout(Duration::from_secs(10))
+            .tcp_keepalive(Duration::from_secs(30))
             .build()?;
         let http_long = reqwest::Client::builder()
             .timeout(LONG_RPC_TIMEOUT)
             .connect_timeout(Duration::from_secs(5))
+            .pool_idle_timeout(Duration::from_secs(10))
+            .tcp_keepalive(Duration::from_secs(30))
             .build()?;
         Ok(Self {
             state: Arc::new(Mutex::new(state)),
@@ -1265,6 +1667,15 @@ impl Driver {
             http_enabled,
             kernel_mount: None,
             bind_profiles: None,
+            driver_name: capabilities::DRIVER_NAME.to_owned(),
+            enabled_drivers: None,
+            shared_mount_root: None,
+            default_cache_root: PathBuf::from("/var/lib/dtfs/csi-cache"),
+            clientd_binary: None,
+            clientd_bind_host: "127.0.0.1".to_owned(),
+            fuse_rpc_endpoint: None,
+            cgroup_root: None,
+            fuse_delegate_socket: None,
             _state_lock: Arc::new(state_lock),
         })
     }
@@ -1275,6 +1686,645 @@ impl Driver {
     pub fn with_bind_profiles(mut self, profiles: BTreeMap<String, String>) -> Self {
         self.bind_profiles = Some(profiles);
         self
+    }
+    pub fn with_driver_name(mut self, name: impl Into<String>) -> Result<Self, Status> {
+        let name = name.into();
+        if name.is_empty()
+            || name.len() > 63
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return Err(invalid("invalid CSI driver name"));
+        }
+        self.driver_name = name;
+        Ok(self)
+    }
+    pub fn with_enabled_drivers(mut self, drivers: Vec<String>) -> Result<Self, Status> {
+        if drivers.is_empty() {
+            return Err(invalid("DTFS_ENABLED_DRIVERS cannot be empty"));
+        }
+        for d in &drivers {
+            if !matches!(d.as_str(), "kernel" | "fuse" | "bind") {
+                return Err(invalid(&format!(
+                    "unsupported driver {d:?} in DTFS_ENABLED_DRIVERS (expected kernel, fuse, or bind)"
+                )));
+            }
+        }
+        self.enabled_drivers = Some(drivers);
+        Ok(self)
+    }
+    pub fn with_shared_mount_root(mut self, root: PathBuf) -> Result<Self, Status> {
+        let raw = root.to_string_lossy();
+        if canonical_absolute_path(&raw).as_deref() != Some(raw.as_ref()) {
+            return Err(invalid(
+                "DTFS_CSI_SHARED_MOUNT_ROOT must be a canonical absolute non-root path",
+            ));
+        }
+        self.shared_mount_root = Some(root);
+        Ok(self)
+    }
+    pub fn with_default_cache_root(mut self, root: PathBuf) -> Result<Self, Status> {
+        let raw = root.to_string_lossy();
+        if canonical_absolute_path(&raw).as_deref() != Some(raw.as_ref()) {
+            return Err(invalid(
+                "DTFS_CSI_DEFAULT_CACHE_ROOT must be a canonical absolute non-root path",
+            ));
+        }
+        self.default_cache_root = root;
+        Ok(self)
+    }
+    pub fn with_clientd_binary(mut self, path: PathBuf) -> Self {
+        self.clientd_binary = Some(path);
+        self
+    }
+    pub fn with_clientd_bind_host(mut self, host: impl Into<String>) -> Self {
+        self.clientd_bind_host = host.into();
+        self
+    }
+    pub fn with_fuse_rpc_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.fuse_rpc_endpoint = Some(endpoint.into());
+        self
+    }
+    pub fn with_cgroup_root(mut self, root: PathBuf) -> Self {
+        self.cgroup_root = Some(root);
+        self
+    }
+    pub fn with_fuse_delegate_socket(mut self, socket: PathBuf) -> Self {
+        self.fuse_delegate_socket = Some(socket);
+        self
+    }
+    fn is_driver_locally_enabled(&self, driver: &str) -> bool {
+        match &self.enabled_drivers {
+            None => true,
+            Some(list) => list.iter().any(|d| d == driver),
+        }
+    }
+    fn is_driver_allowed(&self, driver: &str) -> bool {
+        self.is_driver_locally_enabled(driver)
+            || (driver == "fuse" && self.fuse_delegate_socket.is_some())
+    }
+    fn require_driver_enabled(&self, driver: &str) -> Result<(), Status> {
+        if self.is_driver_allowed(driver) {
+            Ok(())
+        } else {
+            let enabled = self
+                .enabled_drivers
+                .as_ref()
+                .map(|v| v.join(","))
+                .unwrap_or_else(|| "all".to_owned());
+            Err(Status::failed_precondition(format!(
+                "driver={driver} is not installed/enabled on this DTFS CSI instance (enabled: {enabled})"
+            )))
+        }
+    }
+    async fn fuse_delegate_client(
+        &self,
+    ) -> Result<node_client::NodeClient<tonic::transport::Channel>, Status> {
+        let sock = self
+            .fuse_delegate_socket
+            .clone()
+            .ok_or_else(|| Status::failed_precondition("FUSE delegate socket not configured"))?;
+        let channel = tonic::transport::Endpoint::try_from("http://localhost")
+            .map_err(internal)?
+            .connect_timeout(Duration::from_secs(5))
+            .connect_with_connector(tower::service_fn(move |_| {
+                let p = sock.clone();
+                tokio::net::UnixStream::connect(p)
+            }))
+            .await
+            .map_err(|e| {
+                Status::unavailable(format!("FUSE node delegate container unavailable: {e}"))
+            })?;
+        Ok(node_client::NodeClient::new(channel))
+    }
+    fn should_use_shared_mount(
+        &self,
+        driver: &str,
+        params: &BTreeMap<String, String>,
+        volume_id: &str,
+    ) -> bool {
+        self.shared_mount_root.is_some()
+            && matches!(driver, "kernel" | "fuse")
+            && csidata_id8(volume_id).is_none()
+            && params.get("shared_mount").map(String::as_str) != Some("false")
+    }
+    async fn wait_for_clientd_healthz(&self, http_addr: &str) -> Result<(), Status> {
+        let url = format!("http://{http_addr}/healthz");
+        for _ in 0..150 {
+            if let Ok(resp) = self.http.get(&url).timeout(Duration::from_secs(2)).send().await {
+                if resp.status().is_success() {
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err(Status::deadline_exceeded(format!(
+            "per-mount dtfs-clientd at {http_addr} did not become healthy within 15s"
+        )))
+    }
+    /// Ensure the node-wide shared host mountpoint for `(driver, params)` is mounted
+    /// and healthy, reusing the existing superblock + daemon across all PVCs of the
+    /// same StorageClass.
+    async fn ensure_shared_mount(
+        &self,
+        driver: &str,
+        params: &BTreeMap<String, String>,
+    ) -> Result<shared_mount::SharedMountRecord, Status> {
+        let shared_root = self
+            .shared_mount_root
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("DTFS_CSI_SHARED_MOUNT_ROOT not set"))?;
+        let read_bps = effective_rate(params, "read")?;
+        let write_bps = effective_rate(params, "write")?;
+        let spec = shared_mount::SharedMountSpec::from_parameters(
+            driver,
+            params,
+            read_bps,
+            write_bps,
+        )?;
+        let mount_id = spec.mount_id();
+        let server_root = spec.shared_server_root();
+        let host_mp = shared_root.join(&mount_id);
+        let host_mp_str = host_mp.to_string_lossy().into_owned();
+        let cache_path = spec.resolved_cache_path(&self.default_cache_root, &mount_id);
+        let cache_path_str = cache_path.to_string_lossy().into_owned();
+
+        let shared_lock = self.op_lock(&format!("shared:{mount_id}"));
+        let _guard = shared_lock.lock().await;
+
+        // Fast path: reuse existing live & healthy shared mountpoint.
+        let existing = {
+            let s = self.state.lock().await;
+            s.shared_mounts.get(&mount_id).cloned()
+        };
+        if let Some(rec) = existing {
+            let entry = Self::mount_entry(&host_mp)?;
+            let daemon_ok = match rec.daemon_pid {
+                Some(pid) => shared_mount::is_tracked_daemon_alive(pid, &["dtfs-clientd", "dtfs"]),
+                None => true,
+            };
+            if let Some(ent) = entry {
+                if matches_driver(driver, &ent.fstype) && is_mount_healthy(&host_mp) && daemon_ok {
+                    return Ok(rec);
+                }
+            }
+            // Stale or unhealthy shared mount — clean up before remounting.
+            eprintln!(
+                "dtfs-csi: shared mount {mount_id} at {} is stale/unhealthy; recovering",
+                host_mp.display()
+            );
+            let _ = force_unmount_dead_mount(&host_mp).await;
+            if let Some(pid) = rec.daemon_pid {
+                shared_mount::stop_tracked_daemon_pid(pid, &["dtfs-clientd", "dtfs"]);
+            }
+            if let Some(cg) = &rec.cgroup_path {
+                cgroup::cleanup_mount_cgroup(Path::new(cg));
+            }
+        } else if let Some(ent) = Self::mount_entry(&host_mp)? {
+            // Orphan host mount left from a prior plugin instance with empty registry.
+            if matches_driver(driver, &ent.fstype) && is_mount_healthy(&host_mp) {
+                let adopted = shared_mount::SharedMountRecord {
+                    mount_id: mount_id.clone(),
+                    driver: driver.to_owned(),
+                    mount_key: spec.mount_key.clone(),
+                    host_mountpoint: host_mp_str.clone(),
+                    dev_id: ent.dev_id,
+                    daemon_pid: None,
+                    metrics_addr: None,
+                    dtf1_addr: None,
+                    cache_path: cache_path_str.clone(),
+                    cache_disk_bytes: spec.cache_disk_bytes,
+                    cache_memory_bytes: spec.cache_memory_bytes,
+                    ram_read_bytes: spec.ram_read_bytes,
+                    ram_write_bytes: spec.ram_write_bytes,
+                    read_bps: spec.read_bps,
+                    write_bps: spec.write_bps,
+                    cpu_limit_milli: spec.cpu_limit_milli,
+                    cgroup_path: None,
+                    max_conn_pool: spec.max_conn_pool,
+                    exclusive: spec.exclusive,
+                    server_root: server_root.clone(),
+                    staged_paths: BTreeMap::new(),
+                };
+                let mut s = self.state.lock().await;
+                s.shared_mounts.insert(mount_id.clone(), adopted.clone());
+                self.persist(&s)?;
+                shared_mount::write_mount_descriptor(&self.state_file, &adopted);
+                return Ok(adopted);
+            } else {
+                let _ = force_unmount_dead_mount(&host_mp).await;
+            }
+        }
+
+        // Ensure `/volumes` (and any SC-scoped exclusive root) exists on the DTFS authority server.
+        self.ensure_dir("/volumes").await?;
+        if server_root != "/volumes" {
+            self.ensure_dir(&server_root).await?;
+        }
+        std::fs::create_dir_all(&host_mp).map_err(internal)?;
+        std::fs::create_dir_all(&cache_path).map_err(internal)?;
+
+        let mut daemon_pid: Option<u32> = None;
+        let mut metrics_addr: Option<String> = None;
+        let mut dtf1_addr: Option<String> = None;
+        let mut cgroup_path: Option<String> = None;
+        let mut child_to_reap: Option<tokio::process::Child> = None;
+
+        let apply_cgroup_for_pid = |pid: u32| -> Result<Option<String>, Status> {
+            let Some(milli) = spec.cpu_limit_milli else {
+                return Ok(None);
+            };
+            let root = cgroup::resolve_cgroup_root(self.cgroup_root.as_deref()).ok_or_else(|| {
+                Status::failed_precondition(
+                    "cpu_limit requested but no cgroup v2 hierarchy found (mount /sys/fs/cgroup at /host/sys/fs/cgroup)",
+                )
+            })?;
+            let leaf = cgroup::apply_cpu_limit(&root, &mount_id, milli, pid).map_err(|e| {
+                Status::internal(format!("failed to apply cpu_limit={milli}m for {mount_id}: {e}"))
+            })?;
+            Ok(Some(leaf.to_string_lossy().into_owned()))
+        };
+
+        if driver == "kernel" {
+            let kcfg = self.verify_kernel_node().await?;
+            let mut effective_data_server: Option<String> =
+                kcfg.data_server.map(|s| s.to_string());
+            let mut pass_rates_to_kernel = true;
+
+            if let Some(clientd_bin) = &self.clientd_binary {
+                let dtf1_port = shared_mount::allocate_free_tcp_port(&self.clientd_bind_host)
+                    .map_err(internal)?;
+                let mut http_port = shared_mount::allocate_free_tcp_port(&self.clientd_bind_host)
+                    .map_err(internal)?;
+                if http_port == dtf1_port {
+                    http_port = shared_mount::allocate_free_tcp_port(&self.clientd_bind_host)
+                        .map_err(internal)?;
+                }
+                let listen_dtf1 = format!("{}:{dtf1_port}", self.clientd_bind_host);
+                let listen_http = format!("{}:{http_port}", self.clientd_bind_host);
+                let desc_dir = shared_mount::mount_descriptors_dir(&self.state_file);
+                std::fs::create_dir_all(&desc_dir).map_err(internal)?;
+                let cfg_path = desc_dir.join(format!("{mount_id}.clientd.json"));
+                let mut cfg_json = json!({
+                    "listen_dtf1": listen_dtf1,
+                    "listen_http": listen_http,
+                    "server_http": self.endpoint,
+                    "token_file": self.token_file.to_string_lossy(),
+                    "cache_dir": cache_path_str,
+                    "ram_read_bytes": spec.ram_read_bytes,
+                    "ram_write_bytes": spec.ram_write_bytes,
+                    "disk_cache_bytes": spec.cache_disk_bytes,
+                    "bos_max_concurrency": spec.max_conn_pool,
+                    "bos_pool_idle_per_host": spec.max_conn_pool,
+                });
+                if let Some(r) = spec.read_bps {
+                    cfg_json["read_bps"] = json!(r);
+                }
+                if let Some(w) = spec.write_bps {
+                    cfg_json["write_bps"] = json!(w);
+                }
+                std::fs::write(
+                    &cfg_path,
+                    serde_json::to_vec_pretty(&cfg_json).map_err(internal)?,
+                )
+                .map_err(internal)?;
+
+                let mut clientd_cmd = Command::new(clientd_bin);
+                clientd_cmd
+                    .arg(&cfg_path)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::inherit());
+                if let Some(milli) = spec.cpu_limit_milli {
+                    clientd_cmd.env(
+                        "TOKIO_WORKER_THREADS",
+                        cgroup::recommended_worker_threads(milli).to_string(),
+                    );
+                }
+                let child = clientd_cmd.spawn().map_err(internal)?;
+                let pid = child
+                    .id()
+                    .ok_or_else(|| internal("dtfs-clientd exited immediately"))?;
+                if let Err(err) = apply_cgroup_for_pid(pid).map(|cg| cgroup_path = cg) {
+                    reap_child_bounded(
+                        child,
+                        self.degraded.clone(),
+                        format!("dtfs-clientd cgroup rollback for {mount_id}"),
+                    )
+                    .await;
+                    return Err(err);
+                }
+                if let Err(err) = self.wait_for_clientd_healthz(&listen_http).await {
+                    reap_child_bounded(
+                        child,
+                        self.degraded.clone(),
+                        format!("dtfs-clientd startup rollback for {mount_id}"),
+                    )
+                    .await;
+                    if let Some(cg) = &cgroup_path {
+                        cgroup::cleanup_mount_cgroup(Path::new(cg));
+                    }
+                    return Err(err);
+                }
+                daemon_pid = Some(pid);
+                dtf1_addr = Some(listen_dtf1.clone());
+                metrics_addr = Some(listen_http);
+                effective_data_server = Some(listen_dtf1);
+                child_to_reap = Some(child);
+                // Rate limits are enforced on BOS network IO in per-mount dtfs-clientd
+                // so local cache hits remain full speed while network IO is strictly paced.
+                pass_rates_to_kernel = false;
+            }
+
+            let effective_local_meta = spec.local_meta.unwrap_or(spec.exclusive);
+            let mut cmd = Command::new(&self.client_binary);
+            cmd.arg("mount")
+                .arg(&host_mp)
+                .arg("--root")
+                .arg(&server_root)
+                .arg("--driver")
+                .arg("kernel")
+                .arg("--endpoint")
+                .arg(&self.endpoint)
+                .arg("--token-file")
+                .arg(&self.token_file)
+                .arg("--kernel-server")
+                .arg(kcfg.server.to_string())
+                .arg("--cache-bytes")
+                .arg(spec.kernel_cache_bytes().to_string())
+                .arg("--rpc-slots")
+                .arg(spec.kernel_rpc_slots().to_string())
+                .arg("--exclusive")
+                .arg(if spec.exclusive { "true" } else { "false" })
+                .arg("--local-meta")
+                .arg(if effective_local_meta { "true" } else { "false" })
+                .arg("--fsync")
+                .arg(spec.fsync.as_deref().unwrap_or("memory"))
+                .arg("--statfs-usage")
+                .arg("path");
+            if let Some(ds) = &effective_data_server {
+                cmd.arg("--kernel-data-server").arg(ds);
+            }
+            if pass_rates_to_kernel {
+                if let Some(r) = spec.read_bps {
+                    cmd.arg("--read-bps").arg(r.to_string());
+                }
+                if let Some(w) = spec.write_bps {
+                    cmd.arg("--write-bps").arg(w.to_string());
+                }
+            }
+            cmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::inherit());
+            if let Err(err) = Self::command(&mut cmd).await {
+                if let Some(child) = child_to_reap.take() {
+                    reap_child_bounded(
+                        child,
+                        self.degraded.clone(),
+                        format!("dtfs-clientd kernel mount rollback for {mount_id}"),
+                    )
+                    .await;
+                }
+                if let Some(cg) = &cgroup_path {
+                    cgroup::cleanup_mount_cgroup(Path::new(cg));
+                }
+                return Err(err);
+            }
+        } else {
+            // FUSE v2 shared host mountpoint (single daemon for all PVCs of this SC).
+            let http_port =
+                shared_mount::allocate_free_tcp_port("127.0.0.1").map_err(internal)?;
+            let listen_http = format!("127.0.0.1:{http_port}");
+            let mut cmd = Command::new(&self.client_binary);
+            cmd.arg("mount")
+                .arg(&host_mp)
+                .arg("--root")
+                .arg("/volumes")
+                .arg("--driver")
+                .arg("fuse")
+                .arg("--endpoint")
+                .arg(&self.endpoint)
+                .arg("--token-file")
+                .arg(&self.token_file)
+                .arg("--fuse-engine")
+                .arg("v2")
+                .arg("--data-plane")
+                .arg("embedded")
+                .arg("--cache-dir")
+                .arg(&cache_path_str)
+                .arg("--disk-cache-bytes")
+                .arg(spec.cache_disk_bytes.to_string())
+                .arg("--ram-read-bytes")
+                .arg(spec.ram_read_bytes.to_string())
+                .arg("--ram-write-bytes")
+                .arg(spec.ram_write_bytes.to_string())
+                .arg("--bos-max-concurrency")
+                .arg(spec.max_conn_pool.to_string())
+                .arg("--bos-pool-idle-per-host")
+                .arg(spec.max_conn_pool.to_string())
+                .arg("--rpc-connections")
+                .arg(spec.fuse_rpc_connections().to_string())
+                .arg("--allow-other")
+                .arg(if spec.allow_other { "true" } else { "false" })
+                .arg("--allow-weakened-fsync")
+                .arg(if spec.allow_weakened_fsync {
+                    "true"
+                } else {
+                    "false"
+                })
+                .arg("--metrics-listen")
+                .arg(&listen_http);
+            if let Some(rpc_ep) = spec
+                .rpc_endpoint
+                .as_deref()
+                .or(self.fuse_rpc_endpoint.as_deref())
+            {
+                cmd.arg("--rpc-endpoint").arg(rpc_ep);
+            }
+            if let Some(r) = spec.read_bps {
+                cmd.arg("--read-bps").arg(r.to_string());
+            }
+            if let Some(w) = spec.write_bps {
+                cmd.arg("--write-bps").arg(w.to_string());
+            }
+            if let Some(workers) = spec.fuse_workers.or_else(|| {
+                spec.cpu_limit_milli
+                    .map(|m| cgroup::recommended_worker_threads(m) as u64)
+            }) {
+                cmd.arg("--fuse-workers").arg(workers.clamp(1, 32).to_string());
+            }
+            if let Some(v) = &spec.coherence_endpoint {
+                cmd.arg("--coherence-endpoint").arg(v);
+            }
+            if let Some(v) = &spec.fuse_passthrough {
+                cmd.arg("--fuse-passthrough").arg(v);
+            }
+            if let Some(v) = &spec.fuse_io_uring {
+                cmd.arg("--fuse-io-uring").arg(v);
+            }
+            if let Some(v) = &spec.fuse_splice {
+                cmd.arg("--fuse-splice").arg(v);
+            }
+            if let Some(milli) = spec.cpu_limit_milli {
+                cmd.env(
+                    "TOKIO_WORKER_THREADS",
+                    cgroup::recommended_worker_threads(milli).to_string(),
+                );
+            }
+            cmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::inherit());
+
+            let mut child = cmd.spawn().map_err(internal)?;
+            let pid = child
+                .id()
+                .ok_or_else(|| internal("DTFS FUSE daemon exited immediately"))?;
+            if let Err(err) = apply_cgroup_for_pid(pid).map(|cg| cgroup_path = cg) {
+                reap_child_bounded(
+                    child,
+                    self.degraded.clone(),
+                    format!("DTFS FUSE cgroup rollback for {mount_id}"),
+                )
+                .await;
+                return Err(err);
+            }
+            let mut mounted = false;
+            for _ in 0..150 {
+                if let Some(status) = child.try_wait().map_err(internal)? {
+                    if let Some(cg) = &cgroup_path {
+                        cgroup::cleanup_mount_cgroup(Path::new(cg));
+                    }
+                    return Err(internal(format!(
+                        "DTFS shared FUSE mount exited {status}"
+                    )));
+                }
+                if Self::mount_info(&host_mp)?
+                    .as_deref()
+                    .map(|fs| matches_driver("fuse", fs))
+                    .unwrap_or(false)
+                    && is_mount_healthy(&host_mp)
+                {
+                    mounted = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if !mounted {
+                reap_child_bounded(
+                    child,
+                    self.degraded.clone(),
+                    format!("DTFS shared FUSE mount timeout for {mount_id}"),
+                )
+                .await;
+                let _ = force_unmount_dead_mount(&host_mp).await;
+                if let Some(cg) = &cgroup_path {
+                    cgroup::cleanup_mount_cgroup(Path::new(cg));
+                }
+                return Err(Status::deadline_exceeded(
+                    "DTFS shared FUSE mount did not appear healthy in mountinfo",
+                ));
+            }
+            daemon_pid = Some(pid);
+            metrics_addr = Some(listen_http);
+            child_to_reap = Some(child);
+        }
+
+        let entry = Self::mount_entry(&host_mp)?
+            .filter(|e| matches_driver(driver, &e.fstype))
+            .ok_or_else(|| {
+                Status::failed_precondition(format!(
+                    "shared {driver} mount did not produce expected mountinfo entry at {}",
+                    host_mp.display()
+                ))
+            })?;
+
+        let rec = shared_mount::SharedMountRecord {
+            mount_id: mount_id.clone(),
+            driver: driver.to_owned(),
+            mount_key: spec.mount_key,
+            host_mountpoint: host_mp_str,
+            dev_id: entry.dev_id,
+            daemon_pid,
+            metrics_addr,
+            dtf1_addr,
+            cache_path: cache_path_str,
+            cache_disk_bytes: spec.cache_disk_bytes,
+            cache_memory_bytes: spec.cache_memory_bytes,
+            ram_read_bytes: spec.ram_read_bytes,
+            ram_write_bytes: spec.ram_write_bytes,
+            read_bps: spec.read_bps,
+            write_bps: spec.write_bps,
+            cpu_limit_milli: spec.cpu_limit_milli,
+            cgroup_path,
+            max_conn_pool: spec.max_conn_pool,
+            exclusive: spec.exclusive,
+            server_root,
+            staged_paths: BTreeMap::new(),
+        };
+        {
+            let mut s = self.state.lock().await;
+            s.shared_mounts.insert(mount_id.clone(), rec.clone());
+            self.persist(&s)?;
+        }
+        shared_mount::write_mount_descriptor(&self.state_file, &rec);
+
+        if let Some(mut child) = child_to_reap {
+            let label = mount_id.clone();
+            tokio::spawn(async move {
+                match child.wait().await {
+                    Ok(status) => {
+                        eprintln!("dtfs-csi: shared mount daemon {label} exited ({status})");
+                    }
+                    Err(err) => {
+                        eprintln!("dtfs-csi: failed waiting on shared mount daemon {label}: {err}");
+                    }
+                }
+            });
+        }
+        Ok(rec)
+    }
+
+    /// Tear down a shared host mountpoint once its last staged PVC unstages.
+    async fn maybe_teardown_shared_mount(&self, mount_id: &str) {
+        let shared_lock = self.op_lock(&format!("shared:{mount_id}"));
+        let _guard = shared_lock.lock().await;
+        let rec = {
+            let s = self.state.lock().await;
+            match s.shared_mounts.get(mount_id) {
+                Some(r) if r.staged_paths.is_empty() => r.clone(),
+                _ => return,
+            }
+        };
+        let host_mp = PathBuf::from(&rec.host_mountpoint);
+        if let Ok(Some(fs)) = Self::mount_info(&host_mp) {
+            if is_dtfs(&fs) {
+                let _ = self.unmount_staged_path(&host_mp, &fs, false).await;
+            }
+        }
+        if let Some(pid) = rec.daemon_pid {
+            let pid_copy = pid;
+            let _ = tokio::task::spawn_blocking(move || {
+                shared_mount::stop_tracked_daemon_pid(pid_copy, &["dtfs-clientd", "dtfs"]);
+            })
+            .await;
+        }
+        if let Some(cg) = &rec.cgroup_path {
+            let cg_path = PathBuf::from(cg);
+            let _ = tokio::task::spawn_blocking(move || {
+                cgroup::cleanup_mount_cgroup(&cg_path);
+            })
+            .await;
+        }
+        let mut s = self.state.lock().await;
+        if s.shared_mounts
+            .get(mount_id)
+            .is_some_and(|r| r.staged_paths.is_empty())
+        {
+            s.shared_mounts.remove(mount_id);
+            let _ = self.persist(&s);
+            shared_mount::remove_mount_descriptor(&self.state_file, mount_id);
+        }
     }
     async fn verify_kernel_node(&self) -> Result<&KernelMount, Status> {
         let config = self.kernel_mount.as_ref().ok_or_else(|| Status::failed_precondition("native mounts require administrator DTFS_KERNEL_SERVER and DTFS_KERNEL_GUARD_BINARY"))?;
@@ -1303,6 +2353,69 @@ impl Driver {
         map.entry(key.to_owned())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+    /// Acquire two per-path async locks in deterministic sorted order,
+    /// deduplicating when both paths are equal to prevent self-deadlock and
+    /// ABBA deadlocks between concurrent NodePublish / NodeUnstage RPCs.
+    async fn acquire_two_path_locks(
+        &self,
+        a: &str,
+        b: &str,
+    ) -> (
+        tokio::sync::OwnedMutexGuard<()>,
+        Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) {
+        let key_a = format!("path:{a}");
+        let key_b = format!("path:{b}");
+        if key_a == key_b {
+            (self.op_lock(&key_a).lock_owned().await, None)
+        } else if key_a < key_b {
+            let g1 = self.op_lock(&key_a).lock_owned().await;
+            let g2 = self.op_lock(&key_b).lock_owned().await;
+            (g1, Some(g2))
+        } else {
+            let g1 = self.op_lock(&key_b).lock_owned().await;
+            let g2 = self.op_lock(&key_a).lock_owned().await;
+            (g1, Some(g2))
+        }
+    }
+    /// True if `normalized_path` is a protected administrator-owned bind host
+    /// mount/base path that restart-adoption must never unmount.
+    fn is_protected_bind_base(&self, normalized_path: &str) -> bool {
+        let check_base = |raw: &str| -> bool {
+            let base = normalize_mount_path_lexical(raw);
+            if normalized_path == base {
+                return true;
+            }
+            // Also protect the parent DTFS mount carrying `<mount>/.csidata`.
+            if let Some(parent) = Path::new(&base).parent() {
+                let p = normalize_mount_path_lexical(&parent.to_string_lossy());
+                if p != "/" && normalized_path == p {
+                    return true;
+                }
+            }
+            false
+        };
+        if check_base(DEFAULT_BIND_BASE) {
+            return true;
+        }
+        if let Ok(env_base) = std::env::var("DTFS_CSI_HOST_BASE") {
+            if !env_base.is_empty() && check_base(&env_base) {
+                return true;
+            }
+        }
+        if let Some(profiles) = &self.bind_profiles {
+            if profiles.values().any(|base| check_base(base)) {
+                return true;
+            }
+        } else if let Ok(raw) = std::env::var("DTFS_CSI_BIND_PROFILES") {
+            if let Ok(profiles) = parse_bind_profiles(&raw) {
+                if profiles.values().any(|base| check_base(base)) {
+                    return true;
+                }
+            }
+        }
+        false
     }
     /// H6: refresh pending snapshot states at most once per two seconds.
     fn snapshot_refresh_due(&self) -> bool {
@@ -1370,26 +2483,53 @@ impl Driver {
                 "DTFS HTTP control plane is not configured (DTFS_ENDPOINT/DTFS_TOKEN_FILE missing); bind-only nodes cannot use this operation",
             ));
         }
-        let response = client
-            .post(format!(
-                "{}/api/v1/rpc",
-                self.endpoint.trim_end_matches('/')
-            ))
-            .bearer_auth(&self.token)
-            .json(&json!({"op":op,"args":args}))
-            .send()
-            .await
-            .map_err(map_rpc_send_error)?;
-        if response.status().as_u16() == 401 {
-            return Err(Status::unauthenticated("DTFS session rejected"));
-        }
-        let value: Value = response.json().await.map_err(|e| {
-            if e.is_timeout() {
-                Status::deadline_exceeded("DTFS backend operation deadline exceeded")
-            } else {
-                internal("invalid backend response")
+        let url = format!("{}/api/v1/rpc", self.endpoint.trim_end_matches('/'));
+        let payload = json!({"op": op, "args": args});
+        let max_attempts = if is_idempotent_csi_rpc(op) { 2 } else { 1 };
+        let mut parsed_value: Option<Value> = None;
+        for attempt in 0..max_attempts {
+            let response = match client
+                .post(&url)
+                .bearer_auth(&self.token)
+                .json(&payload)
+                .send()
+                .await
+            {
+                Ok(resp) => resp,
+                Err(e) if attempt + 1 < max_attempts && is_stale_keepalive_error(&e) => {
+                    eprintln!(
+                        "dtfs-csi: retrying idempotent RPC {op} once after stale connection error: {e}"
+                    );
+                    continue;
+                }
+                Err(e) => return Err(map_rpc_send_error(e)),
+            };
+            if response.status().as_u16() == 401 {
+                return Err(Status::unauthenticated("DTFS session rejected"));
             }
-        })?;
+            match response.json::<Value>().await {
+                Ok(v) => {
+                    parsed_value = Some(v);
+                    break;
+                }
+                Err(e) if attempt + 1 < max_attempts && is_stale_keepalive_error(&e) => {
+                    eprintln!(
+                        "dtfs-csi: retrying idempotent RPC {op} once after stale response read error: {e}"
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    if e.is_timeout() {
+                        return Err(Status::deadline_exceeded(
+                            "DTFS backend operation deadline exceeded",
+                        ));
+                    } else {
+                        return Err(internal("invalid backend response"));
+                    }
+                }
+            }
+        }
+        let value = parsed_value.ok_or_else(|| Status::unavailable("DTFS endpoint error"))?;
         if value["ok"] == true {
             return Ok(value["result"].clone());
         }
@@ -1438,34 +2578,78 @@ impl Driver {
         Ok(())
     }
     fn mount_path(p: &str) -> Result<PathBuf, Status> {
-        let path = Path::new(p);
-        if p.len() > 4096
-            || p.contains('\0')
-            || !path.is_absolute()
-            || path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-            || p == "/"
-        {
-            return Err(invalid(
-                "mount path must be an absolute non-root path without traversal",
-            ));
-        }
-        Ok(path.to_owned())
+        let normalized = canonical_absolute_path(p).ok_or_else(|| {
+            invalid("mount path must be an absolute non-root path without traversal")
+        })?;
+        Ok(PathBuf::from(normalized))
+    }
+    fn mount_entry(path: &Path) -> Result<Option<MountEntry>, Status> {
+        let text = std::fs::read_to_string("/proc/self/mountinfo").map_err(internal)?;
+        mount_entry_from_text(&text, path)
     }
     fn mount_info(path: &Path) -> Result<Option<String>, Status> {
         let text = std::fs::read_to_string("/proc/self/mountinfo").map_err(internal)?;
-        for line in text.lines() {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            if fields.len() > 5 && decode_mount(fields[4]) == path.to_string_lossy() {
-                let sep = fields
-                    .iter()
-                    .position(|x| *x == "-")
-                    .ok_or_else(|| internal("invalid mountinfo"))?;
-                return Ok(fields.get(sep + 1).map(|s| s.to_string()));
+        mount_info_from_text(&text, path)
+    }
+    async fn unmount_staged_path(
+        &self,
+        path: &Path,
+        fs: &str,
+        is_bind: bool,
+    ) -> Result<(), Status> {
+        if is_mount_dead(path) {
+            eprintln!(
+                "dtfs-csi: detected dead {fs} staging mount at {}; lazy-unmounting",
+                path.display()
+            );
+            return force_unmount_dead_mount(path).await;
+        }
+        let res = if is_bind {
+            run_bind_unmount(&SystemExec, path).await
+        } else {
+            Self::command(Command::new(&self.client_binary).arg("unmount").arg(path)).await
+        };
+        match res {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if is_mount_dead(path) {
+                    eprintln!(
+                        "dtfs-csi: staging mount {} entered dead state during unmount ({err}); lazy-unmounting",
+                        path.display()
+                    );
+                    force_unmount_dead_mount(path).await
+                } else if Self::mount_info(path)?.is_none() {
+                    Ok(())
+                } else {
+                    Err(err)
+                }
             }
         }
-        Ok(None)
+    }
+    async fn unmount_published_path(path: &Path) -> Result<(), Status> {
+        if is_mount_dead(path) {
+            eprintln!(
+                "dtfs-csi: detected dead publish mount at {}; lazy-unmounting",
+                path.display()
+            );
+            return force_unmount_dead_mount(path).await;
+        }
+        match Self::command(Command::new("umount").arg(path)).await {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if is_mount_dead(path) {
+                    eprintln!(
+                        "dtfs-csi: publish mount {} entered dead state during unmount ({err}); lazy-unmounting",
+                        path.display()
+                    );
+                    force_unmount_dead_mount(path).await
+                } else if Self::mount_info(path)?.is_none() {
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
     async fn command(c: &mut Command) -> Result<(), Status> {
         c.kill_on_drop(true);
@@ -1480,6 +2664,278 @@ impl Driver {
         }
     }
 }
+fn is_idempotent_csi_rpc(op: &str) -> bool {
+    matches!(
+        op,
+        "status" | "stat" | "capacity" | "snapshots" | "snapshot_status" | "quota_get"
+    )
+}
+fn is_stale_keepalive_error(err: &reqwest::Error) -> bool {
+    if err.is_timeout() || err.is_connect() {
+        return false;
+    }
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionAborted
+            ) {
+                return true;
+            }
+        }
+        let msg = e.to_string().to_ascii_lowercase();
+        if msg.contains("connection closed before message completed")
+            || msg.contains("connection reset")
+            || msg.contains("broken pipe")
+            || msg.contains("unexpected eof")
+            || msg.contains("incomplete message")
+            || msg.contains("channel closed")
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+/// Lexically normalize an absolute or relative path by collapsing `//` and `.`
+/// and stripping trailing `/` (except for root `/`). Never calls `stat()`.
+fn normalize_mount_path_lexical(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let absolute = raw.starts_with('/');
+    let mut parts = Vec::new();
+    for part in raw.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        parts.push(part);
+    }
+    if absolute {
+        if parts.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        parts.join("/")
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MountEntry {
+    dev_id: String,
+    fs_root: String,
+    mount_point: String,
+    readonly: bool,
+    fstype: String,
+}
+/// Parse `/proc/self/mountinfo` and return the **LAST** (topmost) matching
+/// mount entry for `path` (normalized lexically so `//`, `.`, and trailing `/`
+/// match mountinfo consistently and stacked mounts resolve to the top layer).
+fn mount_entry_from_text(text: &str, path: &Path) -> Result<Option<MountEntry>, Status> {
+    let target = normalize_mount_path_lexical(&path.to_string_lossy());
+    let mut matched: Option<MountEntry> = None;
+    for line in text.lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.len() <= 5 {
+            continue;
+        }
+        let mount_point = normalize_mount_path_lexical(&decode_mount(fields[4]));
+        if mount_point == target {
+            let sep = fields
+                .iter()
+                .position(|x| *x == "-")
+                .ok_or_else(|| internal("invalid mountinfo"))?;
+            let Some(fstype) = fields.get(sep + 1) else {
+                continue;
+            };
+            let readonly = fields[5].split(',').any(|opt| opt == "ro");
+            matched = Some(MountEntry {
+                dev_id: fields[2].to_owned(),
+                fs_root: decode_mount(fields[3]),
+                mount_point,
+                readonly,
+                fstype: (*fstype).to_owned(),
+            });
+        }
+    }
+    Ok(matched)
+}
+fn mount_info_from_text(text: &str, path: &Path) -> Result<Option<String>, Status> {
+    Ok(mount_entry_from_text(text, path)?.map(|entry| entry.fstype))
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MountHealth {
+    Healthy,
+    Dead(i32),
+    OtherError(i32),
+}
+/// Probe a mountpoint with `stat(2)` to detect disconnected/broken FUSE mounts
+/// (`ENOTCONN`, `EIO`, `ESTALE`) without calling `canonicalize()`.
+fn probe_mount_health(path: &Path) -> MountHealth {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return MountHealth::OtherError(libc::EINVAL);
+    };
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `cpath` is NUL-terminated and `st` points to writable stat storage.
+    if unsafe { libc::stat(cpath.as_ptr(), st.as_mut_ptr()) } != 0 {
+        let code = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        return if matches!(code, libc::ENOTCONN | libc::EIO | libc::ESTALE) {
+            MountHealth::Dead(code)
+        } else {
+            MountHealth::OtherError(code)
+        };
+    }
+    // `stat(mountpoint)` can hit VFS root `attr_timeout` cache immediately after a FUSE
+    // daemon crashes; `statfs(2)` always dispatches `FUSE_STATFS` to `/dev/fuse` and
+    // instantaneously surfaces `ENOTCONN` on any dead FUSE transport.
+    let mut sfs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `cpath` is NUL-terminated and `sfs` points to writable statfs storage.
+    if unsafe { libc::statfs(cpath.as_ptr(), sfs.as_mut_ptr()) } != 0 {
+        let code = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        return if matches!(code, libc::ENOTCONN | libc::EIO | libc::ESTALE) {
+            MountHealth::Dead(code)
+        } else {
+            MountHealth::OtherError(code)
+        };
+    }
+    MountHealth::Healthy
+}
+fn is_mount_healthy(path: &Path) -> bool {
+    matches!(probe_mount_health(path), MountHealth::Healthy)
+}
+fn is_mount_dead(path: &Path) -> bool {
+    matches!(probe_mount_health(path), MountHealth::Dead(_))
+}
+/// Lazy-unmount a dead (`ENOTCONN`/`EIO`/`ESTALE`) mount cleanly without ever
+/// calling `canonicalize()` on the dead mountpoint.
+async fn force_unmount_dead_mount(path: &Path) -> Result<(), Status> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| invalid("NUL in unmount path"))?;
+    // SAFETY: `cpath` is NUL-terminated; MNT_DETACH performs a lazy unmount.
+    let rc = unsafe { libc::umount2(cpath.as_ptr(), libc::MNT_DETACH) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let umount_err = std::io::Error::last_os_error();
+    if matches!(
+        umount_err.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOENT)
+    ) {
+        return Ok(());
+    }
+    for (bin, args) in [
+        ("fusermount3", vec!["-uz", "--"]),
+        ("fusermount", vec!["-uz", "--"]),
+        ("umount", vec!["-l"]),
+    ] {
+        let mut cmd = Command::new(bin);
+        for a in args {
+            cmd.arg(a);
+        }
+        cmd.arg(path).kill_on_drop(true);
+        if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(15), cmd.status()).await {
+            if status.success() {
+                return Ok(());
+            }
+        }
+    }
+    if Driver::mount_info(path)?.is_none() {
+        return Ok(());
+    }
+    Err(internal(format!(
+        "failed to lazy-unmount dead mount {}: {umount_err}",
+        path.display()
+    )))
+}
+static RO_HOP_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Create a read-only bind mount at `target` whose `MNT_READONLY` flag propagates
+/// atomically across `Bidirectional` mount propagation into the host mount namespace.
+///
+/// On Linux, `mount --bind src target` followed by `mount -o remount,bind,ro target`
+/// only flips `MNT_READONLY` on the calling mount namespace's vfsmount and leaves
+/// shared peer mounts on the host `rw`. Binding `source` onto a private temporary
+/// hop, flipping the hop `ro`, and then binding the already-`ro` hop onto `target`
+/// propagates `MNT_READONLY` into every shared peer mount (including the host
+/// kubelet publish directory).
+async fn bind_mount_readonly(source: &Path, target: &Path) -> Result<(), Status> {
+    let seq = RO_HOP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_root = std::env::temp_dir().join(format!("dtfs-csi-ro-{}-{seq}", std::process::id()));
+    let hop = tmp_root.join("m");
+    std::fs::create_dir_all(&tmp_root).map_err(internal)?;
+
+    let mut tmp_mounted = false;
+    let mut hop_mounted = false;
+
+    let res: Result<(), Status> = async {
+        Driver::command(
+            Command::new("mount")
+                .arg("--bind")
+                .arg(&tmp_root)
+                .arg(&tmp_root),
+        )
+        .await?;
+        tmp_mounted = true;
+        Driver::command(Command::new("mount").arg("--make-private").arg(&tmp_root)).await?;
+        std::fs::create_dir_all(&hop).map_err(internal)?;
+        Driver::command(Command::new("mount").arg("--bind").arg(source).arg(&hop)).await?;
+        hop_mounted = true;
+        Driver::command(
+            Command::new("mount")
+                .args(["-o", "remount,bind,ro"])
+                .arg(&hop),
+        )
+        .await?;
+        Driver::command(Command::new("mount").arg("--bind").arg(&hop).arg(target)).await?;
+        Ok(())
+    }
+    .await;
+
+    if hop_mounted {
+        let _ = Driver::command(Command::new("umount").arg(&hop)).await;
+    }
+    if tmp_mounted {
+        let _ = Driver::command(Command::new("umount").arg(&tmp_root)).await;
+    }
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    res
+}
+fn statvfs_path(path: &Path) -> Result<libc::statvfs, Status> {
+    use std::os::unix::ffi::OsStrExt;
+    let cpath =
+        std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| invalid("NUL in path"))?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: cpath is NUL terminated; stats points to writable, suitably aligned storage.
+    if unsafe { libc::statvfs(cpath.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOTCONN | libc::EIO | libc::ESTALE)
+        ) {
+            return Err(Status::unavailable(format!(
+                "DTFS mount at {} is unhealthy: {err}",
+                path.display()
+            )));
+        }
+        return Err(internal(err));
+    }
+    // SAFETY: successful statvfs initialized every field.
+    Ok(unsafe { stats.assume_init() })
+}
 fn decode_mount(s: &str) -> String {
     s.replace("\\040", " ")
         .replace("\\011", "\t")
@@ -1493,7 +2949,7 @@ impl identity_server::Identity for Driver {
         _: Request<GetPluginInfoRequest>,
     ) -> Reply<GetPluginInfoResponse> {
         Ok(Response::new(GetPluginInfoResponse {
-            name: capabilities::DRIVER_NAME.into(),
+            name: self.driver_name.clone(),
             vendor_version: env!("CARGO_PKG_VERSION").into(),
             manifest: Default::default(),
         }))
@@ -1549,6 +3005,8 @@ impl controller_server::Controller for Driver {
         }
         let params: BTreeMap<_, _> = q.parameters.into_iter().collect();
         validate_parameters(&params)?;
+        let requested_driver = params.get("driver").map(String::as_str).unwrap_or("fuse");
+        self.require_driver_enabled(requested_driver)?;
         let capacity = q
             .capacity_range
             .as_ref()
@@ -1655,7 +3113,7 @@ impl controller_server::Controller for Driver {
             None if csidata => format!("{CSIDATA_PREFIX}{}", random_id8()?),
             None => id("vol", &q.name),
         };
-        let mut path = volume_root(&vid)
+        let mut path = volume_root_for_params(&vid, &params)
             .ok_or_else(|| internal("registry carries an invalid volume handle"))?;
         if !retry {
             // Reserve the name before the backend work so a concurrent create
@@ -1726,7 +3184,16 @@ impl controller_server::Controller for Driver {
             let root_init = if csidata {
                 self.ensure_private_dir(CSIDATA_ROOT).await
             } else {
-                self.ensure_dir("/volumes").await
+                let sc_parent =
+                    shared_mount::shared_server_root_for_params(requested_driver, &params);
+                if sc_parent != "/volumes" {
+                    match self.ensure_dir("/volumes").await {
+                        Ok(()) => self.ensure_dir(&sc_parent).await,
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    self.ensure_dir("/volumes").await
+                }
             };
             if let Err(e) = root_init {
                 let mut state = self.state.lock().await;
@@ -1980,7 +3447,7 @@ impl controller_server::Controller for Driver {
         let snap_key = self.op_lock(&format!("snap:{sid}"));
         let _snap_guard = snap_key.lock().await;
         {
-            let mut state = self.state.lock().await;
+            let state = self.state.lock().await;
             if let Some(existing) = state.snapshots.get(&sid) {
                 if existing.source_id != q.source_volume_id {
                     return Err(Status::already_exists(
@@ -2359,14 +3826,57 @@ impl controller_server::Controller for Driver {
         ))
     }
 }
-#[tonic::async_trait]
-impl node_server::Node for Driver {
-    async fn node_stage_volume(
+impl Driver {
+    async fn rollback_stage_mount(
         &self,
-        request: Request<NodeStageVolumeRequest>,
-    ) -> Reply<NodeStageVolumeResponse> {
+        path: &Path,
+        driver: &str,
+        fuse_child: Option<tokio::process::Child>,
+    ) {
+        if driver == "bind" {
+            if run_bind_unmount(&SystemExec, path).await.is_err() {
+                let _ = force_unmount_dead_mount(path).await;
+            }
+        } else if driver == "kernel" {
+            if Self::command(Command::new(&self.client_binary).arg("unmount").arg(path))
+                .await
+                .is_err()
+            {
+                let _ = force_unmount_dead_mount(path).await;
+            }
+        } else {
+            if Self::command(Command::new(&self.client_binary).arg("unmount").arg(path))
+                .await
+                .is_err()
+            {
+                let _ = force_unmount_dead_mount(path).await;
+            }
+            if let Some(child) = fuse_child {
+                reap_child_bounded(
+                    child,
+                    self.degraded.clone(),
+                    format!("DTFS FUSE mount helper rollback for {}", path.display()),
+                )
+                .await;
+            }
+            if Self::mount_info(path)
+                .ok()
+                .flatten()
+                .as_deref()
+                .map(is_dtfs)
+                .unwrap_or(false)
+            {
+                let _ = force_unmount_dead_mount(path).await;
+            }
+        }
+    }
+
+    /// Stage implementation executed while the caller already holds the
+    /// `path:<normalized_staging_target_path>` lock (called by both
+    /// `node_stage_volume` and `node_publish_volume` self-heal without
+    /// re-acquiring the staging path lock).
+    async fn node_stage_volume_locked(&self, q: NodeStageVolumeRequest) -> Result<(), Status> {
         self.reject_if_degraded()?;
-        let q = request.into_inner();
         required(&q.volume_id, "volume_id")?;
         let cap = q
             .volume_capability
@@ -2375,15 +3885,11 @@ impl node_server::Node for Driver {
         let mount_group = extract_mount_group(&cap)?;
         capabilities(&[cap])?;
         let path = Self::mount_path(&q.staging_target_path)?;
+        let stage_key = path.to_string_lossy().into_owned();
         let root = q
             .volume_context
             .get("subdir")
             .ok_or_else(|| invalid("subdir missing from volume context"))?;
-        let expected_root = volume_root(&q.volume_id)
-            .ok_or_else(|| invalid("volume_id is neither vol-<sha256> nor csidata:<id8>"))?;
-        if *root != expected_root {
-            return Err(invalid("DTFS root does not match volume identity"));
-        }
         let params: BTreeMap<_, _> = q
             .volume_context
             .iter()
@@ -2391,10 +3897,18 @@ impl node_server::Node for Driver {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         validate_parameters(&params)?;
+        let expected_root = volume_root_for_params(&q.volume_id, &params)
+            .ok_or_else(|| invalid("volume_id is neither vol-<sha256> nor csidata:<id8>"))?;
+        if *root != expected_root {
+            return Err(invalid("DTFS root does not match volume identity"));
+        }
         let driver = params.get("driver").map(String::as_str).unwrap_or("fuse");
-        if csidata_id8(&q.volume_id).is_some() && !matches!(driver, "kernel" | "bind") {
+        self.require_driver_enabled(driver)?;
+        if csidata_id8(&q.volume_id).is_some()
+            && !(matches!(driver, "kernel" | "bind") || is_fuse_v2_params(&params))
+        {
             return Err(invalid(
-                "csidata volumes require driver=kernel or driver=bind",
+                "csidata volumes require driver=kernel, driver=bind, or FUSE v2 (driver=fuse with fuse_engine=v2/data_plane=embedded)",
             ));
         }
         if driver == "kernel" && !self.http_enabled {
@@ -2407,53 +3921,65 @@ impl node_server::Node for Driver {
         } else {
             None
         };
-        // H6: per-path lock; a Spot attestation or mount on one staging path
-        // no longer serializes every other Stage/Publish/Unstage.
-        let path_key = self.op_lock(&format!("path:{}", q.staging_target_path));
-        let _guard = path_key.lock().await;
         if driver == "kernel" {
             self.verify_kernel_node().await?;
         }
         if let Some(fs) = Self::mount_info(&path)? {
-            let owns = {
-                let s = self.state.lock().await;
-                s.mounts
-                    .get(&q.staging_target_path)
-                    .is_some_and(|m| m.owns_stage(&q.volume_id, root, driver, &params))
-            };
-            if !matches_driver(driver, &fs) {
-                return Err(Status::already_exists(
-                    "target mount belongs to a different or unrecorded volume",
-                ));
-            }
-            if !owns {
-                // Adopt an unrecorded dtfs mount at kubelet's own staging path
-                // for THIS volume: after a kubelet/plugin restart the mount
-                // survives while the fresh process has no record, and kubelet
-                // re-issues NodeStage (gate17 2026-11-20: AlreadyExists
-                // "different or unrecorded volume" blocked every MountDevice).
-                // The path is kubelet-unique per PV, so a dtfs mount there can
-                // only be this volume's.
-                let mut s = self.state.lock().await;
-                s.mounts.insert(
-                    q.staging_target_path.clone(),
-                    MountRecord {
-                        driver: driver.into(),
-                        parameters: params.clone(),
-                        volume_id: q.volume_id,
-                        source: root.clone(),
-                        readonly: false,
-                        kind: "stage".into(),
-                    },
+            if is_dtfs(&fs) && is_mount_dead(&path) {
+                // Dead FUSE/DTFS mount (ENOTCONN/EIO/ESTALE): lazy-unmount
+                // cleanly, clear stale state, and fall through to re-stage.
+                eprintln!(
+                    "dtfs-csi: NodeStage detected dead {fs} mount at {} for {}; lazy-unmounting and re-staging",
+                    path.display(),
+                    q.volume_id
                 );
-                self.persist(&s)?;
-            }
-            if !cap_readonly {
-                if let Some(gid) = mount_group {
-                    apply_mount_group_o1(&path, gid)?;
+                force_unmount_dead_mount(&path).await?;
+                let mut s = self.state.lock().await;
+                if s.mounts.remove(&stage_key).is_some() {
+                    self.persist(&s)?;
                 }
+            } else {
+                let owns = {
+                    let s = self.state.lock().await;
+                    s.mounts
+                        .get(&stage_key)
+                        .is_some_and(|m| m.owns_stage(&q.volume_id, root, driver, &params))
+                };
+                if !matches_driver(driver, &fs) {
+                    return Err(Status::already_exists(
+                        "target mount belongs to a different or unrecorded volume",
+                    ));
+                }
+                if !owns {
+                    // Adopt an unrecorded dtfs mount at kubelet's own staging path
+                    // for THIS volume: after a kubelet/plugin restart the mount
+                    // survives while the fresh process has no record, and kubelet
+                    // re-issues NodeStage (gate17 2026-11-20: AlreadyExists
+                    // "different or unrecorded volume" blocked every MountDevice).
+                    // The path is kubelet-unique per PV, so a dtfs mount there can
+                    // only be this volume's.
+                    let mut s = self.state.lock().await;
+                    s.mounts.insert(
+                        stage_key,
+                        MountRecord {
+                            driver: driver.into(),
+                            parameters: params.clone(),
+                            volume_id: q.volume_id,
+                            source: root.clone(),
+                            readonly: false,
+                            kind: "stage".into(),
+                            shared_mount_id: None,
+                        },
+                    );
+                    self.persist(&s)?;
+                }
+                if !cap_readonly {
+                    if let Some(gid) = mount_group {
+                        apply_mount_group_o1(&path, gid)?;
+                    }
+                }
+                return Ok(());
             }
-            return Ok(Response::new(NodeStageVolumeResponse {}));
         }
         if self
             .state
@@ -2468,8 +3994,82 @@ impl node_server::Node for Driver {
             return Err(Status::resource_exhausted("node volume limit"));
         }
         std::fs::create_dir_all(&path).map_err(internal)?;
+        let mut fuse_child: Option<tokio::process::Child> = None;
+        let mut shared_mount_id_used: Option<String> = None;
         if let Some(plan) = &bind_plan {
             run_bind_mount(&SystemExec, plan, &path, |target| Self::mount_info(target)).await?;
+        } else if self.should_use_shared_mount(driver, &params, &q.volume_id) {
+            let shared = self.ensure_shared_mount(driver, &params).await?;
+            let vol_subdir = PathBuf::from(&shared.host_mountpoint).join(&q.volume_id);
+            let root_ino_for_inval = if driver == "kernel" && shared.exclusive {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::metadata(&shared.host_mountpoint)
+                    .ok()
+                    .map(|m| m.ino())
+            } else {
+                None
+            };
+            // On an exclusive kernel shared mount, the root directory caches its
+            // snapshot (`dir_snapped=true`). Before looking up a Controller-created
+            // or cloned volume subdir for the first time, invalidate ONLY the root
+            // directory inode (`inval_ino <root_ino>`) via `/proc/dtfs-*/coherence`
+            // so newly created subdirs appear immediately while leaving every running
+            // Pod's child volume dcache, page cache, `nocaps`, and `ovl_absent` intact.
+            if let Some(root_ino) = root_ino_for_inval {
+                if let Err(err) =
+                    shared_mount::invalidate_kernel_mount_dir_ino(&shared.dev_id, root_ino, false)
+                {
+                    eprintln!(
+                        "dtfs-csi: warn: failed targeted root dir coherence invalidation for {} (dev={}): {err}",
+                        shared.mount_id, shared.dev_id
+                    );
+                }
+            }
+            let mut found_dir = false;
+            for attempt in 0..100 {
+                if let Ok(meta) = std::fs::symlink_metadata(&vol_subdir) {
+                    if meta.is_dir() && !meta.file_type().is_symlink() {
+                        found_dir = true;
+                        break;
+                    }
+                }
+                if attempt == 5 || attempt == 20 {
+                    if let Some(root_ino) = root_ino_for_inval {
+                        let _ = shared_mount::invalidate_kernel_mount_dir_ino(
+                            &shared.dev_id,
+                            root_ino,
+                            attempt == 20,
+                        );
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if !found_dir {
+                return Err(Status::failed_precondition(format!(
+                    "volume directory {} not visible under shared host mount {}",
+                    vol_subdir.display(),
+                    shared.host_mountpoint
+                )));
+            }
+            Self::command(
+                Command::new("mount")
+                    .arg("--bind")
+                    .arg(&vol_subdir)
+                    .arg(&path),
+            )
+            .await?;
+            if !Self::mount_info(&path)?
+                .as_deref()
+                .map(|fs| matches_driver(driver, fs))
+                .unwrap_or(false)
+            {
+                let _ = run_bind_unmount(&SystemExec, &path).await;
+                return Err(Status::failed_precondition(format!(
+                    "shared {driver} bind mount did not produce expected DTFS mount at {}",
+                    path.display()
+                )));
+            }
+            shared_mount_id_used = Some(shared.mount_id);
         } else {
             let mut cmd = Command::new(&self.client_binary);
             cmd.arg("mount")
@@ -2504,9 +4104,18 @@ impl node_server::Node for Driver {
                     .as_ref()
                     .ok_or_else(|| Status::failed_precondition("kernel mount config missing"))?;
                 cmd.arg("--kernel-server").arg(config.server.to_string());
+                if let Some(data_server) = config.data_server {
+                    cmd.arg("--kernel-data-server")
+                        .arg(data_server.to_string());
+                }
                 append_kernel_mount_args(&mut cmd, &contract, &params);
             } else {
-                append_fuse_transport_args(&mut cmd, &params);
+                append_fuse_transport_args(
+                    &mut cmd,
+                    &params,
+                    &q.volume_id,
+                    self.fuse_rpc_endpoint.as_deref(),
+                );
             }
             for direction in ["read", "write"] {
                 if let Some(rate) = effective_rate(&params, direction)? {
@@ -2551,35 +4160,220 @@ impl node_server::Node for Driver {
                         format!("DTFS FUSE mount helper for {}", path.display()),
                     )
                     .await;
+                    // If mount(2) raced right before SIGKILL, clean up the leaked mount.
+                    if Self::mount_info(&path)
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        .map(is_dtfs)
+                        .unwrap_or(false)
+                    {
+                        eprintln!(
+                            "dtfs-csi: cleaning up raced FUSE mount at {} after stage timeout",
+                            path.display()
+                        );
+                        let _ = force_unmount_dead_mount(&path).await;
+                    }
+                    if let Some(base) = params.get("cache_dir") {
+                        cleanup_scoped_fuse_v2_cache_dir(base, &q.volume_id);
+                    }
                     return Err(Status::deadline_exceeded(
                         "DTFS FUSE mount did not appear in mountinfo",
                     ));
                 }
-                tokio::spawn(async move {
-                    let _ = child.wait().await;
-                });
+                fuse_child = Some(child);
             }
         }
         if !cap_readonly {
             if let Some(gid) = mount_group {
-                apply_mount_group_o1(&path, gid)?;
+                if let Err(err) = apply_mount_group_o1(&path, gid) {
+                    let rollback_driver = if shared_mount_id_used.is_some() {
+                        "bind"
+                    } else {
+                        driver
+                    };
+                    self.rollback_stage_mount(&path, rollback_driver, fuse_child)
+                        .await;
+                    if let Some(mid) = &shared_mount_id_used {
+                        self.maybe_teardown_shared_mount(mid).await;
+                    } else if let Some(base) = params.get("cache_dir") {
+                        cleanup_scoped_fuse_v2_cache_dir(base, &q.volume_id);
+                    }
+                    return Err(err);
+                }
             }
         }
-        let mut state = self.state.lock().await;
-        state.mounts.insert(
-            q.staging_target_path.clone(),
-            MountRecord {
-                driver: driver.into(),
-                parameters: params.clone(),
-                volume_id: q.volume_id,
-                source: root.clone(),
-                readonly: false,
-                kind: "stage".into(),
-            },
-        );
-        self.persist(&state)?;
+        {
+            let mut state = self.state.lock().await;
+            state.mounts.insert(
+                stage_key.clone(),
+                MountRecord {
+                    driver: driver.into(),
+                    parameters: params.clone(),
+                    volume_id: q.volume_id.clone(),
+                    source: root.clone(),
+                    readonly: false,
+                    kind: "stage".into(),
+                    shared_mount_id: shared_mount_id_used.clone(),
+                },
+            );
+            if let Some(mid) = &shared_mount_id_used {
+                if let Some(shared_rec) = state.shared_mounts.get_mut(mid) {
+                    shared_rec
+                        .staged_paths
+                        .insert(stage_key.clone(), q.volume_id.clone());
+                    shared_mount::write_mount_descriptor(&self.state_file, shared_rec);
+                }
+            }
+            if let Err(err) = self.persist(&state) {
+                state.mounts.remove(&stage_key);
+                if let Some(mid) = &shared_mount_id_used {
+                    if let Some(shared_rec) = state.shared_mounts.get_mut(mid) {
+                        shared_rec.staged_paths.remove(&stage_key);
+                    }
+                }
+                drop(state);
+                let rollback_driver = if shared_mount_id_used.is_some() {
+                    "bind"
+                } else {
+                    driver
+                };
+                self.rollback_stage_mount(&path, rollback_driver, fuse_child)
+                    .await;
+                if let Some(mid) = &shared_mount_id_used {
+                    self.maybe_teardown_shared_mount(mid).await;
+                } else if let Some(base) = params.get("cache_dir") {
+                    cleanup_scoped_fuse_v2_cache_dir(base, &q.volume_id);
+                }
+                return Err(err);
+            }
+        }
+        if let Some(mut child) = fuse_child {
+            let mount_label = path.display().to_string();
+            let vol_label = q.volume_id;
+            tokio::spawn(async move {
+                match child.wait().await {
+                    Ok(status) if !status.success() => {
+                        eprintln!(
+                            "dtfs-csi: FUSE mount daemon for volume {vol_label} at {mount_label} exited unexpectedly: {status}"
+                        );
+                    }
+                    Ok(status) => {
+                        eprintln!(
+                            "dtfs-csi: FUSE mount daemon for volume {vol_label} at {mount_label} exited ({status})"
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "dtfs-csi: failed waiting on FUSE mount daemon for volume {vol_label} at {mount_label}: {err}"
+                        );
+                    }
+                }
+            });
+        }
+        Ok(())
+    }
+
+    async fn node_get_volume_stats_with<F, S>(
+        &self,
+        q: &NodeGetVolumeStatsRequest,
+        mount_probe: F,
+        statvfs_probe: S,
+    ) -> Result<NodeGetVolumeStatsResponse, Status>
+    where
+        F: Fn(&Path) -> Result<Option<String>, Status>,
+        S: Fn(&Path) -> Result<libc::statvfs, Status>,
+    {
+        required(&q.volume_id, "volume_id")?;
+        // An omitted path is INVALID_ARGUMENT before any lookup (csi-test v5
+        // "should fail when no volume path is provided").
+        if q.volume_path.is_empty() {
+            return Err(invalid("volume_path is required"));
+        }
+        // csi-test v5.6.0 sends a relative path with a nonexistent volume and
+        // expects NOT_FOUND for both stats specs; resolve the mount path before
+        // returning invalid so an unresolvable path reports NOT_FOUND.
+        let path = match Self::mount_path(&q.volume_path) {
+            Ok(path) => path,
+            Err(_) => return Err(Status::not_found("DTFS mount not found")),
+        };
+        let path_key = path.to_string_lossy().into_owned();
+        let (known_in_state, mount_record) = {
+            let state = self.state.lock().await;
+            let known = state.volumes.contains_key(&q.volume_id)
+                || state.mounts.values().any(|m| m.volume_id == q.volume_id);
+            let record = state.mounts.get(&path_key).cloned();
+            (known, record)
+        };
+        let is_live_dtfs = mount_probe(&path)?
+            .as_deref()
+            .map(is_dtfs)
+            .unwrap_or(false);
+        if !is_live_dtfs {
+            return Err(Status::not_found(if known_in_state {
+                "DTFS mount not found"
+            } else {
+                "volume"
+            }));
+        }
+        // On split Controller+Node K8s clusters, `state.volumes` is empty on
+        // the Node DaemonSet. Authorize via `state.mounts` when present, or
+        // allow a live `dtfs`/`fuse.dtfs` mount with a valid DTFS volume_id
+        // handle after a node plugin restart.
+        if let Some(record) = mount_record {
+            if record.volume_id != q.volume_id {
+                return Err(Status::failed_precondition(
+                    "volume stats path is not owned by this volume",
+                ));
+            }
+        } else if !known_in_state && volume_root(&q.volume_id).is_none() {
+            return Err(Status::not_found("volume"));
+        }
+        let s = statvfs_probe(&path)?;
+        Ok(NodeGetVolumeStatsResponse {
+            usage: statvfs_volume_usage(&s),
+            volume_condition: None,
+        })
+    }
+}
+
+#[tonic::async_trait]
+impl node_server::Node for Driver {
+    async fn node_stage_volume(
+        &self,
+        request: Request<NodeStageVolumeRequest>,
+    ) -> Reply<NodeStageVolumeResponse> {
+        self.reject_if_degraded()?;
+        let q = request.into_inner();
+        required(&q.volume_id, "volume_id")?;
+        let driver = q
+            .volume_context
+            .get("driver")
+            .map(String::as_str)
+            .unwrap_or("fuse");
+        if driver == "fuse"
+            && !self.is_driver_locally_enabled("fuse")
+            && self.fuse_delegate_socket.is_some()
+        {
+            let mut client = self.fuse_delegate_client().await?;
+            return client.node_stage_volume(Request::new(q)).await;
+        }
+        let cap = q
+            .volume_capability
+            .clone()
+            .ok_or_else(|| invalid("volume_capability"))?;
+        let _ = extract_mount_group(&cap)?;
+        capabilities(&[cap])?;
+        let path = Self::mount_path(&q.staging_target_path)?;
+        let stage_key = path.to_string_lossy().into_owned();
+        // H6: per-path lock on the normalized staging path; a Spot attestation
+        // or mount on one staging path no longer serializes every other volume.
+        let path_key = self.op_lock(&format!("path:{stage_key}"));
+        let _guard = path_key.lock().await;
+        self.node_stage_volume_locked(q).await?;
         Ok(Response::new(NodeStageVolumeResponse {}))
     }
+
     async fn node_unstage_volume(
         &self,
         request: Request<NodeUnstageVolumeRequest>,
@@ -2588,50 +4382,93 @@ impl node_server::Node for Driver {
         let q = request.into_inner();
         required(&q.volume_id, "volume_id")?;
         let path = Self::mount_path(&q.staging_target_path)?;
+        let stage_key = path.to_string_lossy().into_owned();
+        if !self.is_driver_locally_enabled("fuse") && self.fuse_delegate_socket.is_some() {
+            let live_fs = Self::mount_info(&path)?;
+            let owned_locally = {
+                let state = self.state.lock().await;
+                state.mounts.contains_key(&stage_key)
+            };
+            if live_fs.as_deref() == Some("fuse.dtfs") || (!owned_locally && live_fs.is_none()) {
+                let mut client = self.fuse_delegate_client().await?;
+                return client.node_unstage_volume(Request::new(q)).await;
+            }
+        }
         // H6: per-path lock; the registry mutex only covers memory checks and
         // is never held across the unmount subprocess.
-        let path_key = self.op_lock(&format!("path:{}", q.staging_target_path));
+        let path_key = self.op_lock(&format!("path:{stage_key}"));
         let _guard = path_key.lock().await;
         {
             let state = self.state.lock().await;
             if state
                 .mounts
                 .values()
-                .any(|m| m.kind == "publish" && m.source == q.staging_target_path)
+                .any(|m| m.kind == "publish" && m.source == stage_key)
             {
                 return Err(Status::failed_precondition(
                     "volume still has published bind mounts",
                 ));
             }
         }
+        let record = {
+            let state = self.state.lock().await;
+            state.mounts.get(&stage_key).cloned()
+        };
         if let Some(fs) = Self::mount_info(&path)? {
-            let record = {
-                let state = self.state.lock().await;
-                state.mounts.get(&q.staging_target_path).cloned()
-            };
-            let owns = record
-                .as_ref()
-                .map(|m| {
-                    m.volume_id == q.volume_id
-                        && m.kind == "stage"
-                        && matches_driver(&m.driver, &fs)
-                })
-                .unwrap_or(false);
-            if !is_dtfs(&fs) || !owns {
+            if !is_dtfs(&fs) {
                 return Err(Status::failed_precondition(
-                    "refusing to unmount foreign or unrecorded filesystem",
+                    "refusing to unmount foreign filesystem",
                 ));
             }
-            let bind = record.is_some_and(|record| record.driver == "bind");
-            if bind {
-                run_bind_unmount(&SystemExec, &path).await?;
+            if let Some(ref m) = record {
+                let owns = m.volume_id == q.volume_id
+                    && m.kind == "stage"
+                    && matches_driver(&m.driver, &fs);
+                if !owns {
+                    return Err(Status::failed_precondition(
+                        "refusing to unmount foreign or unrecorded filesystem",
+                    ));
+                }
             } else {
-                Self::command(Command::new(&self.client_binary).arg("unmount").arg(&path)).await?;
+                // Plugin restart recovery: state.mounts lost the stage record,
+                // while kubelet's staging mount (live or ENOTCONN dead) still
+                // exists. Never touch protected administrator bind bases.
+                if self.is_protected_bind_base(&stage_key) {
+                    return Err(Status::failed_precondition(
+                        "refusing to unmount protected host bind base",
+                    ));
+                }
+                eprintln!(
+                    "dtfs-csi: adopting unrecorded {fs} stage mount at {} for NodeUnstage of {}",
+                    path.display(),
+                    q.volume_id
+                );
             }
+            let is_bind = record
+                .as_ref()
+                .is_some_and(|r| r.driver == "bind" || r.shared_mount_id.is_some());
+            self.unmount_staged_path(&path, &fs, is_bind).await?;
         }
-        let mut state = self.state.lock().await;
-        state.mounts.remove(&q.staging_target_path);
-        self.persist(&state)?;
+        let shared_to_check = record.as_ref().and_then(|r| r.shared_mount_id.clone());
+        {
+            let mut state = self.state.lock().await;
+            state.mounts.remove(&stage_key);
+            if let Some(mid) = &shared_to_check {
+                if let Some(shared_rec) = state.shared_mounts.get_mut(mid) {
+                    shared_rec.staged_paths.remove(&stage_key);
+                    shared_mount::write_mount_descriptor(&self.state_file, shared_rec);
+                }
+            }
+            self.persist(&state)?;
+        }
+        if let Some(mid) = &shared_to_check {
+            self.maybe_teardown_shared_mount(mid).await;
+        } else if let Some(base) = record
+            .as_ref()
+            .and_then(|r| r.parameters.get("cache_dir"))
+        {
+            cleanup_scoped_fuse_v2_cache_dir(base, &q.volume_id);
+        }
         Ok(Response::new(NodeUnstageVolumeResponse {}))
     }
 
@@ -2642,6 +4479,22 @@ impl node_server::Node for Driver {
         self.reject_if_degraded()?;
         let mut q = request.into_inner();
         required(&q.volume_id, "volume_id")?;
+        if !self.is_driver_locally_enabled("fuse") && self.fuse_delegate_socket.is_some() {
+            let req_driver = q
+                .volume_context
+                .get("driver")
+                .map(String::as_str)
+                .unwrap_or("fuse");
+            let stage_is_fuse = Self::mount_path(&q.staging_target_path)
+                .ok()
+                .and_then(|p| Self::mount_info(&p).ok().flatten())
+                .as_deref()
+                == Some("fuse.dtfs");
+            if stage_is_fuse || req_driver == "fuse" {
+                let mut client = self.fuse_delegate_client().await?;
+                return client.node_publish_volume(Request::new(q)).await;
+            }
+        }
         // clone, not take(): the self-heal below re-uses the capability in a
         // synthesized NodeStage request (gate15 2026-11-20: take() left the
         // field None and every self-heal failed with 'volume_capability').
@@ -2656,50 +4509,130 @@ impl node_server::Node for Driver {
         capabilities(&[cap])?;
         let stage = Self::mount_path(&q.staging_target_path)?;
         let target = Self::mount_path(&q.target_path)?;
-        // H6: per-target-path lock; the bind/remount subprocesses run with no
-        // registry lock held, so unrelated RPCs proceed in parallel.
-        let path_key = self.op_lock(&format!("path:{}", q.target_path));
-        let _guard = path_key.lock().await;
+        let stage_key = stage.to_string_lossy().into_owned();
+        let target_key = target.to_string_lossy().into_owned();
+        // Acquire both `path:<stage>` and `path:<target>` in deterministic
+        // sorted order (deduped when equal) so concurrent NodeUnstage cannot
+        // unmount `stage` before `mount --bind` and same-path calls cannot
+        // self-deadlock.
+        let _locks = self.acquire_two_path_locks(&stage_key, &target_key).await;
+
+        // Detect and clear dead (ENOTCONN/EIO/ESTALE) DTFS stage/target mounts
+        // before publishing so CI pods never inherit a disconnected FUSE mount.
+        if let Some(entry) = Self::mount_entry(&stage)? {
+            if is_dtfs(&entry.fstype) && is_mount_dead(&stage) {
+                eprintln!(
+                    "dtfs-csi: NodePublish detected dead {} stage mount at {} for {}; lazy-unmounting to self-heal",
+                    entry.fstype,
+                    stage.display(),
+                    q.volume_id
+                );
+                if Self::mount_info(&target)?
+                    .as_deref()
+                    .map(is_dtfs)
+                    .unwrap_or(false)
+                    && is_mount_dead(&target)
+                {
+                    let _ = force_unmount_dead_mount(&target).await;
+                }
+                force_unmount_dead_mount(&stage).await?;
+                let mut state = self.state.lock().await;
+                state.mounts.remove(&stage_key);
+                state.mounts.remove(&target_key);
+                self.persist(&state)?;
+            }
+        }
         if !Self::mount_info(&stage)?
             .as_deref()
             .map(is_dtfs)
             .unwrap_or(false)
         {
-            // Self-heal after a plugin restart (gate13 2026-11-20): deleting
-            // the plugin Pod tears down the mounts its namespace created,
-            // while kubelet still believes the volume is staged and issues
-            // only NodePublish. Re-stage from the publish request's own
-            // volume context instead of failing with "volume is not staged".
+            // Self-heal after a plugin restart or dead-mount cleanup: re-stage
+            // in-place while already holding the staging path lock.
             let stage_req = NodeStageVolumeRequest {
                 volume_id: q.volume_id.clone(),
-                staging_target_path: q.staging_target_path.clone(),
+                staging_target_path: stage_key.clone(),
                 volume_capability: q.volume_capability.clone(),
                 volume_context: q.volume_context.clone(),
                 ..Default::default()
             };
-            self.node_stage_volume(Request::new(stage_req)).await?;
+            self.node_stage_volume_locked(stage_req).await?;
             if !Self::mount_info(&stage)?
                 .as_deref()
                 .map(is_dtfs)
                 .unwrap_or(false)
+                || (!is_mount_healthy(&stage) && is_mount_dead(&stage))
             {
                 return Err(Status::failed_precondition("volume is not staged"));
             }
         }
+        let stage_entry = Self::mount_entry(&stage)?
+            .filter(|e| is_dtfs(&e.fstype))
+            .ok_or_else(|| Status::failed_precondition("volume is not staged"))?;
         let stage_record = {
-            let state = self.state.lock().await;
-            state
-                .mounts
-                .get(&q.staging_target_path)
-                .cloned()
-                .ok_or_else(|| Status::failed_precondition("staging record missing"))?
+            let existing = {
+                let state = self.state.lock().await;
+                state.mounts.get(&stage_key).cloned()
+            };
+            match existing {
+                Some(rec) => rec,
+                None => {
+                    // CSI plugin restart adoption: stage mount survived while
+                    // state.mounts was lost. Reconstruct and persist the stage
+                    // record instead of failing with "staging record missing".
+                    let params: BTreeMap<_, _> = q
+                        .volume_context
+                        .iter()
+                        .filter(|(k, _)| k.as_str() != "subdir")
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    if !params.is_empty() {
+                        validate_parameters(&params)?;
+                    }
+                    let driver = params
+                        .get("driver")
+                        .map(String::as_str)
+                        .unwrap_or(if stage_entry.fstype == "fuse.dtfs" {
+                            "fuse"
+                        } else {
+                            "kernel"
+                        });
+                    if !matches_driver(driver, &stage_entry.fstype) {
+                        return Err(Status::failed_precondition(
+                            "staging record does not match volume or filesystem driver",
+                        ));
+                    }
+                    let source = q
+                        .volume_context
+                        .get("subdir")
+                        .cloned()
+                        .or_else(|| volume_root(&q.volume_id))
+                        .unwrap_or_default();
+                    let adopted = MountRecord {
+                        driver: driver.to_owned(),
+                        parameters: params,
+                        volume_id: q.volume_id.clone(),
+                        source,
+                        readonly: false,
+                        kind: "stage".into(),
+                        shared_mount_id: None,
+                    };
+                    eprintln!(
+                        "dtfs-csi: adopting unrecorded {} stage mount at {} during NodePublish of {}",
+                        stage_entry.fstype,
+                        stage.display(),
+                        q.volume_id
+                    );
+                    let mut state = self.state.lock().await;
+                    state.mounts.insert(stage_key.clone(), adopted.clone());
+                    self.persist(&state)?;
+                    adopted
+                }
+            }
         };
         if stage_record.volume_id != q.volume_id
             || stage_record.kind != "stage"
-            || !Self::mount_info(&stage)?
-                .as_deref()
-                .map(|fs| matches_driver(&stage_record.driver, fs))
-                .unwrap_or(false)
+            || !matches_driver(&stage_record.driver, &stage_entry.fstype)
         {
             return Err(Status::failed_precondition(
                 "staging record does not match volume or filesystem driver",
@@ -2708,33 +4641,85 @@ impl node_server::Node for Driver {
         if stage_record.driver == "kernel" {
             self.verify_kernel_node().await?;
         }
-        if let Some(fs) = Self::mount_info(&target)? {
-            let record = {
-                let state = self.state.lock().await;
-                state.mounts.get(&q.target_path).cloned()
-            };
-            let owns = record
-                .as_ref()
-                .map(|m| {
-                    m.volume_id == q.volume_id
-                        && m.source == q.staging_target_path
+        if let Some(target_entry) = Self::mount_entry(&target)? {
+            if is_dtfs(&target_entry.fstype) && is_mount_dead(&target) {
+                eprintln!(
+                    "dtfs-csi: NodePublish detected dead {} target mount at {} for {}; lazy-unmounting and re-binding",
+                    target_entry.fstype,
+                    target.display(),
+                    q.volume_id
+                );
+                force_unmount_dead_mount(&target).await?;
+                let mut state = self.state.lock().await;
+                if state.mounts.remove(&target_key).is_some() {
+                    self.persist(&state)?;
+                }
+            } else {
+                let record = {
+                    let state = self.state.lock().await;
+                    state.mounts.get(&target_key).cloned()
+                };
+                if !is_dtfs(&target_entry.fstype) {
+                    return Err(Status::already_exists(
+                        "different volume or readonly mode at publish path",
+                    ));
+                }
+                if let Some(m) = record {
+                    let owns = m.volume_id == q.volume_id
+                        && m.source == stage_key
                         && m.readonly == q.readonly
                         && m.kind == "publish"
                         && m.driver == stage_record.driver
-                        && matches_driver(&m.driver, &fs)
-                })
-                .unwrap_or(false);
-            if !is_dtfs(&fs) || !owns {
-                return Err(Status::already_exists(
-                    "different volume or readonly mode at publish path",
-                ));
-            }
-            if !q.readonly {
-                if let Some(gid) = mount_group {
-                    apply_mount_group_o1(&target, gid)?;
+                        && matches_driver(&m.driver, &target_entry.fstype);
+                    if !owns {
+                        return Err(Status::already_exists(
+                            "different volume or readonly mode at publish path",
+                        ));
+                    }
+                } else {
+                    // Plugin restart adoption: if `target` is already a bind
+                    // mount of the exact same staged DTFS superblock+root, adopt
+                    // it idempotently instead of returning AlreadyExists.
+                    let same_mount = target_entry.dev_id == stage_entry.dev_id
+                        && target_entry.fs_root == stage_entry.fs_root
+                        && matches_driver(&stage_record.driver, &target_entry.fstype);
+                    if !same_mount || (!q.readonly && target_entry.readonly) {
+                        return Err(Status::already_exists(
+                            "different volume or readonly mode at publish path",
+                        ));
+                    }
+                    if q.readonly && !target_entry.readonly {
+                        Self::command(Command::new("umount").arg(&target)).await?;
+                        bind_mount_readonly(&stage, &target).await?;
+                    }
+                    eprintln!(
+                        "dtfs-csi: adopting unrecorded {} publish bind mount at {} for {}",
+                        target_entry.fstype,
+                        target.display(),
+                        q.volume_id
+                    );
+                    let mut state = self.state.lock().await;
+                    state.mounts.insert(
+                        target_key.clone(),
+                        MountRecord {
+                            driver: stage_record.driver.clone(),
+                            parameters: stage_record.parameters.clone(),
+                            volume_id: q.volume_id.clone(),
+                            source: stage_key.clone(),
+                            readonly: q.readonly,
+                            kind: "publish".into(),
+                            shared_mount_id: None,
+                        },
+                    );
+                    self.persist(&state)?;
                 }
+                if !q.readonly {
+                    if let Some(gid) = mount_group {
+                        apply_mount_group_o1(&target, gid)?;
+                    }
+                }
+                return Ok(Response::new(NodePublishVolumeResponse {}));
             }
-            return Ok(Response::new(NodePublishVolumeResponse {}));
         }
         {
             let state = self.state.lock().await;
@@ -2743,37 +4728,36 @@ impl node_server::Node for Driver {
             }
         }
         std::fs::create_dir_all(&target).map_err(internal)?;
-        Self::command(Command::new("mount").arg("--bind").arg(&stage).arg(&target)).await?;
         if q.readonly {
-            if let Err(e) = Self::command(
-                Command::new("mount")
-                    .args(["-o", "remount,bind,ro"])
-                    .arg(&target),
-            )
-            .await
-            {
-                let _ = Self::command(Command::new("umount").arg(&target)).await;
-                return Err(e);
-            }
-        } else if let Some(gid) = mount_group {
-            if let Err(e) = apply_mount_group_o1(&target, gid) {
-                let _ = Self::command(Command::new("umount").arg(&target)).await;
-                return Err(e);
+            bind_mount_readonly(&stage, &target).await?;
+        } else {
+            Self::command(Command::new("mount").arg("--bind").arg(&stage).arg(&target)).await?;
+            if let Some(gid) = mount_group {
+                if let Err(e) = apply_mount_group_o1(&target, gid) {
+                    let _ = Self::command(Command::new("umount").arg(&target)).await;
+                    return Err(e);
+                }
             }
         }
         let mut state = self.state.lock().await;
         state.mounts.insert(
-            q.target_path.clone(),
+            target_key.clone(),
             MountRecord {
                 driver: stage_record.driver,
                 parameters: stage_record.parameters,
                 volume_id: q.volume_id,
-                source: q.staging_target_path,
+                source: stage_key,
                 readonly: q.readonly,
                 kind: "publish".into(),
+                shared_mount_id: None,
             },
         );
-        self.persist(&state)?;
+        if let Err(e) = self.persist(&state) {
+            state.mounts.remove(&target_key);
+            drop(state);
+            let _ = Self::command(Command::new("umount").arg(&target)).await;
+            return Err(e);
+        }
         Ok(Response::new(NodePublishVolumeResponse {}))
     }
 
@@ -2785,43 +4769,68 @@ impl node_server::Node for Driver {
         let q = request.into_inner();
         required(&q.volume_id, "volume_id")?;
         let path = Self::mount_path(&q.target_path)?;
+        let target_key = path.to_string_lossy().into_owned();
+        if !self.is_driver_locally_enabled("fuse") && self.fuse_delegate_socket.is_some() {
+            let live_fs = Self::mount_info(&path)?;
+            let owned_locally = {
+                let state = self.state.lock().await;
+                state.mounts.contains_key(&target_key)
+            };
+            if live_fs.as_deref() == Some("fuse.dtfs") || (!owned_locally && live_fs.is_none()) {
+                let mut client = self.fuse_delegate_client().await?;
+                return client.node_unpublish_volume(Request::new(q)).await;
+            }
+        }
         // H6: per-path lock; unmount runs without the registry mutex.
-        let path_key = self.op_lock(&format!("path:{}", q.target_path));
+        let path_key = self.op_lock(&format!("path:{target_key}"));
         let _guard = path_key.lock().await;
         if let Some(fs) = Self::mount_info(&path)? {
-            let record = {
-                let state = self.state.lock().await;
-                state.mounts.get(&q.target_path).cloned()
-            };
-            let owns = record
-                .as_ref()
-                .map(|m| {
-                    m.volume_id == q.volume_id
-                        && m.kind == "publish"
-                        && matches_driver(&m.driver, &fs)
-                })
-                .unwrap_or(false);
-            if !is_dtfs(&fs) || !owns {
+            if !is_dtfs(&fs) {
                 return Err(Status::failed_precondition(
-                    "refusing to unmount foreign or unrecorded filesystem",
+                    "refusing to unmount foreign filesystem",
                 ));
             }
-            Self::command(Command::new("umount").arg(&path)).await?;
+            let record = {
+                let state = self.state.lock().await;
+                state.mounts.get(&target_key).cloned()
+            };
+            if let Some(ref m) = record {
+                let owns = m.volume_id == q.volume_id
+                    && m.kind == "publish"
+                    && matches_driver(&m.driver, &fs);
+                if !owns {
+                    return Err(Status::failed_precondition(
+                        "refusing to unmount foreign or unrecorded filesystem",
+                    ));
+                }
+            } else {
+                // Plugin restart recovery: state.mounts lost the publish record,
+                // while kubelet's bind mount (live or ENOTCONN dead) still exists.
+                if self.is_protected_bind_base(&target_key) {
+                    return Err(Status::failed_precondition(
+                        "refusing to unmount protected host bind base",
+                    ));
+                }
+                eprintln!(
+                    "dtfs-csi: adopting unrecorded {fs} publish mount at {} for NodeUnpublish of {}",
+                    path.display(),
+                    q.volume_id
+                );
+            }
+            Self::unmount_published_path(&path).await?;
         }
         let mut state = self.state.lock().await;
-        state.mounts.remove(&q.target_path);
+        state.mounts.remove(&target_key);
         self.persist(&state)?;
         drop(state);
         // csi-sanity v5 "should remove target path": once unpublished, the
         // target directory must be gone (the CO re-creates it on the next
         // publish). rmdir only — never recursively delete a path that still
         // holds data; a non-empty or absent directory is left as-is.
-        if let Ok(path) = Self::mount_path(&q.target_path) {
-            match std::fs::remove_dir(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => {}
-            }
+        match std::fs::remove_dir(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {}
         }
         Ok(Response::new(NodeUnpublishVolumeResponse {}))
     }
@@ -2831,63 +4840,18 @@ impl node_server::Node for Driver {
         request: Request<NodeGetVolumeStatsRequest>,
     ) -> Reply<NodeGetVolumeStatsResponse> {
         let q = request.into_inner();
-        required(&q.volume_id, "volume_id")?;
-        // An omitted path is INVALID_ARGUMENT before any lookup (csi-test v5
-        // "should fail when no volume path is provided").
-        if q.volume_path.is_empty() {
-            return Err(invalid("volume_path is required"));
+        if !self.is_driver_locally_enabled("fuse") && self.fuse_delegate_socket.is_some() {
+            if let Ok(path) = Self::mount_path(&q.volume_path) {
+                if Self::mount_info(&path)?.as_deref() == Some("fuse.dtfs") {
+                    let mut client = self.fuse_delegate_client().await?;
+                    return client.node_get_volume_stats(Request::new(q)).await;
+                }
+            }
         }
-        // csi-test v5.6.0 sends a relative path with a nonexistent volume and
-        // expects NOT_FOUND for both stats specs; resolve the volume and the
-        // mount before validating the path shape so an unknown volume or an
-        // unresolvable path is reported as not-found rather than invalid.
-        if !self
-            .state
-            .lock()
-            .await
-            .volumes
-            .contains_key(&q.volume_id)
-        {
-            return Err(Status::not_found("volume"));
-        }
-        let path = match Self::mount_path(&q.volume_path) {
-            Ok(path) => path,
-            Err(_) => return Err(Status::not_found("DTFS mount not found")),
-        };
-        if !Self::mount_info(&path)?
-            .as_deref()
-            .map(is_dtfs)
-            .unwrap_or(false)
-        {
-            return Err(Status::not_found("DTFS mount not found"));
-        }
-        if !self
-            .state
-            .lock()
-            .await
-            .mounts
-            .get(&q.volume_path)
-            .map(|mount| mount.volume_id == q.volume_id)
-            .unwrap_or(false)
-        {
-            return Err(Status::failed_precondition(
-                "volume stats path is not owned by this volume",
-            ));
-        }
-        use std::os::unix::ffi::OsStrExt;
-        let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| invalid("NUL in path"))?;
-        let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-        // SAFETY: cpath is NUL terminated; stats points to writable, suitably aligned storage.
-        if unsafe { libc::statvfs(cpath.as_ptr(), stats.as_mut_ptr()) } != 0 {
-            return Err(internal(std::io::Error::last_os_error()));
-        }
-        // SAFETY: successful statvfs initialized every field.
-        let s = unsafe { stats.assume_init() };
-        Ok(Response::new(NodeGetVolumeStatsResponse {
-            usage: statvfs_volume_usage(&s),
-            volume_condition: None,
-        }))
+        let resp = self
+            .node_get_volume_stats_with(&q, Self::mount_info, statvfs_path)
+            .await?;
+        Ok(Response::new(resp))
     }
     async fn node_expand_volume(
         &self,
@@ -3041,20 +5005,28 @@ mod tests {
     fn fuse_transport_mount_argv_preserves_defaults_and_exact_options() {
         let mut cmd = Command::new("dtfs");
         cmd.arg("mount");
-        append_fuse_transport_args(&mut cmd, &BTreeMap::new());
-        assert!(cmd.as_std().get_args().eq(["mount"]));
+        append_fuse_transport_args(&mut cmd, &BTreeMap::new(), "vol-test", None);
+        assert!(cmd
+            .as_std()
+            .get_args()
+            .eq(["mount", "--allow-other", "true"]));
 
+        let mut cmd2 = Command::new("dtfs");
+        cmd2.arg("mount");
         let params = BTreeMap::from([
             ("data_transport".into(), "raw-rw-batch-http".into()),
             ("max_inflight".into(), "64".into()),
+            ("allow_other".into(), "false".into()),
         ]);
-        append_fuse_transport_args(&mut cmd, &params);
-        assert!(cmd.as_std().get_args().eq([
+        append_fuse_transport_args(&mut cmd2, &params, "vol-test", None);
+        assert!(cmd2.as_std().get_args().eq([
             "mount",
             "--data-transport",
             "raw-rw-batch-http",
             "--max-inflight",
             "64",
+            "--allow-other",
+            "false",
         ]));
     }
     // ---- A01 mount-contract parameter plumbing (QA-001 A01) --------------
@@ -3259,6 +5231,7 @@ mod tests {
             source: "/volumes/vol-x".into(),
             readonly: false,
             kind: "stage".into(),
+            shared_mount_id: None,
         };
         assert!(stage.owns_stage("vol-x", "/volumes/vol-x", "fuse", &params));
         assert!(!stage.owns_stage("vol-x", "/volumes/vol-x", "fuse", &BTreeMap::new()));
@@ -3295,12 +5268,13 @@ mod tests {
         assert!(matches_driver("kernel", "dtfs"));
         assert!(matches_driver("fuse", "fuse.dtfs"));
         assert!(matches_driver("bind", "dtfs"));
-        assert!(!matches_driver("bind", "fuse.dtfs"));
+        assert!(matches_driver("bind", "fuse.dtfs"));
         for (driver, fs) in [
             ("kernel", "fuse.dtfs"),
             ("fuse", "dtfs"),
             ("fuse", "fuse.dtfs-fake"),
             ("kernel", "ext4"),
+            ("bind", "ext4"),
         ] {
             assert!(!matches_driver(driver, fs));
         }
@@ -4024,6 +5998,7 @@ mod tests {
             source: "/.csidata/Kf7QaZ2m".into(),
             readonly: false,
             kind: "stage".into(),
+            shared_mount_id: None,
         };
         assert!(stage.owns_stage("csidata:Kf7QaZ2m", "/.csidata/Kf7QaZ2m", "kernel", &params));
         for (key, value) in [
@@ -4266,7 +6241,7 @@ mod tests {
         let first = driver.op_lock("vol:x");
         let guard = first.lock().await;
         let other = driver.op_lock("vol:y");
-        tokio::time::timeout(Duration::from_millis(100), other.lock())
+        let _ = tokio::time::timeout(Duration::from_millis(100), other.lock())
             .await
             .expect("different keys must not serialize");
         let same = driver.op_lock("vol:x");
@@ -4277,7 +6252,7 @@ mod tests {
             "the same key must serialize"
         );
         drop(guard);
-        tokio::time::timeout(Duration::from_millis(100), same.lock())
+        let _ = tokio::time::timeout(Duration::from_millis(100), same.lock())
             .await
             .expect("the same key frees after the holder drops");
     }
@@ -4910,6 +6885,874 @@ mod tests {
             apply_mount_group_o1(&link, gid).unwrap_err().code(),
             tonic::Code::FailedPrecondition
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fuse_v2_storageclass_parameters_validate_and_forward_cleanly() {
+        // Default / omitted FUSE parameters enable --allow-other true by default.
+        let mut default_cmd = Command::new("dtfs");
+        default_cmd.arg("mount");
+        append_fuse_transport_args(&mut default_cmd, &BTreeMap::new(), "vol-default", None);
+        assert!(default_cmd
+            .as_std()
+            .get_args()
+            .eq(["mount", "--allow-other", "true"]));
+
+        // Full FUSE v2 clientd StorageClass parameters validate and forward accurately,
+        // scoping cache_dir per-volume and omitting static metrics_listen ports.
+        let vol_id = format!("vol-{}", "a".repeat(64));
+        let expected_cache_dir = scoped_fuse_v2_cache_dir("/var/lib/dtfs/fuse-cache", &vol_id);
+        let clientd_params = BTreeMap::from([
+            ("driver".into(), "fuse".into()),
+            ("fuse_engine".into(), "v2".into()),
+            ("data_plane".into(), "clientd".into()),
+            ("clientd_addr".into(), "127.0.0.1:7945".into()),
+            ("rpc_endpoint".into(), "http://192.0.2.10:7941".into()),
+            ("cache_dir".into(), "/var/lib/dtfs/fuse-cache".into()),
+            ("allow_other".into(), "true".into()),
+            ("allow_weakened_fsync".into(), "true".into()),
+            ("fuse_passthrough".into(), "auto".into()),
+            ("fuse_io_uring".into(), "on".into()),
+            ("fuse_splice".into(), "off".into()),
+            ("metrics_listen".into(), "127.0.0.1:9190".into()),
+            ("exclusive".into(), "true".into()),
+        ]);
+        assert!(validate_parameters(&clientd_params).is_ok());
+
+        let mut cmd = Command::new("dtfs");
+        cmd.arg("mount");
+        append_fuse_transport_args(&mut cmd, &clientd_params, &vol_id, None);
+        assert!(cmd.as_std().get_args().eq([
+            "mount",
+            "--fuse-engine",
+            "v2",
+            "--data-plane",
+            "clientd",
+            "--clientd-addr",
+            "127.0.0.1:7945",
+            "--rpc-endpoint",
+            "http://192.0.2.10:7941",
+            "--cache-dir",
+            expected_cache_dir.as_str(),
+            "--allow-other",
+            "true",
+            "--allow-weakened-fsync",
+            "true",
+            "--fuse-passthrough",
+            "auto",
+            "--fuse-io-uring",
+            "on",
+            "--fuse-splice",
+            "off",
+        ]));
+
+        // Embedded v2 with bare host:port rpc_endpoint and exclusive=true (no isolated-writeback needed).
+        let embedded_params = BTreeMap::from([
+            ("fuse_engine".into(), "v2".into()),
+            ("data_plane".into(), "embedded".into()),
+            ("rpc_endpoint".into(), "192.0.2.10:7941".into()),
+            ("cache_dir".into(), "/data/dtfs-cache".into()),
+            ("exclusive".into(), "true".into()),
+        ]);
+        assert!(validate_parameters(&embedded_params).is_ok());
+        let c = MountContract::parse(&embedded_params).unwrap();
+        assert_eq!(c.exclusive_value("fuse"), Some("true"));
+
+        // Legacy FUSE still allows shared rpc_endpoint / allow_other / allow_weakened_fsync.
+        let legacy_shared = BTreeMap::from([
+            ("fuse_engine".into(), "legacy".into()),
+            ("rpc_endpoint".into(), "127.0.0.1:7921".into()),
+            ("allow_other".into(), "false".into()),
+            ("allow_weakened_fsync".into(), "false".into()),
+        ]);
+        assert!(validate_parameters(&legacy_shared).is_ok());
+    }
+
+    #[test]
+    fn fuse_v2_storageclass_parameters_fail_closed_on_invalid_values_and_wrong_drivers() {
+        for (key, val) in [
+            ("fuse_engine", "v3"),
+            ("fuse_engine", ""),
+            ("data_plane", "direct"),
+            ("clientd_addr", "not-a-socket"),
+            ("clientd_addr", "localhost:7945"),
+            ("rpc_endpoint", ""),
+            ("rpc_endpoint", "http://"),
+            ("rpc_endpoint", "ftp://127.0.0.1:7941"),
+            ("rpc_endpoint", "127.0.0.1 7941"),
+            ("cache_dir", "relative/cache"),
+            ("cache_dir", "/"),
+            ("cache_dir", "/var/lib/dtfs/"),
+            ("cache_dir", "/var/../tmp/cache"),
+            ("allow_other", "yes"),
+            ("allow_weakened_fsync", "1"),
+            ("fuse_passthrough", "true"),
+            ("fuse_io_uring", "false"),
+            ("fuse_splice", "yes"),
+            ("metrics_listen", "bad-addr"),
+            ("coherence_endpoint", "ftp://127.0.0.1:17930"),
+            ("coherence_endpoint", ""),
+        ] {
+            let params = BTreeMap::from([(key.into(), val.into())]);
+            assert_eq!(
+                validate_parameters(&params).unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "expected InvalidArgument for {key}={val:?}"
+            );
+        }
+
+        // Contradictory combinations fail closed.
+        for bad in [
+            vec![("fuse_engine", "v2"), ("data_plane", "legacy")],
+            vec![("fuse_engine", "legacy"), ("data_plane", "embedded")],
+            vec![("fuse_engine", "legacy"), ("data_plane", "clientd")],
+            vec![("data_plane", "embedded"), ("clientd_addr", "127.0.0.1:7945")],
+            vec![("fuse_engine", "legacy"), ("cache_dir", "/var/lib/dtfs/cache")],
+            vec![("fuse_engine", "legacy"), ("fuse_passthrough", "on")],
+            vec![("data_plane", "legacy"), ("metrics_listen", "127.0.0.1:9190")],
+        ] {
+            let params: BTreeMap<String, String> = bad
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            assert_eq!(
+                validate_parameters(&params).unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "expected conflict InvalidArgument for {bad:?}"
+            );
+        }
+
+        // All 11 FUSE v2 parameters are rejected on driver=kernel and driver=bind.
+        let valid_v2_pairs = [
+            ("fuse_engine", "v2"),
+            ("data_plane", "embedded"),
+            ("clientd_addr", "127.0.0.1:7945"),
+            ("rpc_endpoint", "127.0.0.1:7941"),
+            ("cache_dir", "/var/lib/dtfs/cache"),
+            ("allow_other", "true"),
+            ("allow_weakened_fsync", "true"),
+            ("fuse_passthrough", "auto"),
+            ("fuse_io_uring", "auto"),
+            ("fuse_splice", "auto"),
+            ("metrics_listen", "127.0.0.1:9190"),
+            ("coherence_endpoint", "http://127.0.0.1:17930"),
+        ];
+        for driver in ["kernel", "bind"] {
+            for (k, v) in valid_v2_pairs {
+                let params = BTreeMap::from([
+                    ("driver".into(), driver.into()),
+                    (k.into(), v.into()),
+                ]);
+                let err = validate_parameters(&params).unwrap_err();
+                assert_eq!(
+                    err.code(),
+                    tonic::Code::InvalidArgument,
+                    "driver={driver} accepted {k}={v}"
+                );
+                assert!(
+                    err.message().contains("requires driver=fuse"),
+                    "driver={driver} {k}: {}",
+                    err.message()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mount_info_returns_last_topmost_entry_and_normalizes_paths() {
+        let mountinfo = concat!(
+            "10 1 8:1 / /var/lib/kubelet/stage rw - ext4 /dev/vda1 rw\n",
+            "11 10 0:42 / /var/lib/kubelet/stage rw,relatime - fuse.dtfs dtfs rw\n",
+            "20 1 0:43 / /var/lib/kubelet/over rw - dtfs dtfs rw\n",
+            "21 20 0:44 / /var/lib/kubelet/over ro - tmpfs tmpfs ro\n",
+        );
+        // Stacked mounts return the LAST (topmost) matching line.
+        assert_eq!(
+            mount_info_from_text(mountinfo, Path::new("/var/lib/kubelet/stage")).unwrap(),
+            Some("fuse.dtfs".to_owned())
+        );
+        assert_eq!(
+            mount_info_from_text(mountinfo, Path::new("/var/lib/kubelet/over")).unwrap(),
+            Some("tmpfs".to_owned())
+        );
+        // Non-canonical path spellings normalize before matching.
+        assert_eq!(
+            mount_info_from_text(mountinfo, Path::new("//var/lib/./kubelet/stage/")).unwrap(),
+            Some("fuse.dtfs".to_owned())
+        );
+        let entry = mount_entry_from_text(mountinfo, Path::new("/var/lib/kubelet/over/"))
+            .unwrap()
+            .unwrap();
+        assert!(entry.readonly);
+        assert_eq!(entry.dev_id, "0:44");
+        assert_eq!(entry.fstype, "tmpfs");
+
+        // Driver::mount_path normalizes //, ., and trailing /.
+        assert_eq!(
+            Driver::mount_path("//var/lib/./kubelet/stage/").unwrap(),
+            PathBuf::from("/var/lib/kubelet/stage")
+        );
+        for bad in ["/", "///", "/.", "relative", "/a/../b"] {
+            assert!(Driver::mount_path(bad).is_err(), "{bad:?}");
+        }
+
+        // mountinfo_covers_dtfs accepts fuse.dtfs and respects stacked mounts.
+        assert!(mountinfo_covers_dtfs(
+            mountinfo,
+            "/var/lib/kubelet/stage/.csidata"
+        ));
+        assert!(!mountinfo_covers_dtfs(
+            mountinfo,
+            "/var/lib/kubelet/over/.csidata"
+        ));
+    }
+
+    #[test]
+    fn per_volume_cache_dir_scoping_cleanup_and_metrics_listen_isolation() {
+        let base = std::env::temp_dir().join(format!(
+            "dtfs-csi-cache-scope-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let base_str = base.to_string_lossy().into_owned();
+        let vol_a = format!("vol-{}", "1".repeat(64));
+        let vol_b = format!("vol-{}", "2".repeat(64));
+        let dir_a = scoped_fuse_v2_cache_dir(&base_str, &vol_a);
+        let dir_b = scoped_fuse_v2_cache_dir(&base_str, &vol_b);
+        assert_ne!(dir_a, dir_b);
+        assert_eq!(Path::new(&dir_a).parent(), Some(base.as_path()));
+        assert_eq!(
+            Path::new(&dir_a).file_name().unwrap().to_str().unwrap().len(),
+            16
+        );
+
+        // Creating both and cleaning vol_a leaves vol_b untouched.
+        std::fs::create_dir_all(Path::new(&dir_a).join("stage")).unwrap();
+        std::fs::write(Path::new(&dir_a).join("stage/spill.dat"), b"a").unwrap();
+        std::fs::create_dir_all(Path::new(&dir_b).join("stage")).unwrap();
+        std::fs::write(Path::new(&dir_b).join("stage/spill.dat"), b"b").unwrap();
+        cleanup_scoped_fuse_v2_cache_dir(&base_str, &vol_a);
+        assert!(!Path::new(&dir_a).exists());
+        assert!(Path::new(&dir_b).join("stage/spill.dat").exists());
+
+        // Static metrics_listen is NOT forwarded; ephemeral :0 IS forwarded.
+        let mut cmd_static = Command::new("dtfs");
+        cmd_static.arg("mount");
+        let static_params = BTreeMap::from([
+            ("cache_dir".into(), base_str.clone()),
+            ("metrics_listen".into(), "127.0.0.1:9190".into()),
+        ]);
+        append_fuse_transport_args(&mut cmd_static, &static_params, &vol_a, None);
+        let static_args: Vec<String> = cmd_static
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!static_args.iter().any(|a| a == "--metrics-listen"));
+        assert!(static_args.contains(&dir_a));
+        assert!(static_args.windows(2).any(|w| w == ["--allow-other", "true"]));
+
+        let mut cmd_ephemeral = Command::new("dtfs");
+        cmd_ephemeral.arg("mount");
+        let eph_params = BTreeMap::from([
+            ("metrics_listen".into(), "127.0.0.1:0".into()),
+            ("allow_other".into(), "false".into()),
+        ]);
+        append_fuse_transport_args(&mut cmd_ephemeral, &eph_params, &vol_b, None);
+        let eph_args: Vec<String> = cmd_ephemeral
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(eph_args.windows(2).any(|w| w == ["--metrics-listen", "127.0.0.1:0"]));
+        assert!(eph_args.windows(2).any(|w| w == ["--allow-other", "false"]));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn node_get_volume_stats_works_without_controller_state_volumes() {
+        let (driver, root) = local_driver_for_test("stats-split-cluster");
+        let vol_a = format!("vol-{}", "a".repeat(64));
+        let vol_b = format!("vol-{}", "b".repeat(64));
+        let target = "/var/lib/kubelet/pods/p1/volumes/dtfs/pvc-a";
+        // Split Controller+Node: state.volumes is completely empty on the Node DaemonSet.
+        {
+            let mut state = driver.state.lock().await;
+            assert!(state.volumes.is_empty());
+            state.mounts.insert(
+                target.into(),
+                MountRecord {
+                    driver: "fuse".into(),
+                    parameters: BTreeMap::new(),
+                    volume_id: vol_a.clone(),
+                    source: "/var/lib/kubelet/stage/pvc-a".into(),
+                    readonly: false,
+                    kind: "publish".into(),
+                    shared_mount_id: None,
+                },
+            );
+        }
+        let fake_statvfs = |_: &Path| -> Result<libc::statvfs, Status> {
+            let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+            s.f_frsize = 4096;
+            s.f_blocks = 1024;
+            s.f_bfree = 512;
+            s.f_bavail = 512;
+            s.f_files = 100;
+            s.f_ffree = 90;
+            s.f_favail = 90;
+            Ok(s)
+        };
+        // 1) Recorded in state.mounts without state.volumes -> succeeds (even with trailing slash).
+        let resp = driver
+            .node_get_volume_stats_with(
+                &NodeGetVolumeStatsRequest {
+                    volume_id: vol_a.clone(),
+                    volume_path: format!("{target}/"),
+                    ..Default::default()
+                },
+                |_| Ok(Some("fuse.dtfs".into())),
+                fake_statvfs,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.usage.len(), 2);
+        assert_eq!(resp.usage[0].used, 512 * 4096);
+
+        // 2) Different volume claiming the same recorded path -> FailedPrecondition.
+        let err = driver
+            .node_get_volume_stats_with(
+                &NodeGetVolumeStatsRequest {
+                    volume_id: vol_b.clone(),
+                    volume_path: target.into(),
+                    ..Default::default()
+                },
+                |_| Ok(Some("fuse.dtfs".into())),
+                fake_statvfs,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+        // 3) Plugin restart (both state.volumes and state.mounts empty), live fuse.dtfs
+        // mount with valid DTFS volume_id handle -> succeeds.
+        driver.state.lock().await.mounts.clear();
+        let resp = driver
+            .node_get_volume_stats_with(
+                &NodeGetVolumeStatsRequest {
+                    volume_id: vol_b.clone(),
+                    volume_path: target.into(),
+                    ..Default::default()
+                },
+                |_| Ok(Some("fuse.dtfs".into())),
+                fake_statvfs,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.usage[0].total, 1024 * 4096);
+
+        // 4) Nonexistent bogus volume_id or unmounted / relative path -> NotFound.
+        let err = driver
+            .node_get_volume_stats_with(
+                &NodeGetVolumeStatsRequest {
+                    volume_id: "nonexistent-vol".into(),
+                    volume_path: target.into(),
+                    ..Default::default()
+                },
+                |_| Ok(Some("fuse.dtfs".into())),
+                fake_statvfs,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+
+        let err = driver
+            .node_get_volume_stats_with(
+                &NodeGetVolumeStatsRequest {
+                    volume_id: vol_a.clone(),
+                    volume_path: "relative/path".into(),
+                    ..Default::default()
+                },
+                |_| Ok(None),
+                fake_statvfs,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+
+        let err = driver
+            .node_get_volume_stats_with(
+                &NodeGetVolumeStatsRequest {
+                    volume_id: vol_a,
+                    volume_path: String::new(),
+                    ..Default::default()
+                },
+                |_| Ok(None),
+                fake_statvfs,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn node_publish_two_path_locks_sort_deterministically_and_dedup_equal_paths() {
+        let (driver, root) = local_driver_for_test("two-path-locks");
+        // Equal paths deduplicate to a single lock instead of self-deadlocking.
+        let (g1, g2) = tokio::time::timeout(
+            Duration::from_secs(1),
+            driver.acquire_two_path_locks("/var/stage", "/var/stage"),
+        )
+        .await
+        .expect("equal path lock must not self-deadlock");
+        assert!(g2.is_none());
+        drop(g1);
+
+        // Opposite lock orders (a, b) and (b, a) across concurrent tasks never ABBA deadlock.
+        let mut tasks = Vec::new();
+        for i in 0..16 {
+            let d = driver.clone();
+            tasks.push(tokio::spawn(async move {
+                let (a, b) = if i % 2 == 0 {
+                    ("/var/stage/vol1", "/var/publish/pod1")
+                } else {
+                    ("/var/publish/pod1", "/var/stage/vol1")
+                };
+                let (_g1, _g2) = d.acquire_two_path_locks(a, b).await;
+                tokio::task::yield_now().await;
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for t in tasks {
+                t.await.unwrap();
+            }
+        })
+        .await
+        .expect("sorted two-path locks must not ABBA deadlock");
+
+        // Holding (stage, target) blocks a concurrent NodeUnstage on path:<stage>.
+        let locks = driver
+            .acquire_two_path_locks("/var/stage/vol2", "/var/publish/pod2")
+            .await;
+        let stage_lock = driver.op_lock("path:/var/stage/vol2");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), stage_lock.lock())
+                .await
+                .is_err(),
+            "NodePublish lock must serialize concurrent NodeUnstage on stage path"
+        );
+        drop(locks);
+        let _ = tokio::time::timeout(Duration::from_millis(200), stage_lock.lock())
+            .await
+            .expect("stage lock releases after publish guards drop");
+
+        // Verify mount health probe on a live directory vs nonexistent path.
+        assert!(is_mount_healthy(&root));
+        assert!(!is_mount_dead(&root));
+        assert!(!is_mount_healthy(&root.join("does-not-exist")));
+        assert!(!is_mount_dead(&root.join("does-not-exist")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn driver_bind_allows_fuse_dtfs_and_auto_exclusive_allowed_without_isolated_writeback() {
+        use std::os::unix::fs::PermissionsExt;
+        // 1) driver=fuse + fuse_engine=auto + exclusive=true is accepted without isolated-writeback.
+        let auto_excl = BTreeMap::from([
+            ("driver".into(), "fuse".into()),
+            ("fuse_engine".into(), "auto".into()),
+            ("exclusive".into(), "true".into()),
+        ]);
+        assert!(validate_parameters(&auto_excl).is_ok());
+
+        // Legacy engine or legacy data_plane still requires isolated-writeback for exclusive=true.
+        for bad in [
+            BTreeMap::from([
+                ("driver".into(), "fuse".into()),
+                ("fuse_engine".into(), "legacy".into()),
+                ("exclusive".into(), "true".into()),
+            ]),
+            BTreeMap::from([
+                ("driver".into(), "fuse".into()),
+                ("fuse_engine".into(), "auto".into()),
+                ("data_plane".into(), "legacy".into()),
+                ("exclusive".into(), "true".into()),
+            ]),
+        ] {
+            let err = validate_parameters(&bad).unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{bad:?}");
+        }
+
+        // 2) driver=bind accepts a fuse.dtfs host mount in mountinfo.
+        let root = std::env::temp_dir().join(format!(
+            "dtfs-csi-bind-fuse-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let base = root.join(".csidata");
+        std::fs::create_dir_all(base.join("Ab12Cd34")).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mountinfo = format!("36 25 0:42 / {} rw - fuse.dtfs dtfs rw\n", root.display());
+        let params = BTreeMap::from([
+            ("driver".into(), "bind".into()),
+            ("csidata".into(), "true".into()),
+            ("bind_base".into(), base.to_string_lossy().into_owned()),
+        ]);
+        let plan = bind_plan_from(
+            "csidata:Ab12Cd34",
+            "/.csidata/Ab12Cd34",
+            &params,
+            None,
+            &BTreeMap::new(),
+            &mountinfo,
+        )
+        .unwrap();
+        assert_eq!(plan.source, base.join("Ab12Cd34"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn idempotent_rpc_retries_once_on_stale_keepalive_reset() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let connections = Arc::new(AtomicUsize::new(0));
+        let conns_srv = connections.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_num = conns_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    // First request on this connection succeeds with keep-alive.
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let body = br#"{"ok":true,"result":{"ready":true}}"#;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                    if conn_num == 0 {
+                        // Simulate server IDLE_TIMEOUT closing the keep-alive socket
+                        // right as the client writes the second request on it.
+                        let _ = socket.read(&mut buf).await;
+                        drop(socket);
+                    }
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!(
+            "dtfs-csi-keepalive-retry-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let token_file = root.join("token");
+        std::fs::write(&token_file, "tok\n").unwrap();
+        let driver = Driver::open(
+            root.join("state.json"),
+            endpoint,
+            token_file,
+            "node-ka".into(),
+            PathBuf::from("/bin/true"),
+        )
+        .unwrap();
+
+        // First call establishes the pooled keep-alive connection.
+        assert_eq!(
+            driver.rpc("status", json!({})).await.unwrap()["ready"],
+            json!(true)
+        );
+        // Second call reuses the socket, gets closed mid-flight, retries once on a
+        // fresh connection, and succeeds transparently.
+        assert_eq!(
+            driver.rpc("status", json!({})).await.unwrap()["ready"],
+            json!(true)
+        );
+        assert!(connections.load(Ordering::SeqCst) >= 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validates_all_six_per_mountpoint_parameters_for_kernel_and_fuse() {
+        for drv in ["kernel", "fuse"] {
+            let params = BTreeMap::from([
+                ("driver".into(), drv.into()),
+                ("shared_mount".into(), "true".into()),
+                ("mount_key".into(), format!("sc-{drv}-main")),
+                ("cache_path".into(), format!("/data/dtfs-cache/{drv}-main")),
+                ("cache_disk_bytes".into(), "2Gi".into()),
+                ("cache_memory_bytes".into(), "1Gi".into()),
+                ("read_bps".into(), "80Mbps".into()),
+                ("write_bps".into(), "10MB/s".into()),
+                ("cpu_limit".into(), "500m".into()),
+                ("max_conn_pool".into(), "8".into()),
+            ]);
+            validate_parameters(&params).unwrap_or_else(|e| panic!("driver={drv}: {e}"));
+            assert_eq!(effective_rate(&params, "read").unwrap(), Some(80_000_000));
+            assert_eq!(effective_rate(&params, "write").unwrap(), Some(80_000_000));
+        }
+
+        // Alias conflicts must fail closed.
+        let conflict = BTreeMap::from([
+            ("driver".into(), "fuse".into()),
+            ("cache_path".into(), "/data/a".into()),
+            ("cache_dir".into(), "/data/b".into()),
+        ]);
+        assert!(validate_parameters(&conflict).is_err());
+
+        // Out-of-range cpu_limit or max_conn_pool must fail closed.
+        let bad_cpu = BTreeMap::from([("driver".into(), "kernel".into()), ("cpu_limit".into(), "1m".into())]);
+        assert!(validate_parameters(&bad_cpu).is_err());
+        let bad_pool = BTreeMap::from([("driver".into(), "fuse".into()), ("max_conn_pool".into(), "0".into())]);
+        assert!(validate_parameters(&bad_pool).is_err());
+    }
+
+    #[tokio::test]
+    async fn selective_driver_mode_and_custom_driver_name_enforced() {
+        use crate::csi::identity_server::Identity;
+        let root = std::env::temp_dir().join(format!("dtfs-csi-sel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let driver = Driver::open_local(
+            root.join("state.json"),
+            "node-sel".into(),
+            PathBuf::from("/bin/true"),
+        )
+        .unwrap()
+        .with_driver_name("v021.csi.dtfs.io")
+        .unwrap()
+        .with_enabled_drivers(vec!["kernel".into()])
+        .unwrap();
+
+        let info = driver
+            .get_plugin_info(Request::new(GetPluginInfoRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(info.name, "v021.csi.dtfs.io");
+        assert!(driver.require_driver_enabled("kernel").is_ok());
+        let err = driver.require_driver_enabled("fuse").unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+        // Adding a FUSE delegate socket enables driver=fuse routing without enabling local FUSE.
+        let delegated = driver.with_fuse_delegate_socket(root.join("fuse.sock"));
+        assert!(!delegated.is_driver_locally_enabled("fuse"));
+        assert!(delegated.require_driver_enabled("fuse").is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn csidata_fuse_v2_bos_storageclass_validates_forwards_and_unstages_cleanly() {
+        use crate::csi::node_server::Node;
+
+        let bos_fuse_params = BTreeMap::from([
+            ("csidata".into(), "true".into()),
+            ("driver".into(), "fuse".into()),
+            ("fuse_engine".into(), "v2".into()),
+            ("data_plane".into(), "embedded".into()),
+            ("rpc_endpoint".into(), "192.0.2.10:7941".into()),
+            ("cache_dir".into(), "/data/dtfs-fuse-v2-cache".into()),
+            ("exclusive".into(), "true".into()),
+            ("allow_other".into(), "true".into()),
+            ("allow_weakened_fsync".into(), "true".into()),
+            ("fuse_io_uring".into(), "on".into()),
+            ("fuse_splice".into(), "on".into()),
+            ("metrics_listen".into(), "127.0.0.1:0".into()),
+            ("coherence_endpoint".into(), "http://192.0.2.10:7940".into()),
+        ]);
+        assert!(is_fuse_v2_params(&bos_fuse_params));
+        validate_parameters(&bos_fuse_params).expect("dtfs-bos-fuse params must validate");
+
+        // Legacy FUSE with csidata=true MUST remain rejected.
+        for legacy in [
+            BTreeMap::from([("csidata".into(), "true".into())]),
+            BTreeMap::from([
+                ("csidata".into(), "true".into()),
+                ("driver".into(), "fuse".into()),
+            ]),
+            BTreeMap::from([
+                ("csidata".into(), "true".into()),
+                ("driver".into(), "fuse".into()),
+                ("fuse_engine".into(), "legacy".into()),
+            ]),
+            BTreeMap::from([
+                ("csidata".into(), "true".into()),
+                ("driver".into(), "fuse".into()),
+                ("data_plane".into(), "legacy".into()),
+            ]),
+        ] {
+            assert!(!is_fuse_v2_params(&legacy), "{legacy:?}");
+            assert_eq!(
+                validate_parameters(&legacy).unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "legacy csidata FUSE {legacy:?} must be rejected"
+            );
+        }
+
+        // Verify exact argv forwarding for dtfs-bos-fuse and fallback to DTFS_FUSE_RPC_ENDPOINT.
+        let vol_id = "csidata:BosFus01";
+        let expected_cache = scoped_fuse_v2_cache_dir("/data/dtfs-fuse-v2-cache", vol_id);
+        let mut cmd = Command::new("dtfs");
+        cmd.arg("mount");
+        append_fuse_transport_args(&mut cmd, &bos_fuse_params, vol_id, Some("127.0.0.1:9999"));
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        // Explicit rpc_endpoint wins over default_rpc_endpoint.
+        assert!(args.windows(2).any(|w| w == ["--rpc-endpoint", "192.0.2.10:7941"]));
+        assert!(!args.iter().any(|a| a == "127.0.0.1:9999"));
+        assert!(args.windows(2).any(|w| w == ["--fuse-engine", "v2"]));
+        assert!(args.windows(2).any(|w| w == ["--data-plane", "embedded"]));
+        assert!(args.windows(2).any(|w| w == ["--cache-dir", expected_cache.as_str()]));
+        assert!(args.windows(2).any(|w| w == ["--allow-other", "true"]));
+        assert!(args.windows(2).any(|w| w == ["--allow-weakened-fsync", "true"]));
+        assert!(args.windows(2).any(|w| w == ["--fuse-io-uring", "on"]));
+        assert!(args.windows(2).any(|w| w == ["--fuse-splice", "on"]));
+        assert!(args.windows(2).any(|w| w == ["--metrics-listen", "127.0.0.1:0"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--coherence-endpoint", "http://192.0.2.10:7940"]));
+
+        // When rpc_endpoint is omitted from params, default_rpc_endpoint (DTFS_FUSE_RPC_ENDPOINT) is passed.
+        let mut params_no_rpc = bos_fuse_params.clone();
+        params_no_rpc.remove("rpc_endpoint");
+        let mut fallback_cmd = Command::new("dtfs");
+        fallback_cmd.arg("mount");
+        append_fuse_transport_args(
+            &mut fallback_cmd,
+            &params_no_rpc,
+            vol_id,
+            Some("192.0.2.10:7941"),
+        );
+        let fallback_args: Vec<String> = fallback_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(fallback_args
+            .windows(2)
+            .any(|w| w == ["--rpc-endpoint", "192.0.2.10:7941"]));
+
+        // NodeStageVolume rejects legacy csidata:<id8> driver=fuse without FUSE v2 params.
+        let (driver, root) = local_driver_for_test("csidata-fuse-v2");
+        let stage_path = root.join("stage");
+        let mount_cap = VolumeCapability {
+            access_type: Some(volume_capability::AccessType::Mount(Default::default())),
+            access_mode: Some(volume_capability::AccessMode { mode: 1 }),
+        };
+        let legacy_req = NodeStageVolumeRequest {
+            volume_id: vol_id.into(),
+            staging_target_path: stage_path.to_string_lossy().into_owned(),
+            volume_capability: Some(mount_cap.clone()),
+            volume_context: [
+                ("subdir".into(), "/.csidata/BosFus01".into()),
+                ("driver".into(), "fuse".into()),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            driver
+                .node_stage_volume(Request::new(legacy_req))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+
+        // NodeStageVolume accepts csidata:<id8> with FUSE v2 params past all parameter/csidata gates
+        // (reaching spawn of the test client binary rather than failing with InvalidArgument).
+        let mut v2_context: std::collections::HashMap<String, String> =
+            bos_fuse_params.clone().into_iter().collect();
+        v2_context.insert("subdir".into(), "/.csidata/BosFus01".into());
+        let v2_stage_err = driver
+            .node_stage_volume(Request::new(NodeStageVolumeRequest {
+                volume_id: vol_id.into(),
+                staging_target_path: stage_path.to_string_lossy().into_owned(),
+                volume_capability: Some(mount_cap),
+                volume_context: v2_context,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            v2_stage_err.code(),
+            tonic::Code::Internal,
+            "expected spawn exit from /bin/true, not validation error: {v2_stage_err}"
+        );
+        assert!(
+            v2_stage_err.message().contains("DTFS FUSE mount exited"),
+            "{}",
+            v2_stage_err.message()
+        );
+
+        // NodeUnstageVolume on a staged csidata:<id8> driver=fuse volume removes state and
+        // cleans up its per-volume scoped FUSE v2 cache directory.
+        let cache_base = root.join("dtfs-fuse-v2-cache");
+        let cache_base_str = cache_base.to_string_lossy().into_owned();
+        let scoped_dir = PathBuf::from(scoped_fuse_v2_cache_dir(&cache_base_str, vol_id));
+        std::fs::create_dir_all(scoped_dir.join("stage")).unwrap();
+        std::fs::write(scoped_dir.join("stage/spill.dat"), b"payload").unwrap();
+        let mut staged_params = bos_fuse_params.clone();
+        staged_params.insert("cache_dir".into(), cache_base_str.clone());
+        {
+            let mut state = driver.state.lock().await;
+            state.mounts.insert(
+                stage_path.to_string_lossy().into_owned(),
+                MountRecord {
+                    driver: "fuse".into(),
+                    parameters: staged_params,
+                    volume_id: vol_id.into(),
+                    source: "/.csidata/BosFus01".into(),
+                    readonly: false,
+                    kind: "stage".into(),
+                    shared_mount_id: None,
+                },
+            );
+            driver.persist(&state).unwrap();
+        }
+        driver
+            .node_unstage_volume(Request::new(NodeUnstageVolumeRequest {
+                volume_id: vol_id.into(),
+                staging_target_path: stage_path.to_string_lossy().into_owned(),
+            }))
+            .await
+            .expect("node_unstage_volume must succeed for csidata FUSE v2");
+        assert!(!scoped_dir.exists(), "scoped FUSE v2 cache dir must be cleaned up");
+        assert!(!driver
+            .state
+            .lock()
+            .await
+            .mounts
+            .contains_key(&stage_path.to_string_lossy().into_owned()));
 
         let _ = std::fs::remove_dir_all(&root);
     }

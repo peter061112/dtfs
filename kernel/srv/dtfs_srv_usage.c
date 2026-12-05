@@ -52,16 +52,7 @@ static struct workqueue_struct *dts_usage_wq;
 static struct work_struct dts_usage_work;
 static atomic_t dts_usage_entries = ATOMIC_INIT(0);
 
-/* Reap-aware drop for a reference taken by dts_inode_get (the proto.c
- * dts_put helper is file-static). */
-static void dts_usage_put(struct dts_inode *inode)
-{
-	if (!inode || IS_ERR(inode))
-		return;
-	down_write(&dtfs_srv.ns_lock);
-	dts_inode_put_locked(inode);
-	up_write(&dtfs_srv.ns_lock);
-}
+/* Reap-aware drop uses exported dts_put() from dtfs_srv_core.c. */
 
 static struct dts_usage_entry *dts_usage_lookup(u64 ino)
 {
@@ -116,7 +107,7 @@ static void dts_usage_queue_locked(struct dts_usage_entry *e)
 {
 	if (e->queued)
 		return;
-	e->queued = true;
+	WRITE_ONCE(e->queued, true);
 	list_add_tail(&e->pending, &dts_usage_pending);
 	queue_work(dts_usage_wq, &dts_usage_work);
 }
@@ -145,7 +136,7 @@ static int dts_usage_walk(u64 root, u64 *bytes_out, u64 *files_out)
 		if (!dir)
 			continue;	/* reaped between enqueue and visit */
 		if (dir->kind != DTS_KIND_DIR) {
-			dts_usage_put(dir);
+			dts_put(dir);
 			continue;
 		}
 		mutex_lock(&dir->lock);
@@ -170,27 +161,45 @@ static int dts_usage_walk(u64 root, u64 *bytes_out, u64 *files_out)
 			refcount_dec(&child->refs);
 			if (kind == DTS_KIND_DIR) {
 				if (tail == cap) {
+					size_t live = tail - head;
 					size_t ncap = cap * 2;
 					u64 *grown;
 
-					if (ncap > DTS_USAGE_QUEUE_MAX) {
-						up_read(&dtfs_srv.ns_lock);
-						dts_usage_put(dir);
+					if (head >= cap / 2 ||
+					    (ncap > DTS_USAGE_QUEUE_MAX &&
+					     head > 0)) {
+						if (live)
+							memmove(queue,
+								queue + head,
+								live * sizeof(*queue));
+						head = 0;
+						tail = live;
+					} else {
+						if (ncap > DTS_USAGE_QUEUE_MAX) {
+							up_read(&dtfs_srv.ns_lock);
+							dts_put(dir);
+							kvfree(queue);
+							return -ENOMEM;
+						}
+						grown = kvmalloc_array(ncap,
+								       sizeof(*queue),
+								       GFP_KERNEL);
+						if (!grown) {
+							up_read(&dtfs_srv.ns_lock);
+							dts_put(dir);
+							kvfree(queue);
+							return -ENOMEM;
+						}
+						if (live)
+							memcpy(grown,
+							       queue + head,
+							       live * sizeof(*queue));
 						kvfree(queue);
-						return -ENOMEM;
+						queue = grown;
+						cap = ncap;
+						head = 0;
+						tail = live;
 					}
-					grown = kvmalloc_array(ncap, sizeof(*queue),
-							       GFP_KERNEL);
-					if (!grown) {
-						up_read(&dtfs_srv.ns_lock);
-						dts_usage_put(dir);
-						kvfree(queue);
-						return -ENOMEM;
-					}
-					memcpy(grown, queue, head * sizeof(*queue));
-					kvfree(queue);
-					queue = grown;
-					cap = ncap;
 				}
 				queue[tail++] = de->ino;
 			} else {
@@ -199,7 +208,7 @@ static int dts_usage_walk(u64 root, u64 *bytes_out, u64 *files_out)
 			}
 		}
 		up_read(&dtfs_srv.ns_lock);
-		dts_usage_put(dir);
+		dts_put(dir);
 		cond_resched();
 	}
 	kvfree(queue);
@@ -219,12 +228,12 @@ static void dts_usage_compute_entry(struct dts_usage_entry *e)
 		e->used_bytes = bytes;
 		e->files = files;
 		e->computed_ms = div_u64(ktime_get_ns(), NSEC_PER_MSEC);
-		e->gen++;
+		WRITE_ONCE(e->gen, e->gen + 1);
 		e->failed = false;
 	} else {
 		e->failed = true;
 	}
-	e->queued = false;
+	WRITE_ONCE(e->queued, false);
 	spin_unlock(&dts_usage_lock);
 	wake_up_all(&dts_usage_wait);
 }
@@ -311,6 +320,7 @@ int dts_usage_query(u64 ino, u32 flags, u32 wait_ms,
 			wait_ms = 30000U;
 		timeout = msecs_to_jiffies(wait_ms);
 		wait_event_interruptible_timeout(dts_usage_wait,
+						 !READ_ONCE(e->queued) ||
 						 READ_ONCE(e->gen) != gen_before,
 						 timeout);
 		spin_lock(&dts_usage_lock);

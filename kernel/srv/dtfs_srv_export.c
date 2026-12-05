@@ -386,19 +386,11 @@ static void dts_export_pin_ack(const u8 *digest)
 	} while (n == ARRAY_SIZE(drop));
 }
 
-void dts_export_quiesce_pins(bool suppress)
+static void dts_export_release_pins(void)
 {
 	u64 drop[32];
 	u32 n, i;
 	bool any = false;
-
-	mutex_lock(&dts_exp.pin_lock);
-	WRITE_ONCE(dts_exp.pin_suppressed, suppress);
-	if (!suppress || !dts_exp.pins) {
-		mutex_unlock(&dts_exp.pin_lock);
-		return;
-	}
-	mutex_unlock(&dts_exp.pin_lock);
 
 	do {
 		n = 0;
@@ -421,6 +413,18 @@ void dts_export_quiesce_pins(bool suppress)
 	} while (n == ARRAY_SIZE(drop));
 	if (any)
 		dts_chunk_flush_deferred();
+}
+
+void dts_export_quiesce_pins(bool suppress)
+{
+	mutex_lock(&dts_exp.pin_lock);
+	WRITE_ONCE(dts_exp.pin_suppressed, suppress);
+	if (!suppress || !dts_exp.pins) {
+		mutex_unlock(&dts_exp.pin_lock);
+		return;
+	}
+	mutex_unlock(&dts_exp.pin_lock);
+	dts_export_release_pins();
 }
 
 int dts_export_chunk_ack(const u8 *digest, int status)
@@ -577,6 +581,10 @@ static int dts_kep_node_body(struct dts_export_reader *r,
 		at += inode->u.symlink.len;
 	}
 	list_for_each_entry(xa, &inode->xattrs, node) {
+		if (xa->nlen > U16_MAX || xa->vlen > U16_MAX) {
+			mutex_unlock(&inode->lock);
+			return -E2BIG;
+		}
 		if (at + 4 + xa->nlen + xa->vlen > cap) {
 			mutex_unlock(&inode->lock);
 			return -EMSGSIZE;
@@ -615,7 +623,7 @@ static int dts_kep_dirent_body(u64 dir_ino, u32 idx, u8 *body, u32 cap,
 		name_len = de->len;
 		if (sizeof(d) + name_len > cap) {
 			up_read(&dtfs_srv.ns_lock);
-			dts_inode_put(dir);
+			dts_put(dir);
 			return -EMSGSIZE;
 		}
 		memset(&d, 0, sizeof(d));
@@ -629,7 +637,7 @@ static int dts_kep_dirent_body(u64 dir_ino, u32 idx, u8 *body, u32 cap,
 		break;
 	}
 	up_read(&dtfs_srv.ns_lock);
-	dts_inode_put(dir);
+	dts_put(dir);
 	if (!found)
 		return -ENOENT;
 	*body_len = (u32)sizeof(d) + name_len;
@@ -896,7 +904,7 @@ static int dts_export_baseline_next(struct dts_export_reader *r, u8 *buf,
 		if (inode) {
 			ret = dts_export_group_next(r, inode, buf, cap, out_len,
 						    DTFS_KEP_F_BASELINE_CONTEXT);
-			dts_inode_put(inode);
+			dts_put(inode);
 			if (ret != 0) {
 				if (ret < 0)
 					return ret;
@@ -917,7 +925,7 @@ static int dts_export_baseline_next(struct dts_export_reader *r, u8 *buf,
 	up_read(&dtfs_srv.ns_lock);
 	if (!inode)
 		return 0;	/* scan complete; the caller closes the stream */
-	dts_inode_put(inode);
+	dts_put(inode);
 	r->group_active = true;
 	r->group_node_done = false;
 	r->sub = 0;
@@ -1125,13 +1133,13 @@ again:
 			if (ret == 0) {
 				dts_export_group_done(r, inode);
 				r->group_active = false;
-				dts_inode_put(inode);
+				dts_put(inode);
 				goto again;
 			}
-			dts_inode_put(inode);
+			dts_put(inode);
 			return ret;
 		}
-		dts_inode_put(inode);
+		dts_put(inode);
 		return 1;
 	}
 	inode = dts_inode_get(r->cur_ino);
@@ -1144,10 +1152,10 @@ again:
 		dts_export_group_done(r, inode);
 		dts_export_pending_add(r->group_last_seq);
 		r->group_active = false;
-		dts_inode_put(inode);
+		dts_put(inode);
 		goto again;
 	}
-	dts_inode_put(inode);
+	dts_put(inode);
 	return ret < 0 ? ret : ret;
 }
 
@@ -1209,8 +1217,6 @@ int dts_export_next(struct dts_export_reader *r, u8 *buf, u32 cap,
 
 	if (!READ_ONCE(dts_export_ready))
 		return -ENODEV;
-	if (!READ_ONCE(dts_export_ready))
-		return -ENODEV;
 	if (!r || !r->active || !out_len)
 		return -EINVAL;
 	*out_len = 0;
@@ -1223,7 +1229,7 @@ int dts_export_next(struct dts_export_reader *r, u8 *buf, u32 cap,
 	}
 	required = dts_exp.baseline_required;
 	spin_unlock_irqrestore(&dts_exp.lock, irq);
-	if (required && r->phase == DTS_EXP_IDLE)
+	if (required && r->phase != DTS_EXP_BASELINE)
 		return -ENODATA;
 	switch (r->phase) {
 	case DTS_EXP_BASELINE:
@@ -1348,7 +1354,13 @@ void dts_export_state_view(struct dtfs_srv_export_state_view *out)
 	if (!out)
 		return;
 	memset(out, 0, sizeof(*out));
+	if (!READ_ONCE(dts_export_ready))
+		return;
 	spin_lock_irqsave(&dts_exp.lock, irq);
+	if (!READ_ONCE(dts_export_ready)) {
+		spin_unlock_irqrestore(&dts_exp.lock, irq);
+		return;
+	}
 	out->epoch = dts_exp.export_epoch;
 	out->next_seq = dts_exp.next_seq;
 	out->oldest_retained = dts_exp.oldest_retained;
@@ -1358,7 +1370,8 @@ void dts_export_state_view(struct dtfs_srv_export_state_view *out)
 	out->snap_dirty = dts_exp.snap_dirty ? 1U : 0U;
 	spin_unlock_irqrestore(&dts_exp.lock, irq);
 	mutex_lock(&dts_exp.dur_lock);
-	out->durable_used = dts_exp.dur_used;
+	if (READ_ONCE(dts_export_ready))
+		out->durable_used = dts_exp.dur_used;
 	mutex_unlock(&dts_exp.dur_lock);
 	out->content_inflight =
 		(u64)atomic_read(&dtfs_srv.stats.export_content_inflight);
@@ -1751,10 +1764,8 @@ void dts_export_reader_close(struct dts_export_reader *r)
 			}
 		}
 		spin_unlock_irqrestore(&dts_exp.lock, irq);
-		if (was_reader) {
-			dts_export_quiesce_pins(true);
-			dts_export_quiesce_pins(false);
-		}
+		if (was_reader)
+			dts_export_release_pins();
 	}
 	if (r->content_count) {
 		atomic_sub(r->content_count,
@@ -1820,22 +1831,59 @@ int dts_export_init(void)
 	if (!dts_exp.export_epoch)
 		dts_exp.export_epoch = ktime_get_ns() ?: 1;
 	dts_exp.epoch_from_import = false;
-	dts_export_ready = true;
+	WRITE_ONCE(dts_export_ready, true);
 	return 0;
 }
 
 void dts_export_exit(void)
 {
 	unsigned long irq;
+	u64 *queue;
+	struct dts_export_pending *pending;
+	struct dts_export_tomb *tomb;
+	struct dts_export_dur_entry *dur_entries;
+	struct dts_export_pin *pins;
 
 	spin_lock_irqsave(&dts_exp.lock, irq);
 	WRITE_ONCE(dts_export_ready, false);
+	queue = dts_exp.queue;
+	dts_exp.queue = NULL;
+	dts_exp.qcap = 0;
+	dts_exp.qhead = 0;
+	dts_exp.qtail = 0;
+	dts_exp.qlen = 0;
+	pending = dts_exp.pending;
+	dts_exp.pending = NULL;
+	dts_exp.pcap = 0;
+	dts_exp.phead = 0;
+	dts_exp.ptail = 0;
+	dts_exp.plen = 0;
+	tomb = dts_exp.tomb;
+	dts_exp.tomb = NULL;
+	dts_exp.tcap = 0;
+	dts_exp.thead = 0;
+	dts_exp.ttail = 0;
+	dts_exp.tlen = 0;
+	dts_exp.reader = NULL;
 	spin_unlock_irqrestore(&dts_exp.lock, irq);
+
 	dts_export_quiesce_pins(true);
-	kvfree(dts_exp.queue);
-	kvfree(dts_exp.pending);
-	kvfree(dts_exp.tomb);
-	kvfree(dts_exp.dur_entries);
-	kvfree(dts_exp.pins);
-	memset(&dts_exp, 0, sizeof(dts_exp));
+
+	mutex_lock(&dts_exp.dur_lock);
+	dur_entries = dts_exp.dur_entries;
+	dts_exp.dur_entries = NULL;
+	dts_exp.dur_used = 0;
+	dts_exp.dur_max = 0;
+	mutex_unlock(&dts_exp.dur_lock);
+
+	mutex_lock(&dts_exp.pin_lock);
+	pins = dts_exp.pins;
+	dts_exp.pins = NULL;
+	mutex_unlock(&dts_exp.pin_lock);
+
+	kvfree(queue);
+	kvfree(pending);
+	kvfree(tomb);
+	kvfree(dur_entries);
+	kvfree(pins);
 }

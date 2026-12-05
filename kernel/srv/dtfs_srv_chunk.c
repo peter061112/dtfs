@@ -446,7 +446,7 @@ static int dts_chunk_sha256_digest(const u8 *data, u32 len, u8 *id)
 	int ret;
 
 	if (dts_chunk_hash) {
-		struct dts_chunk_hash_cpu *hc = this_cpu_ptr(dts_chunk_hash);
+		struct dts_chunk_hash_cpu *hc = raw_cpu_ptr(dts_chunk_hash);
 
 		mutex_lock(&hc->lock);
 		ret = crypto_shash_digest(hc->desc, data, len, id);
@@ -574,12 +574,23 @@ static void dts_chunk_detach_locked(struct dts_chunk *chunk,
 
 #define DTS_CHUNK_MAG_CAP 2048U
 #define DTS_CHUNK_MAG_MIN (64U << 10)
+#define DTS_CHUNK_MAG_BYTES_MIN (1ULL << 20)
+#define DTS_CHUNK_MAG_BYTES_MAX (64ULL << 20)
 static DEFINE_SPINLOCK(dts_chunk_mag_lock);
 static struct {
 	u32 len;
 	void *buf;
 } dts_chunk_mag[DTS_CHUNK_MAG_CAP];
 static unsigned int dts_chunk_mag_nr;
+static u64 dts_chunk_mag_bytes;
+
+static u64 dts_chunk_mag_max_bytes(void)
+{
+	u64 cap = READ_ONCE(dtfs_srv.cap_bytes);
+
+	return clamp_t(u64, cap >> 4, DTS_CHUNK_MAG_BYTES_MIN,
+		       DTS_CHUNK_MAG_BYTES_MAX);
+}
 
 static void dts_chunk_mag_drain(void)
 {
@@ -588,10 +599,17 @@ static void dts_chunk_mag_drain(void)
 
 		spin_lock(&dts_chunk_mag_lock);
 		if (dts_chunk_mag_nr > 0) {
+			u32 len;
+
 			dts_chunk_mag_nr--;
 			buf = dts_chunk_mag[dts_chunk_mag_nr].buf;
+			len = dts_chunk_mag[dts_chunk_mag_nr].len;
 			dts_chunk_mag[dts_chunk_mag_nr].buf = NULL;
 			dts_chunk_mag[dts_chunk_mag_nr].len = 0;
+			if (dts_chunk_mag_bytes >= len)
+				dts_chunk_mag_bytes -= len;
+			else
+				dts_chunk_mag_bytes = 0;
 		}
 		spin_unlock(&dts_chunk_mag_lock);
 		if (!buf)
@@ -616,6 +634,10 @@ static void *dts_chunk_mem_alloc(u32 mem_len)
 						dts_chunk_mag[dts_chunk_mag_nr];
 				dts_chunk_mag[dts_chunk_mag_nr].buf = NULL;
 				dts_chunk_mag[dts_chunk_mag_nr].len = 0;
+				if (dts_chunk_mag_bytes >= mem_len)
+					dts_chunk_mag_bytes -= mem_len;
+				else
+					dts_chunk_mag_bytes = 0;
 				break;
 			}
 		}
@@ -637,11 +659,16 @@ static void dts_chunk_mem_free(void *mem, u64 mem_charge)
 		return;
 	if (mem_charge >= DTS_CHUNK_MAG_MIN && mem_charge <= U32_MAX &&
 	    READ_ONCE(dts_chunk_ready)) {
+		u64 max_bytes = dts_chunk_mag_max_bytes();
+
 		spin_lock(&dts_chunk_mag_lock);
-		if (dts_chunk_mag_nr < DTS_CHUNK_MAG_CAP) {
+		if (dts_chunk_mag_nr < DTS_CHUNK_MAG_CAP &&
+		    mem_charge <= max_bytes &&
+		    dts_chunk_mag_bytes <= max_bytes - mem_charge) {
 			dts_chunk_mag[dts_chunk_mag_nr].len = (u32)mem_charge;
 			dts_chunk_mag[dts_chunk_mag_nr].buf = mem;
 			dts_chunk_mag_nr++;
+			dts_chunk_mag_bytes += mem_charge;
 			spin_unlock(&dts_chunk_mag_lock);
 			return;
 		}
@@ -747,8 +774,9 @@ static u64 dts_chunk_reclaim(u64 need)
 {
 	u64 freed = 0;
 
-	if (!dts_chunk_ready || !need)
+	if (!READ_ONCE(dts_chunk_ready) || !need)
 		return 0;
+	dts_chunk_mag_drain();
 	atomic64_inc(&dts_chunk_reclaims);
 	for (;;) {
 		struct {
@@ -849,15 +877,17 @@ static void dts_chunk_queue_pinned(struct dts_chunk *chunk)
 	struct dts_wb_job *job;
 	bool queued = false;
 
-	if (!dts_cache_enabled()) {
+	if (!READ_ONCE(dts_chunk_ready) || !dts_cache_enabled()) {
 		dts_chunk_put(chunk->cid);
 		return;
 	}
 	/* While the disk lane is gated only a due probe may proceed. */
 	if (!dts_cache_wb_admit()) {
 		dts_chunk_put(chunk->cid);
-		mod_delayed_work(system_wq, &dts_chunk_retry_work,
-				 msecs_to_jiffies(dts_cache_gate_cooldown_ms()));
+		if (READ_ONCE(dts_chunk_ready))
+			mod_delayed_work(system_unbound_wq,
+					 &dts_chunk_retry_work,
+					 msecs_to_jiffies(dts_cache_gate_cooldown_ms()));
 		return;
 	}
 	job = kmalloc(sizeof(*job), GFP_KERNEL);
@@ -945,8 +975,8 @@ static void dts_chunk_wb_workfn(struct work_struct *work)
 	if (unlinked)
 		dts_release_now(&rel, chunk);
 	kfree(job);
-	if (failed)
-		mod_delayed_work(system_wq, &dts_chunk_retry_work,
+	if (failed && READ_ONCE(dts_chunk_ready))
+		mod_delayed_work(system_unbound_wq, &dts_chunk_retry_work,
 				 msecs_to_jiffies(1000));
 }
 
@@ -954,6 +984,8 @@ static void dts_chunk_retry_workfn(struct work_struct *work)
 {
 	int i;
 
+	if (!READ_ONCE(dts_chunk_ready))
+		return;
 	for (i = 0; i < DTS_KICK_BATCH; i++) {
 		struct dts_chunk *chunk = dts_chunk_pick_dirty();
 
@@ -963,8 +995,9 @@ static void dts_chunk_retry_workfn(struct work_struct *work)
 	}
 	/* While the disk lane is gated, keep the retry loop armed: the single
 	 * probe becomes admissible one cooldown after the gate tripped. */
-	if (dts_cache_enabled() && !dts_cache_disk_accepting())
-		mod_delayed_work(system_wq, &dts_chunk_retry_work,
+	if (READ_ONCE(dts_chunk_ready) && dts_cache_enabled() &&
+	    !dts_cache_disk_accepting())
+		mod_delayed_work(system_unbound_wq, &dts_chunk_retry_work,
 				 msecs_to_jiffies(dts_cache_gate_cooldown_ms()));
 }
 
@@ -975,6 +1008,8 @@ static void dts_chunk_reclaim_workfn(struct work_struct *work)
 	u64 used = atomic64_read(&dtfs_srv.used_bytes);
 	int i;
 
+	if (!READ_ONCE(dts_chunk_ready))
+		return;
 	if (used > low)
 		dts_chunk_reclaim(used - low);
 	for (i = 0; i < DTS_KICK_BATCH; i++) {
@@ -991,8 +1026,9 @@ static void dts_chunk_maybe_reclaim(void)
 	u64 cap = dtfs_srv.cap_bytes;
 	u64 high = cap / 100 * dts_chunk_reclaim_high;
 
-	if (cap && atomic64_read(&dtfs_srv.used_bytes) >= high)
-		mod_delayed_work(system_wq, &dts_chunk_reclaim_work, 0);
+	if (READ_ONCE(dts_chunk_ready) && cap &&
+	    atomic64_read(&dtfs_srv.used_bytes) >= high)
+		mod_delayed_work(system_unbound_wq, &dts_chunk_reclaim_work, 0);
 }
 
 /*
@@ -1197,6 +1233,10 @@ int dts_chunk_init(void)
 	}
 	INIT_LIST_HEAD(&dts_chunk_lru);
 	spin_lock_init(&dts_chunk_lru_lock);
+	spin_lock(&dts_chunk_mag_lock);
+	dts_chunk_mag_nr = 0;
+	dts_chunk_mag_bytes = 0;
+	spin_unlock(&dts_chunk_mag_lock);
 	atomic64_set(&dts_chunk_bytes, 0);
 	atomic64_set(&dts_chunk_count, 0);
 	atomic64_set(&dts_chunk_mem_bytes, 0);
@@ -1289,7 +1329,7 @@ int dts_chunk_init(void)
 				(dts_chunk_hash_shared ? "shared" : "per-call"));
 		}
 	}
-	dts_chunk_ready = true;
+	WRITE_ONCE(dts_chunk_ready, true);
 	return 0;
 }
 
@@ -1302,9 +1342,9 @@ void dts_chunk_exit(void)
 	u64 leaked = 0, bytes = 0;
 	int cpu;
 
-	if (!dts_chunk_ready)
+	if (!READ_ONCE(dts_chunk_ready))
 		return;
-	dts_chunk_ready = false;
+	WRITE_ONCE(dts_chunk_ready, false);
 	cancel_delayed_work_sync(&dts_chunk_reclaim_work);
 	cancel_delayed_work_sync(&dts_chunk_retry_work);
 	if (dts_chunk_wb_wq) {
@@ -1321,6 +1361,10 @@ void dts_chunk_exit(void)
 		destroy_workqueue(dts_chunk_rel_wq);
 		dts_chunk_rel_wq = NULL;
 	}
+	/* Re-cancel after workqueue teardown in case an in-flight wb worker
+	 * re-armed retry/reclaim before seeing dts_chunk_ready == false. */
+	cancel_delayed_work_sync(&dts_chunk_reclaim_work);
+	cancel_delayed_work_sync(&dts_chunk_retry_work);
 	dts_chunk_all_write_lock(&guard);
 	for (b = 0; dts_chunk_htable && b < dts_chunk_hbuckets; b++) {
 		hlist_for_each_entry_safe(chunk, htmp, &dts_chunk_htable[b],
@@ -2138,6 +2182,16 @@ u64 dts_chunk_stat_count(void)
 u64 dts_chunk_stat_mem_bytes(void)
 {
 	return atomic64_read(&dts_chunk_mem_bytes);
+}
+
+u64 dts_chunk_stat_mag_bytes(void)
+{
+	u64 bytes;
+
+	spin_lock(&dts_chunk_mag_lock);
+	bytes = dts_chunk_mag_bytes;
+	spin_unlock(&dts_chunk_mag_lock);
+	return bytes;
 }
 
 u64 dts_chunk_stat_evictions(void)

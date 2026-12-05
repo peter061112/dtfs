@@ -270,6 +270,48 @@ fn contract_field(key: &str) -> Option<&'static str> {
         .find_map(|(parameter, field)| (*parameter == key).then_some(*field))
 }
 
+const FUSE_V2_PARAMS: &[&str] = &[
+    "fuse_engine",
+    "data_plane",
+    "clientd_addr",
+    "rpc_endpoint",
+    "cache_dir",
+    "allow_other",
+    "allow_weakened_fsync",
+    "fuse_passthrough",
+    "fuse_io_uring",
+    "fuse_splice",
+    "metrics_listen",
+    "coherence_endpoint",
+];
+
+const FUSE_V2_ONLY_PARAMS: &[&str] = &[
+    "clientd_addr",
+    "cache_dir",
+    "fuse_passthrough",
+    "fuse_io_uring",
+    "fuse_splice",
+    "metrics_listen",
+    "coherence_endpoint",
+];
+
+/// True when `driver == "fuse"` and the StorageClass parameters opt into the
+/// FUSE v2 Direct-BOS data plane (mirroring `dtfs-csi`'s `is_fuse_v2_params`).
+pub(crate) fn is_fuse_v2_params(parameters: &BTreeMap<String, String>, driver: &str) -> bool {
+    driver == "fuse"
+        && parameters.get("fuse_engine").map(String::as_str) != Some("legacy")
+        && parameters.get("data_plane").map(String::as_str) != Some("legacy")
+        && (matches!(
+            parameters.get("fuse_engine").map(String::as_str),
+            Some("v2" | "auto")
+        ) || matches!(
+            parameters.get("data_plane").map(String::as_str),
+            Some("embedded" | "clientd")
+        ) || FUSE_V2_ONLY_PARAMS
+            .iter()
+            .any(|key| parameters.contains_key(*key)))
+}
+
 /// Validate and canonicalize the A01 mount-contract parameters for `driver`.
 /// `overrides` (per-PVC `dtfs.io/` annotations) win over `parameters`, the
 /// same precedence `snap-from` uses. Only present fields are returned, so a
@@ -318,7 +360,8 @@ pub(crate) fn mount_contract_attributes(
         checked.insert(field, value);
     }
     if !checked.is_empty() {
-        validate_mount_contract_driver(driver, &checked)?;
+        let fuse_v2_capable = is_fuse_v2_params(parameters, driver);
+        validate_mount_contract_driver(driver, fuse_v2_capable, &checked)?;
     }
     Ok(checked
         .into_iter()
@@ -331,6 +374,7 @@ pub(crate) fn mount_contract_attributes(
 /// `--cache-profile`, and driver=bind can express none of them.
 fn validate_mount_contract_driver(
     driver: &str,
+    fuse_v2_capable: bool,
     checked: &BTreeMap<&'static str, &str>,
 ) -> Result<(), String> {
     let fsync = checked.get("fsync").copied();
@@ -365,7 +409,10 @@ fn validate_mount_contract_driver(
                         .into(),
                 );
             }
-            if exclusive == Some("true") && profile != Some("isolated-writeback") {
+            if exclusive == Some("true")
+                && !fuse_v2_capable
+                && profile != Some("isolated-writeback")
+            {
                 return Err(
                     "exclusive=true requires cache_profile=isolated-writeback on the FUSE driver"
                         .into(),
@@ -377,8 +424,9 @@ fn validate_mount_contract_driver(
 }
 
 /// Validate non-contract StorageClass parameters (`bind_profile`, `bind_base`,
-/// `local_meta`, `rpc_slots`, `cache_bytes`, rate limits) and return the
-/// validated attributes to propagate onto dynamically provisioned PVs.
+/// `local_meta`, `rpc_slots`, `cache_bytes`, rate limits, FUSE v2 & pool
+/// parameters) and return the validated attributes to propagate onto
+/// dynamically provisioned PVs.
 pub(crate) fn extra_volume_attributes(
     parameters: &BTreeMap<String, String>,
     driver: &str,
@@ -482,6 +530,189 @@ pub(crate) fn extra_volume_attributes(
             attrs.insert(key.into(), value.clone());
         }
     }
+
+    // FUSE v2 Direct-BOS StorageClass parameters (mirroring dtfs-csi validate_parameters).
+    if let Some(v) = parameters.get("fuse_engine") {
+        if !matches!(v.as_str(), "auto" | "v2" | "legacy") {
+            return Err("fuse_engine must be auto, v2, or legacy".into());
+        }
+        attrs.insert("fuse_engine".into(), v.clone());
+    }
+    if let Some(v) = parameters.get("data_plane") {
+        if !matches!(v.as_str(), "auto" | "embedded" | "clientd" | "legacy") {
+            return Err("data_plane must be auto, embedded, clientd, or legacy".into());
+        }
+        attrs.insert("data_plane".into(), v.clone());
+    }
+    if let Some(v) = parameters.get("clientd_addr") {
+        v.parse::<std::net::SocketAddr>()
+            .map_err(|_| "clientd_addr must be a valid IP:port SocketAddr".to_owned())?;
+        attrs.insert("clientd_addr".into(), v.clone());
+    }
+    if let Some(v) = parameters.get("rpc_endpoint") {
+        let valid = !v.is_empty()
+            && v.len() <= 512
+            && !v.chars().any(|c| c.is_whitespace() || c == '\0')
+            && match v.split_once("://") {
+                Some((scheme, rest)) => {
+                    matches!(scheme, "http" | "https") && !rest.trim_end_matches('/').is_empty()
+                }
+                None => !v.trim_end_matches('/').is_empty() && !v.contains('/'),
+            };
+        if !valid {
+            return Err("invalid rpc_endpoint".into());
+        }
+        attrs.insert("rpc_endpoint".into(), v.clone());
+    }
+    if let Some(v) = parameters.get("cache_dir") {
+        if canonical_absolute_path(v).as_deref() != Some(v.as_str()) {
+            return Err("cache_dir must be a canonical absolute non-root path".into());
+        }
+        attrs.insert("cache_dir".into(), v.clone());
+    }
+    if let Some(v) = parameters.get("allow_other") {
+        if !matches!(v.as_str(), "true" | "false") {
+            return Err("allow_other must be true or false".into());
+        }
+        attrs.insert("allow_other".into(), v.clone());
+    }
+    if let Some(v) = parameters.get("allow_weakened_fsync") {
+        if !matches!(v.as_str(), "true" | "false") {
+            return Err("allow_weakened_fsync must be true or false".into());
+        }
+        attrs.insert("allow_weakened_fsync".into(), v.clone());
+    }
+    for key in ["fuse_passthrough", "fuse_io_uring", "fuse_splice"] {
+        if let Some(v) = parameters.get(key) {
+            if !matches!(v.as_str(), "auto" | "on" | "off") {
+                return Err(format!("{key} must be auto, on, or off"));
+            }
+            attrs.insert(key.into(), v.clone());
+        }
+    }
+    if let Some(v) = parameters.get("metrics_listen") {
+        v.parse::<std::net::SocketAddr>()
+            .map_err(|_| "metrics_listen must be a valid IP:port SocketAddr".to_owned())?;
+        attrs.insert("metrics_listen".into(), v.clone());
+    }
+    if let Some(v) = parameters.get("coherence_endpoint") {
+        if !matches!(v.as_str(), "off" | "none" | "false") {
+            let rest = v
+                .strip_prefix("http://")
+                .or_else(|| v.strip_prefix("https://"))
+                .unwrap_or(v.as_str());
+            if rest.is_empty()
+                || rest.contains("://")
+                || rest.chars().any(|c| c.is_whitespace() || c == '\0')
+                || !rest.contains(':')
+            {
+                return Err(
+                    "coherence_endpoint must be off or a valid host:port / http(s)://host:port"
+                        .into(),
+                );
+            }
+        }
+        attrs.insert("coherence_endpoint".into(), v.clone());
+    }
+    if let Some(v) = parameters.get("data_transport") {
+        if !matches!(
+            v.as_str(),
+            "raw-http" | "raw-batch-http" | "raw-rw-batch-http"
+        ) {
+            return Err(format!("invalid data_transport {v:?}"));
+        }
+        if driver != "fuse" {
+            return Err("data_transport requires driver=fuse".into());
+        }
+        attrs.insert("data_transport".into(), v.clone());
+    }
+    if let Some(v) = parameters.get("max_inflight") {
+        let inflight = v
+            .parse::<u64>()
+            .map_err(|_| format!("invalid max_inflight {v:?}"))?;
+        if !(1..=64).contains(&inflight) {
+            return Err("max_inflight must be 1..64".into());
+        }
+        if driver != "fuse" {
+            return Err("max_inflight requires driver=fuse".into());
+        }
+        attrs.insert("max_inflight".into(), v.clone());
+    }
+    if let Some(v) = parameters.get("rpc_connections") {
+        let conns = v
+            .parse::<u64>()
+            .map_err(|_| format!("invalid rpc_connections {v:?}"))?;
+        if !(1..=64).contains(&conns) {
+            return Err("rpc_connections must be 1..=64".into());
+        }
+        if driver != "fuse" {
+            return Err("rpc_connections requires driver=fuse".into());
+        }
+        attrs.insert("rpc_connections".into(), v.clone());
+    }
+    if let Some(v) = parameters.get("fuse_workers") {
+        let workers = v
+            .parse::<u64>()
+            .map_err(|_| format!("invalid fuse_workers {v:?}"))?;
+        if !(1..=32).contains(&workers) {
+            return Err("fuse_workers must be 1..=32".into());
+        }
+        if driver != "fuse" {
+            return Err("fuse_workers requires driver=fuse".into());
+        }
+        attrs.insert("fuse_workers".into(), v.clone());
+    }
+    if let Some(v) = parameters.get("max_conn_pool") {
+        let pool = v
+            .parse::<u64>()
+            .map_err(|_| format!("invalid max_conn_pool {v:?}"))?;
+        if !(1..=512).contains(&pool) {
+            return Err("max_conn_pool must be 1..=512".into());
+        }
+        if driver == "bind" {
+            return Err("max_conn_pool is not supported with driver=bind".into());
+        }
+        attrs.insert("max_conn_pool".into(), v.clone());
+    }
+    for key in ["bos_max_concurrency", "bos_pool_idle_per_host"] {
+        if let Some(v) = parameters.get(key) {
+            let n = v
+                .parse::<u64>()
+                .map_err(|_| format!("invalid {key} {v:?}"))?;
+            if !(1..=1024).contains(&n) {
+                return Err(format!("{key} must be 1..=1024"));
+            }
+            if driver == "bind" {
+                return Err(format!("{key} is not supported with driver=bind"));
+            }
+            attrs.insert(key.into(), v.clone());
+        }
+    }
+
+    if driver != "fuse" {
+        if let Some(param) = FUSE_V2_PARAMS.iter().find(|key| parameters.contains_key(**key)) {
+            return Err(format!("{param} requires driver=fuse"));
+        }
+    } else {
+        let fuse_engine = parameters.get("fuse_engine").map(String::as_str);
+        let data_plane = parameters.get("data_plane").map(String::as_str);
+        if fuse_engine == Some("v2") && data_plane == Some("legacy") {
+            return Err("fuse_engine=v2 conflicts with data_plane=legacy".into());
+        }
+        if fuse_engine == Some("legacy") && matches!(data_plane, Some("embedded" | "clientd")) {
+            return Err("fuse_engine=legacy conflicts with FUSE v2 data_plane".into());
+        }
+        if data_plane == Some("embedded") && parameters.contains_key("clientd_addr") {
+            return Err("clientd_addr cannot be used with data_plane=embedded".into());
+        }
+        if (fuse_engine == Some("legacy") || data_plane == Some("legacy"))
+            && FUSE_V2_ONLY_PARAMS
+                .iter()
+                .any(|key| parameters.contains_key(*key))
+        {
+            return Err("FUSE v2 parameters conflict with legacy engine/data_plane".into());
+        }
+    }
     Ok(attrs)
 }
 
@@ -581,15 +812,24 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
                 config.csidata.server_mode
             ));
         }
-        if !matches!(config.csidata.driver.as_str(), "kernel" | "bind") {
+        if !matches!(config.csidata.driver.as_str(), "kernel" | "bind" | "fuse") {
             return Err(format!(
-                "csidata.driver must be kernel or bind, got {}",
+                "csidata.driver must be kernel, bind, or fuse, got {}",
                 config.csidata.driver
             ));
         }
         if config.csidata.server_mode == "fs" && config.csidata.driver != "bind" {
             return Err(
                 "csidata.server_mode=fs requires csidata.driver=bind (kernel v1 stack)".into(),
+            );
+        }
+        if config.csidata.driver == "fuse"
+            && !is_fuse_v2_params(&config.storage_class.parameters, "fuse")
+        {
+            return Err(
+                "csidata.driver=fuse requires FUSE v2 StorageClass parameters \
+                 (e.g. fuse_engine=v2 or data_plane=embedded)"
+                    .into(),
             );
         }
         if !is_dns1123_subdomain(&config.csidata.token_secret) {
@@ -2993,6 +3233,147 @@ mod tests {
                 "bind",
                 BTreeMap::from([("bind_profile".into(), "../bad".into())]),
                 "invalid bind_profile",
+            ),
+        ] {
+            let err = extra_volume_attributes(&params, driver).unwrap_err();
+            assert!(err.contains(needle), "{driver} {params:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn fuse_v2_bos_storageclass_parameters_validate_and_render_with_csidata() {
+        let bos_fuse_params = BTreeMap::from([
+            ("csidata".into(), "true".into()),
+            ("driver".into(), "fuse".into()),
+            ("fuse_engine".into(), "v2".into()),
+            ("data_plane".into(), "embedded".into()),
+            ("rpc_endpoint".into(), "192.0.2.10:7941".into()),
+            ("cache_dir".into(), "/data/dtfs-fuse-v2-cache".into()),
+            ("exclusive".into(), "true".into()),
+            ("allow_other".into(), "true".into()),
+            ("allow_weakened_fsync".into(), "true".into()),
+            ("fuse_io_uring".into(), "on".into()),
+            ("fuse_splice".into(), "on".into()),
+            ("metrics_listen".into(), "127.0.0.1:0".into()),
+            ("coherence_endpoint".into(), "http://192.0.2.10:7940".into()),
+        ]);
+        assert!(is_fuse_v2_params(&bos_fuse_params, "fuse"));
+
+        // FUSE v2 allows exclusive=true without cache_profile=isolated-writeback.
+        let contract =
+            mount_contract_attributes(&bos_fuse_params, &BTreeMap::new(), "fuse").unwrap();
+        assert_eq!(contract.get("exclusive").map(String::as_str), Some("true"));
+
+        // Legacy FUSE (no FUSE v2 parameters) still requires cache_profile=isolated-writeback.
+        let legacy_exclusive = BTreeMap::from([("exclusive".into(), "true".into())]);
+        let err =
+            mount_contract_attributes(&legacy_exclusive, &BTreeMap::new(), "fuse").unwrap_err();
+        assert!(err.contains("isolated-writeback"), "{err}");
+
+        // extra_volume_attributes propagates every FUSE v2 StorageClass parameter.
+        let extra = extra_volume_attributes(&bos_fuse_params, "fuse").unwrap();
+        for (k, v) in [
+            ("fuse_engine", "v2"),
+            ("data_plane", "embedded"),
+            ("rpc_endpoint", "192.0.2.10:7941"),
+            ("cache_dir", "/data/dtfs-fuse-v2-cache"),
+            ("allow_other", "true"),
+            ("allow_weakened_fsync", "true"),
+            ("fuse_io_uring", "on"),
+            ("fuse_splice", "on"),
+            ("metrics_listen", "127.0.0.1:0"),
+            ("coherence_endpoint", "http://192.0.2.10:7940"),
+        ] {
+            assert_eq!(extra.get(k).map(String::as_str), Some(v), "missing {k}");
+        }
+
+        // Full csidata rpc + driver=fuse config with FUSE v2 parameters renders and validates.
+        let mut config = fixture_csidata_config();
+        config.csidata.server_mode = "rpc".into();
+        config.csidata.driver = "fuse".into();
+        config.storage_class.parameters = bos_fuse_params.clone();
+        assert!(parse_config_str(&serde_json::to_string(&config).unwrap()).is_ok());
+        let dir = temp_dir("csidata-rpc-fuse-v2");
+        write_rendered(&config, &dir).unwrap();
+        validate_rendered(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Legacy fuse_engine/data_plane on csidata.driver=fuse is rejected.
+        let mut legacy_cfg = fixture_csidata_config();
+        legacy_cfg.csidata.server_mode = "rpc".into();
+        legacy_cfg.csidata.driver = "fuse".into();
+        legacy_cfg.storage_class.parameters =
+            BTreeMap::from([("fuse_engine".into(), "legacy".into())]);
+        assert!(parse_config_str(&serde_json::to_string(&legacy_cfg).unwrap()).is_err());
+
+        // Pool & FUSE tuning parameters propagate cleanly on fuse and fail closed on invalid inputs.
+        let tuning = BTreeMap::from([
+            ("data_transport".into(), "raw-batch-http".into()),
+            ("max_inflight".into(), "16".into()),
+            ("rpc_connections".into(), "8".into()),
+            ("fuse_workers".into(), "12".into()),
+            ("max_conn_pool".into(), "64".into()),
+            ("bos_max_concurrency".into(), "32".into()),
+            ("bos_pool_idle_per_host".into(), "16".into()),
+            ("fuse_passthrough".into(), "auto".into()),
+        ]);
+        let tuning_extra = extra_volume_attributes(&tuning, "fuse").unwrap();
+        assert_eq!(tuning_extra.len(), tuning.len());
+
+        // Invalid values, wrong drivers, and legacy conflicts fail closed.
+        for (driver, params, needle) in [
+            ("fuse", BTreeMap::from([("fuse_engine".into(), "v3".into())]), "fuse_engine"),
+            ("fuse", BTreeMap::from([("data_plane".into(), "direct".into())]), "data_plane"),
+            ("fuse", BTreeMap::from([("clientd_addr".into(), "not-addr".into())]), "clientd_addr"),
+            ("fuse", BTreeMap::from([("rpc_endpoint".into(), "ftp://10.0.0.1:7941".into())]), "rpc_endpoint"),
+            ("fuse", BTreeMap::from([("cache_dir".into(), "rel/path".into())]), "cache_dir"),
+            ("fuse", BTreeMap::from([("allow_other".into(), "yes".into())]), "allow_other"),
+            ("fuse", BTreeMap::from([("allow_weakened_fsync".into(), "1".into())]), "allow_weakened_fsync"),
+            ("fuse", BTreeMap::from([("fuse_io_uring".into(), "true".into())]), "fuse_io_uring"),
+            ("fuse", BTreeMap::from([("metrics_listen".into(), "bad".into())]), "metrics_listen"),
+            ("fuse", BTreeMap::from([("coherence_endpoint".into(), "ftp://1.2.3.4:7940".into())]), "coherence_endpoint"),
+            ("fuse", BTreeMap::from([("data_transport".into(), "json".into())]), "data_transport"),
+            ("fuse", BTreeMap::from([("max_inflight".into(), "65".into())]), "max_inflight"),
+            ("fuse", BTreeMap::from([("rpc_connections".into(), "0".into())]), "rpc_connections"),
+            ("fuse", BTreeMap::from([("fuse_workers".into(), "33".into())]), "fuse_workers"),
+            ("fuse", BTreeMap::from([("max_conn_pool".into(), "513".into())]), "max_conn_pool"),
+            ("fuse", BTreeMap::from([("bos_max_concurrency".into(), "1025".into())]), "bos_max_concurrency"),
+            ("bind", BTreeMap::from([("max_conn_pool".into(), "8".into())]), "driver=bind"),
+            ("bind", BTreeMap::from([("bos_max_concurrency".into(), "8".into())]), "driver=bind"),
+            ("kernel", BTreeMap::from([("fuse_engine".into(), "v2".into())]), "requires driver=fuse"),
+            ("kernel", BTreeMap::from([("cache_dir".into(), "/data/cache".into())]), "requires driver=fuse"),
+            ("kernel", BTreeMap::from([("fuse_workers".into(), "4".into())]), "requires driver=fuse"),
+            (
+                "fuse",
+                BTreeMap::from([
+                    ("fuse_engine".into(), "v2".into()),
+                    ("data_plane".into(), "legacy".into()),
+                ]),
+                "conflicts",
+            ),
+            (
+                "fuse",
+                BTreeMap::from([
+                    ("fuse_engine".into(), "legacy".into()),
+                    ("data_plane".into(), "embedded".into()),
+                ]),
+                "conflicts",
+            ),
+            (
+                "fuse",
+                BTreeMap::from([
+                    ("data_plane".into(), "embedded".into()),
+                    ("clientd_addr".into(), "127.0.0.1:7945".into()),
+                ]),
+                "clientd_addr",
+            ),
+            (
+                "fuse",
+                BTreeMap::from([
+                    ("fuse_engine".into(), "legacy".into()),
+                    ("cache_dir".into(), "/data/cache".into()),
+                ]),
+                "conflict",
             ),
         ] {
             let err = extra_volume_attributes(&params, driver).unwrap_err();

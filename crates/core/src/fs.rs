@@ -4,6 +4,16 @@ use crate::{
     budget::{Budget, Reservation},
     checkpoint_codec,
     checkpoint_delta::{self, CheckpointDelta, InodePages, PageEdit},
+    direct::{
+        format_s3_etag, is_valid_digest, DirectCommitBatchReply, DirectCommitBatchRequest,
+        DirectObjectLoc, DirectPageOverlay, DirectReadExtent, DirectReadPlan, DirectReadPlanItem,
+        DirectS3Conditions, DirectS3CopyObjectRequest, DirectS3ListItem,
+        DirectS3ListObjectsRequest, DirectS3MakeDirRequest, DirectS3PublishObjectRequest,
+        DirectS3StageAppendRequest, DirectS3StagePublishRequest, DirectS3StatPathReply,
+        DirectWriteCommitResult, DIRECT_MAX_CHECK_DIGESTS, DIRECT_MAX_COMMIT_PACKS,
+        DIRECT_MAX_COMMIT_WRITES, DIRECT_MAX_READ_PLAN_ITEMS, DIRECT_S3_MAX_LIST_KEYS,
+        DIRECT_S3_MAX_PUBLISH_CHUNKS,
+    },
     fencing,
     hot::HotCounts,
     model::*,
@@ -70,6 +80,14 @@ const GROUP_DONOR_REFILL_STEPS: usize = 64;
 const GROUP_DONOR_READS: u64 = 4;
 // An index entry can outlive its original group when the same digest is reused.
 const PACK_LOCATION_BYTES: usize = 512;
+// Recovery accepts valid dense Direct-BOS pack tables already bounded by the
+// decoded JSON `metadata_bytes` limit (~175 B JSON, ~216 B RAM per entry).
+const PACK_LOCATION_RECOVER_BYTES: usize = 256;
+/// Maximum forward jump allowed for a client-supplied `OP_INO_LEASE` `min_base`
+/// above `tree.next_ino` so a remote client cannot exhaust `u64` inode space.
+const MAX_INO_LEASE_MIN_BASE_JUMP: u64 = 1u64 << 32;
+/// Default TTL (24 h) for unpublished Direct-S3 staging handles (`stage_begin_direct`).
+pub const S3_STAGE_TTL_NS: u64 = 24 * 3600 * 1_000_000_000;
 const PINNED_GROUP_BYTES: u64 = 128;
 const OVERLAY_RECORD: usize = 1 + OVERLAY_PAGE;
 const OVERLAY_MAGIC: &[u8; 8] = b"DTSOVL\0\x01";
@@ -111,6 +129,23 @@ fn remove_groups(groups: &mut Arc<BTreeMap<u64, String>>, first: u64, last: u64)
         groups.remove(&key);
     }
     removed
+}
+
+/// Result of an atomic direct S3 object publication (`publish_direct_object`,
+/// `stage_publish_direct`, or `copy_direct_object`).
+#[derive(Debug, Clone)]
+pub struct PublishDirectOutcome {
+    /// Non-zero HTTP precondition status (412) when a condition failed without mutating.
+    pub precondition_status: u16,
+    pub precondition_code: Option<&'static str>,
+    pub precondition_message: Option<&'static str>,
+    pub stat: Option<Stat>,
+    pub etag: Option<String>,
+    pub parent_ino: u64,
+    pub replaced_ino: Option<u64>,
+    pub dir_gen: u64,
+    pub new_gen: u64,
+    pub name: String,
 }
 
 fn has_group_overlay(inode: &Inode, index: u64, offset: usize, len: usize) -> bool {
@@ -461,6 +496,7 @@ impl PreparedRawExtentWrite<'_> {
 struct ReadLayout {
     file_size: u64,
     bases: Arc<BTreeMap<u64, String>>,
+    valid_lens: Arc<BTreeMap<u64, u32>>,
     overlays: Arc<BTreeMap<u64, String>>,
     groups: Arc<BTreeMap<u64, String>>,
 }
@@ -469,6 +505,7 @@ impl From<&Inode> for ReadLayout {
         Self {
             file_size: inode.stat.size,
             bases: inode.chunks.clone(),
+            valid_lens: inode.chunk_valid_lens.clone(),
             overlays: inode.overlays.clone(),
             groups: inode.overlay_groups.clone(),
         }
@@ -674,7 +711,8 @@ pub fn read_peer_extent_body(chunks: &Chunks, extent: &PeerReadExtent) -> Result
     }
     if let (Some(hash), None) = (extent.base.as_deref(), extent.overlay.as_deref()) {
         let bytes = chunks.get(hash)?;
-        if extent.offset + extent.size <= bytes.len() {
+        let valid = bytes.len().min(extent.extent_size);
+        if extent.offset + extent.size <= valid {
             return Ok(PeerReadBody::Shared(PeerReadSlice {
                 bytes,
                 offset: extent.offset,
@@ -682,7 +720,7 @@ pub fn read_peer_extent_body(chunks: &Chunks, extent: &PeerReadExtent) -> Result
             }));
         }
         let mut output = zeroed_read_buffer(extent.size)?;
-        copy_base_prefix(&bytes, extent.offset, &mut output);
+        copy_base_prefix(&bytes[..valid], extent.offset, &mut output);
         return Ok(PeerReadBody::Owned(output));
     }
     let mut output = zeroed_read_buffer(extent.size)?;
@@ -690,6 +728,7 @@ pub fn read_peer_extent_body(chunks: &Chunks, extent: &PeerReadExtent) -> Result
         chunks,
         extent.base.as_deref(),
         extent.overlay.as_deref(),
+        extent.extent_size,
         extent.extent_size,
         extent.offset,
         &mut output,
@@ -710,26 +749,31 @@ fn copy_extent(
     chunks: &Chunks,
     base: Option<&str>,
     overlay: Option<&str>,
-    extent_size: usize,
+    file_extent_size: usize,
+    base_valid_len: usize,
     offset: usize,
     output: &mut [u8],
 ) -> Result<()> {
     let single_page = offset / OVERLAY_PAGE == (offset + output.len() - 1) / OVERLAY_PAGE;
     if let Some(hash) = overlay.filter(|_| single_page) {
         let bytes = chunks.get(hash)?;
-        if PackedPages::decode(&bytes, extent_size)?.apply(offset, output) == output.len() {
+        if PackedPages::decode(&bytes, file_extent_size)?.apply(offset, output) == output.len() {
             return Ok(());
         }
     }
     if let Some(hash) = base {
-        // Performance policy reads only the requested base slice from local
-        // disk; verify mode/remote materialization keeps the whole verified read.
-        let slice = chunks.get_slice(hash, offset, output.len())?;
-        output[..slice.len()].copy_from_slice(&slice);
+        // Respect `base_valid_len` (which incorporates any pure-metadata
+        // `chunk_valid_lens` ceiling from non-1MiB truncate shrinks) so bytes
+        // beyond the truncated tail read back as zeroes even after extend.
+        let valid = base_valid_len.saturating_sub(offset).min(output.len());
+        if valid > 0 {
+            let slice = chunks.get_slice(hash, offset, valid)?;
+            output[..slice.len()].copy_from_slice(&slice);
+        }
     }
     if let Some(hash) = overlay.filter(|_| !single_page) {
         let bytes = chunks.get(hash)?;
-        PackedPages::decode(&bytes, extent_size)?.apply(offset, output);
+        PackedPages::decode(&bytes, file_extent_size)?.apply(offset, output);
     }
     Ok(())
 }
@@ -897,7 +941,8 @@ pub struct PreparedCheckpoint {
     segment_parallel: usize,
     /// D11-A: change stamps captured with the frozen tree, the reuse state of
     /// the last full publish, and the slot this publication reports into.
-    range_gen: Arc<Vec<u64>>,
+    #[allow(dead_code)]
+    range_gen: Arc<BTreeMap<u64, u64>>,
     published_segments: Option<Arc<PublishedSegments>>,
     segments_outcome: Option<Arc<OnceLock<SegmentsOutcome>>>,
     /// Admission v2 tier 1: shared with the owning `Fs`; encode phases add
@@ -907,6 +952,10 @@ pub struct PreparedCheckpoint {
     /// *before* each object PUT so the metadata GC can protect in-flight
     /// segments that are not yet reachable from `metadata/current`.
     inflight_metadata: Option<std::sync::Arc<std::sync::Mutex<BTreeSet<String>>>>,
+    /// A05-C1 incremental-checkpoint breadcrumb `(hex64_digest, json_bytes)`
+    /// captured under `fs.lock()` and staged to the local metadata disk in
+    /// `encode_timed()` strictly AFTER `fs.lock()` is released.
+    incremental_breadcrumb: Option<(String, Vec<u8>)>,
 }
 
 /// Encoded checkpoint bytes awaiting publication. The encode/upload phases
@@ -936,7 +985,7 @@ impl PendingPublish {
 /// full encode.
 struct PublishedSegments {
     segment_inodes: usize,
-    range_gen: Vec<u64>,
+    range_gen: BTreeMap<u64, u64>,
     live: BTreeMap<u64, (crate::checkpoint_segments::SegmentRef, usize)>,
     snapshots: BTreeMap<
         String,
@@ -999,6 +1048,14 @@ fn time_checkpoint_phase<T>(elapsed: &mut Duration, run: impl FnOnce() -> Result
     result
 }
 
+struct DeferredPackPrune {
+    cutoff_seq: u64,
+    pending_capture_pins: Vec<Arc<BTreeSet<String>>>,
+    volatile_snapshot_trees: Vec<Arc<Tree>>,
+    pinned_handle_inodes: Vec<Arc<Inode>>,
+    extra_digests: BTreeSet<String>,
+}
+
 struct PreparedFullCheckpoint {
     /// Shared with `Fs::pending_frozen` while a deferred capture is staged so
     /// pressure GC can derive the same live set without another tree copy.
@@ -1008,7 +1065,11 @@ struct PreparedFullCheckpoint {
     /// `None` until the deferred derivation in `persist_phases` fills it.
     live: Option<Arc<BTreeSet<String>>>,
     /// D11-A: per-inode-range change stamps captured with `metadata`.
-    range_gen: Arc<Vec<u64>>,
+    range_gen: Arc<BTreeMap<u64, u64>>,
+    /// When `live` derivation was deferred out of `capture_full_checkpoint`,
+    /// carries the `pack_seq` cutoff and captured pin sources so
+    /// `persist_phases` prunes pre-cutoff dead pack locations off-lock.
+    deferred_pack_prune: Option<DeferredPackPrune>,
 }
 
 #[derive(Clone)]
@@ -1440,13 +1501,28 @@ impl PreparedCheckpoint {
         (result, timings)
     }
 
-    /// Run every lock-free phase (data, pack map, segments, encode) and
-    /// return the publication payload; `None` when the capture turned out to
-    /// be a no-op (e.g. a delta fell through to nothing).
+    /// Optional incremental-checkpoint breadcrumb `(digest, bytes)` waiting to
+    /// be staged to local disk off-lock during `encode_timed()`.
+    pub fn incremental_breadcrumb(&self) -> Option<(&str, &[u8])> {
+        self.incremental_breadcrumb
+            .as_ref()
+            .map(|(digest, bytes)| (digest.as_str(), bytes.as_slice()))
+    }
+
+    /// Run every lock-free phase (breadcrumb stage, data, pack map, segments,
+    /// encode) and return the publication payload; `None` when the capture
+    /// turned out to be a no-op (e.g. a delta fell through to nothing).
     pub fn encode_timed(
         &mut self,
         timings: &mut CheckpointTimings,
     ) -> Result<Option<PendingPublish>> {
+        // Stage the A05-C1 incremental-checkpoint breadcrumb strictly off-lock
+        // (before any data/segment/manifest upload or pointer commit) so
+        // `prepare_checkpoint()` never blocks exclusive `fs.lock()` waiting on
+        // the disk-paced `dtfs-meta-stage` worker.
+        if let Some((inc_digest, inc_bytes)) = self.incremental_breadcrumb.take() {
+            self.chunks.stage_metadata_blob(&inc_digest, &inc_bytes);
+        }
         self.persist_phases(timings)
     }
 
@@ -1505,23 +1581,65 @@ impl PreparedCheckpoint {
             }
             full.live = Some(live);
         }
+        if let Some(prune) = self
+            .full
+            .as_mut()
+            .and_then(|full| full.deferred_pack_prune.take())
+        {
+            if let Some(live) = self.full.as_ref().and_then(|full| full.live.as_ref()) {
+                time_checkpoint_phase(&mut timings.pack_map, || {
+                    let extra_pins = if !prune.volatile_snapshot_trees.is_empty()
+                        || !prune.pinned_handle_inodes.is_empty()
+                        || !prune.extra_digests.is_empty()
+                    {
+                        let mut pins = prune.extra_digests;
+                        for tree in &prune.volatile_snapshot_trees {
+                            for inode in tree.inodes.values() {
+                                pins.extend(inode.chunk_hashes().cloned());
+                            }
+                        }
+                        for inode in &prune.pinned_handle_inodes {
+                            pins.extend(inode.chunk_hashes().cloned());
+                        }
+                        Some(pins)
+                    } else {
+                        None
+                    };
+                    let pending_capture_pins = &prune.pending_capture_pins;
+                    self.chunks
+                        .retain_pack_locations_before_seq_with(prune.cutoff_seq, |id| {
+                            live.contains(id)
+                                || self.durable.contains(id)
+                                || pending_capture_pins.iter().any(|set| set.contains(id))
+                                || extra_pins.as_ref().is_some_and(|pins| pins.contains(id))
+                        })?;
+                    Ok(())
+                })?;
+            }
+        }
         if let Some(draft) = &self.delta {
             time_checkpoint_phase(&mut timings.data, || {
                 self.persist_delta_pages(&draft.record)
             })?;
             if let Some(pending) = self.persist_page_delta(draft, timings)? {
+                self.durable = DurableChunks::default();
                 return Ok(Some(pending));
             }
         }
-        let full = self.full.as_ref().ok_or_else(|| {
-            Error::new(
+        if self.full.is_none() {
+            return Err(Error::new(
                 libc::EFBIG,
                 "sparse checkpoint exceeded reserved encoding bound",
-            )
-        })?;
+            ));
+        }
         if self.delta.is_none() {
+            let full = self.full.as_ref().expect("checked above");
             time_checkpoint_phase(&mut timings.data, || self.persist_chunks(full))?;
         }
+        // Drop frozen durable Arc refs completely outside `fs.lock()` now that
+        // deferred pack pruning and chunk persistence are complete.
+        self.durable = DurableChunks::default();
+        let full = self.full.as_ref().expect("checked above");
         let live = full
             .live
             .as_ref()
@@ -1529,6 +1647,12 @@ impl PreparedCheckpoint {
         let pack_locations = time_checkpoint_phase(&mut timings.pack_map, || {
             self.chunks.pack_locations(live)
         })?;
+        if pack_locations.len() > self.max_bytes / PACK_LOCATION_BYTES {
+            return Err(Error::new(
+                libc::EFBIG,
+                "checkpoint pack index exceeds metadata budget",
+            ));
+        }
         let schema = full.schema.max(if pack_locations.is_empty() {
             0
         } else {
@@ -1540,7 +1664,7 @@ impl PreparedCheckpoint {
             // the aggregate (manifest + every segment, snapshot trees
             // included) so a published root is always recoverable under the
             // same configuration.
-            let (manifest, segments_logical, segments_stored, published_segments) =
+            let (manifest, _segments_logical, segments_stored, published_segments) =
                 self.build_segment_manifest(full, schema, pack_locations, timings)?;
             let bytes = time_checkpoint_phase(&mut timings.encode, || {
                 checkpoint_codec::encode_v2(&manifest, self.max_bytes)
@@ -1551,14 +1675,15 @@ impl PreparedCheckpoint {
             // not-yet-durable bytes of this persist.
             self.pending_bytes
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            let logical_bound = checkpoint_codec::logical_size(&bytes)? + segments_logical;
+            let manifest_logical = checkpoint_codec::logical_size(&bytes)?;
             let full_stored_bytes = bytes.len() + segments_stored;
-            if logical_bound > self.max_bytes {
+            if manifest_logical > self.max_bytes || full_stored_bytes > self.max_bytes {
                 return Err(Error::new(
                     libc::EFBIG,
                     "checkpoint aggregate (manifest + segments) exceeds metadata budget",
                 ));
             }
+            let logical_bound = full_stored_bytes;
             return Ok(Some(PendingPublish {
                 bytes,
                 depth: 0,
@@ -1632,7 +1757,7 @@ impl PreparedCheckpoint {
             .filter(|published| published.segment_inodes == self.segment_inodes);
         // Slices to encode: (tree index, inode map, range start). Each slice
         // covers exactly one ino range; an empty range emits no segment.
-        let mut slices: Vec<(usize, &BTreeMap<u64, Arc<Inode>>, u64)> = Vec::new();
+        let mut slices: Vec<(usize, &InodeMap, u64)> = Vec::new();
         // Encode one inode range, bisecting at the median inode whenever the
         // per-segment budget rejects the piece (ENOMEM/EFBIG). The manifest
         // format already allows arbitrary `(first_ino, count)` refs — the
@@ -1642,7 +1767,7 @@ impl PreparedCheckpoint {
         // original error propagates (the server retry gate memos it as a
         // deterministic failure).
         fn encode_range(
-            map: &BTreeMap<u64, Arc<Inode>>,
+            map: &InodeMap,
             start: u64,
             end: u64,
             max_bytes: usize,
@@ -1695,9 +1820,9 @@ impl PreparedCheckpoint {
         // keys to discover a few dozen occupied groups). Cost is
         // O(groups * log N), not O(inodes).
         fn push_range_slices<'a>(
-            slices: &mut Vec<(usize, &'a BTreeMap<u64, Arc<Inode>>, u64)>,
+            slices: &mut Vec<(usize, &'a InodeMap, u64)>,
             tree: usize,
-            map: &'a BTreeMap<u64, Arc<Inode>>,
+            map: &'a InodeMap,
             width: u64,
         ) {
             let mut next = map.keys().next().copied();
@@ -1732,18 +1857,18 @@ impl PreparedCheckpoint {
                 // range once (the workers bisect again if it still does not
                 // fit).
                 let mut planned_groups: BTreeSet<u64> = BTreeSet::new();
-                let mut published_groups: BTreeSet<usize> = BTreeSet::new();
+                let mut published_groups: BTreeSet<u64> = BTreeSet::new();
                 for (start, (segment, logical)) in &published.live {
-                    let index = (*start / width) as usize;
+                    let index = *start / width;
                     published_groups.insert(index);
-                    let current = full.range_gen.get(index).copied().unwrap_or(0);
-                    let durable = published.range_gen.get(index).copied().unwrap_or(0);
+                    let current = full.range_gen.get(&index).copied().unwrap_or(0);
+                    let durable = published.range_gen.get(&index).copied().unwrap_or(0);
                     if current == durable {
                         reused_live.insert(*start, (segment.clone(), *logical));
                         reused_ranges += 1;
                         continue;
                     }
-                    let group_start = index as u64 * width;
+                    let group_start = index.saturating_mul(width);
                     let end = group_start.saturating_add(width);
                     if planned_groups.insert(group_start)
                         && full
@@ -1760,12 +1885,12 @@ impl PreparedCheckpoint {
                 // Ranges the last manifest had no ref for (new since then):
                 // encode only the dirty ones — a clean one was empty at the
                 // last publish and nothing touched it since.
-                for (index, &current) in full.range_gen.iter().enumerate() {
+                for (&index, &current) in full.range_gen.iter() {
                     if published_groups.contains(&index) {
                         continue;
                     }
-                    let start = index as u64 * width;
-                    let durable = published.range_gen.get(index).copied().unwrap_or(0);
+                    let start = index.saturating_mul(width);
+                    let durable = published.range_gen.get(&index).copied().unwrap_or(0);
                     if current == durable {
                         continue;
                     }
@@ -1955,17 +2080,8 @@ impl PreparedCheckpoint {
                 }),
             );
         }
-        // Rebuild the stamp vector to cover every live range: the captured
-        // stamps are sparse after a restart, and the next publish must
-        // classify each range explicitly instead of trusting vector length
-        // (the C7 companion guard).
-        let mut stamps = full.range_gen.as_ref().clone();
-        if let Some(&max_start) = live_refs.keys().max() {
-            let needed = (max_start / width) as usize + 1;
-            if stamps.len() < needed {
-                stamps.resize(needed, 0);
-            }
-        }
+        // Keep the sparse stamp map; clean ranges absent from the map default to 0.
+        let stamps = full.range_gen.as_ref().clone();
         let published = PublishedSegments {
             segment_inodes: self.segment_inodes,
             range_gen: stamps,
@@ -2135,6 +2251,140 @@ pub struct GroupOverwriteStats {
     pub compaction_failures: u64,
 }
 
+/// Cheap (< 100 us) COW snapshot of all `Fs` liveness inputs captured under a
+/// brief shared `fs.read()` guard so `data_gc_once` and `gc_local_from_snapshot`
+/// run 100% off-lock across multi-million-inode trees without stalling writers.
+pub struct LiveDataSnapshot {
+    pub tree_generation: u64,
+    pub staged_chunks: Vec<String>,
+    chunks: Arc<Chunks>,
+    tree: Tree,
+    snapshots: BTreeMap<String, Snapshot>,
+    durable_chunks: DurableChunks,
+    pending_checkpoint: Arc<BTreeSet<String>>,
+    pending_capture_pins: Vec<Arc<BTreeSet<String>>>,
+    volatile_snapshot_trees: Vec<Arc<Tree>>,
+    pending_live: Option<Arc<OnceLock<Arc<BTreeSet<String>>>>>,
+    pending_frozen: Option<Arc<Checkpoint>>,
+    group_write_pins: Vec<String>,
+    pinned_handle_inodes: Vec<Arc<Inode>>,
+    read_leases: Vec<Arc<PinnedRead>>,
+    parallel: usize,
+}
+
+impl LiveDataSnapshot {
+    pub fn tree_generation(&self) -> u64 {
+        self.tree_generation
+    }
+
+    pub fn chunks(&self) -> &Arc<Chunks> {
+        &self.chunks
+    }
+}
+
+fn derive_live_digests_off_lock(snap: &LiveDataSnapshot, include_durable: bool) -> BTreeSet<String> {
+    let pending_live_ready = snap.pending_live.as_ref().and_then(|slot| slot.get());
+    let mut trees = Vec::with_capacity(
+        1 + snap.snapshots.len()
+            + snap.volatile_snapshot_trees.len()
+            + snap
+                .pending_frozen
+                .as_ref()
+                .filter(|_| pending_live_ready.is_none() && snap.pending_live.is_some())
+                .map_or(0, |frozen| 1 + frozen.snapshots.len()),
+    );
+    trees.push(&snap.tree);
+    for snapshot in snap.snapshots.values() {
+        trees.push(snapshot.tree.as_ref());
+    }
+    for tree in &snap.volatile_snapshot_trees {
+        trees.push(tree.as_ref());
+    }
+    if pending_live_ready.is_none() && snap.pending_live.is_some() {
+        if let Some(frozen) = &snap.pending_frozen {
+            trees.push(&frozen.tree);
+            for snapshot in frozen.snapshots.values() {
+                trees.push(snapshot.tree.as_ref());
+            }
+        }
+    }
+    let (mut digests, _schema) = Fs::live_chunk_set_for_trees_parallel(&trees, snap.parallel);
+    digests.extend(snap.pending_checkpoint.iter().cloned());
+    for pins in &snap.pending_capture_pins {
+        digests.extend(pins.iter().cloned());
+    }
+    if let Some(set) = pending_live_ready {
+        digests.extend(set.iter().cloned());
+    }
+    digests.extend(snap.group_write_pins.iter().cloned());
+    for inode in &snap.pinned_handle_inodes {
+        digests.extend(inode.chunk_hashes().cloned());
+    }
+    for lease in &snap.read_leases {
+        let layout = &lease.layout;
+        digests.extend(
+            layout
+                .bases
+                .values()
+                .chain(layout.overlays.values())
+                .chain(layout.groups.values())
+                .cloned(),
+        );
+    }
+    digests.extend(snap.staged_chunks.iter().cloned());
+    if include_durable {
+        snap.durable_chunks.extend_into(&mut digests);
+    }
+    digests
+}
+
+/// Derive all live backend data object keys (`chunks/<id>` and `group-packs/<pack>`)
+/// from a [`LiveDataSnapshot`] completely outside `Fs` locks, parallelized across
+/// COW 4096-inode pages.
+pub fn derive_live_backend_data_keys_off_lock(snap: &LiveDataSnapshot) -> BTreeSet<String> {
+    let digests = derive_live_digests_off_lock(snap, true);
+    backend_data_keys_for_digests_off_lock(&snap.chunks, &digests)
+}
+
+/// Resolve an explicit set of chunk digests into backend object keys
+/// (`chunks/<id>` and `group-packs/<pack>`) completely outside `Fs` locks.
+pub fn backend_data_keys_for_digests_off_lock(
+    chunks: &Chunks,
+    digests: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    if digests.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut keys = BTreeSet::new();
+    for id in digests {
+        keys.insert(format!("chunks/{id}"));
+    }
+    chunks.extend_pack_keys_for_live(digests, &mut keys);
+    keys
+}
+
+/// Progress returned by [`Fs::remove_tree_chunk`], allowing callers to release
+/// `fs.lock()` and yield between bounded unlink batches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveTreeProgress {
+    /// Unlinked `removed` leaves/directories; more entries remain under `root_ino`.
+    InProgress { removed: usize },
+    /// Unlinked `removed` entries including the target `(parent_ino, name)` itself.
+    Done { removed: usize },
+}
+
+/// Run volatile RAM pruning and local disk cache GC against a [`LiveDataSnapshot`]
+/// completely outside `Fs` locks. Returns `Ok(0)` immediately without walking the
+/// tree or calling `fs::read_dir` when `chunks.has_local_or_volatile_data()` is `false`.
+pub fn gc_local_from_snapshot(chunks: &Chunks, snap: &LiveDataSnapshot) -> Result<u64> {
+    if !chunks.has_local_or_volatile_data() {
+        return Ok(0);
+    }
+    let live = derive_live_digests_off_lock(snap, false);
+    chunks.prune_volatile(|id| live.contains(id))?;
+    chunks.gc_local(&live)
+}
+
 /// A05 P1 degraded snapshot: visible and clonable locally while it waits for
 /// the next successful checkpoint to make its adoption durable.
 #[derive(Clone, Debug)]
@@ -2146,6 +2396,15 @@ pub struct SnapshotLocalOnly {
     /// Transport-class failure that blocked the acknowledgement barrier;
     /// surfaced by snapshot status/list as the degraded reason.
     pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ZombieEntry {
+    since: Instant,
+    /// True while `(since, ino)` is queued in `Fs::zombie_order`. Cleared when
+    /// an expired zombie is skipped because it still holds a graced-open handle,
+    /// and restored if final close happens before wall-clock grace expiry.
+    queued: bool,
 }
 
 pub struct Fs {
@@ -2170,6 +2429,10 @@ pub struct Fs {
     group_pins: Arc<Budget>,
     handles: BTreeMap<u64, Handle>,
     handle_counts: HashMap<u64, usize>,
+    /// O(1) count of active writable handles (`O_WRONLY | O_RDWR`) keyed by
+    /// `(ino, uid)` so `commit_data_batch` avoids scanning `self.handles`.
+    writable_handles_by_ino: HashMap<(u64, u32), u32>,
+    pinned_handle_views: usize,
     read_leases: Vec<Weak<PinnedRead>>,
     group_write_pins: Vec<Weak<GroupWritePin>>,
     next_handle: u64,
@@ -2189,10 +2452,21 @@ pub struct Fs {
     /// `&mut Fs` so delayed writeback (`KEEP_MTIME` / `SET_MTIME`) never
     /// clobbers explicit `utimensat` or client write timestamps.
     active_write_mtime: crate::model::WriteMtime,
-    /// D11-A incremental persist: mono epoch and per-inode-range stamp
+    /// D11-A incremental persist: mono epoch and sparse per-inode-range stamp
     /// (`range_gen[ino / segment_inodes] = range_epoch` at the last touch).
+    /// Sparse `BTreeMap` prevents OOM even when `OP_INO_LEASE` advances `next_ino`.
     range_epoch: u64,
-    range_gen: Vec<u64>,
+    range_gen: BTreeMap<u64, u64>,
+    /// Pure-metadata Direct-BOS mode: server never performs BOS chunk RMW
+    /// (e.g. sub-chunk `fallocate` returns `EOPNOTSUPP`).
+    metadata_only: bool,
+    /// Volatile kernel snapshot trees (`OP_SNAPSHOT(45)`) pinned in memory so
+    /// `data_gc_once`, `retain_pack_locations`, and local GC never evict chunks
+    /// still referenced by an active volatile snapshot (S-P0-4).
+    volatile_snapshot_trees: BTreeMap<String, Arc<Tree>>,
+    /// Direct-S3 staging handles (`fh -> last_active_ns`) tracked for TTL GC
+    /// so abandoned multipart/staged uploads cannot leak handles or chunks.
+    staging_handles: BTreeMap<u64, u64>,
     /// Reuse state from the last successful full segmented publish.
     published_segments: Option<Arc<PublishedSegments>>,
     /// Outcome slot for the in-flight publication; consumed by
@@ -2237,11 +2511,20 @@ pub struct Fs {
     /// so `dirty_warn_total` counts warn episodes, not individual writes.
     dirty_warn_period: AtomicU64,
     /// Replaced/unlinked inodes kept openable until their grace expires.
-    zombies: BTreeMap<u64, Instant>,
+    zombies: BTreeMap<u64, ZombieEntry>,
+    /// FIFO expiration order (`Instant::now()` is monotonic on insert) so idle
+    /// sweeps check the oldest entry in O(1) and burst reaps drain in strictly
+    /// bounded chunks without rescanning unexpired zombies.
+    zombie_order: VecDeque<(Instant, u64)>,
     zombie_grace: Duration,
     zombie_created: u64,
     zombie_graced_opens: u64,
     zombie_reaped: u64,
+    /// Bounded LRU/FIFO set of recently unlinked & reaped inode numbers so
+    /// `commit_data_batch` distinguishes a permanently deleted inode (`unlinked=true`)
+    /// from a not-yet-applied `J_CREATE` race (`unlinked=false`).
+    removed_inos: HashSet<u64>,
+    removed_inos_order: VecDeque<u64>,
     /// Optional bounded hot-file read counter (mount-time blob push). Counting
     /// happens on the logical read entry points only; internal/prefetch reads
     /// stay unmetered.
@@ -2307,6 +2590,8 @@ impl Fs {
             group_pins,
             handles: BTreeMap::new(),
             handle_counts: HashMap::new(),
+            writable_handles_by_ino: HashMap::new(),
+            pinned_handle_views: 0,
             read_leases: Vec::new(),
             group_write_pins: Vec::new(),
             next_handle: first_handle,
@@ -2319,7 +2604,10 @@ impl Fs {
             durable_chunks: DurableChunks::default(),
             active_write_mtime: crate::model::WriteMtime::Now,
             range_epoch: 0,
-            range_gen: Vec::new(),
+            range_gen: BTreeMap::new(),
+            metadata_only: false,
+            volatile_snapshot_trees: BTreeMap::new(),
+            staging_handles: BTreeMap::new(),
             published_segments: None,
             pending_segments: None,
             pending_checkpoint: Arc::default(),
@@ -2341,10 +2629,13 @@ impl Fs {
             pending_reject_total: AtomicU64::new(0),
             dirty_warn_period: AtomicU64::new(0),
             zombies: BTreeMap::new(),
+            zombie_order: VecDeque::new(),
             zombie_grace,
             zombie_created: 0,
             zombie_graced_opens: 0,
             zombie_reaped: 0,
+            removed_inos: HashSet::new(),
+            removed_inos_order: VecDeque::new(),
             hot: None,
             retained_roots: VecDeque::with_capacity(DEFAULT_RETAIN_ROOTS),
             retain_roots_cap: DEFAULT_RETAIN_ROOTS,
@@ -2407,6 +2698,59 @@ impl Fs {
     pub fn hot_counts(&self) -> Option<&Arc<HotCounts>> {
         self.hot.as_ref()
     }
+    /// Configure pure-metadata Direct-BOS mode (disables server-side chunk RMW).
+    pub fn set_metadata_only(&mut self, metadata_only: bool) {
+        self.metadata_only = metadata_only;
+        self.chunks.set_metadata_only(metadata_only);
+    }
+    pub fn is_metadata_only(&self) -> bool {
+        self.metadata_only
+    }
+    /// Pin a volatile kernel snapshot (`OP_SNAPSHOT(45)`) tree so GC and
+    /// `retain_pack_locations` preserve its referenced BOS chunks/packs (S-P0-4).
+    pub fn pin_volatile_snapshot(&mut self, name: &str, tree: Arc<Tree>) {
+        self.volatile_snapshot_trees.insert(name.to_owned(), tree);
+    }
+    /// Release a volatile kernel snapshot pin when deleted (`OP_SNAPSHOT` DELETE).
+    pub fn unpin_volatile_snapshot(&mut self, name: &str) {
+        self.volatile_snapshot_trees.remove(name);
+    }
+    fn pack_location_limit(&self) -> usize {
+        self.limits.metadata_bytes as usize / PACK_LOCATION_BYTES
+    }
+    /// True if any direct S3 staging handles are currently tracked for TTL GC.
+    pub fn has_staging_handles(&self) -> bool {
+        !self.staging_handles.is_empty()
+    }
+    /// Reap abandoned Direct-S3 staging handles older than `ttl`, closing their
+    /// handles and reaping their unlinked staging inodes.
+    pub fn reap_expired_stages(&mut self, ttl: Duration) -> usize {
+        let ttl_ns = ttl.as_nanos().min(u64::MAX as u128) as u64;
+        self.reap_expired_stages_at(now_ns(), ttl_ns)
+    }
+    pub fn reap_expired_stages_at(&mut self, now: u64, ttl_ns: u64) -> usize {
+        if self.staging_handles.is_empty() {
+            return 0;
+        }
+        let expired: Vec<u64> = self
+            .staging_handles
+            .iter()
+            .filter(|(_, &touched)| now.saturating_sub(touched) >= ttl_ns)
+            .map(|(&fh, _)| fh)
+            .collect();
+        let mut reaped = 0usize;
+        for fh in expired {
+            self.staging_handles.remove(&fh);
+            if let Some(handle) = self.remove_handle(fh) {
+                self.reap(handle.ino);
+                reaped += 1;
+            }
+        }
+        if reaped > 0 {
+            self.external_close_seq.fetch_add(1, Ordering::Release);
+        }
+        reaped
+    }
     fn note_data_read(&self, ino: u64) {
         if let Some(hot) = &self.hot {
             hot.note_read(ino);
@@ -2414,6 +2758,12 @@ impl Fs {
     }
     pub fn tree(&self) -> &Tree {
         &self.tree
+    }
+    /// Current namespace mutation generation (`tree.generation`). Callers can
+    /// compare this across a lock-free GC pass to skip redundant live-set
+    /// re-derivation when no metadata mutations occurred in between.
+    pub fn tree_generation(&self) -> u64 {
+        self.tree.generation
     }
 
     pub fn recover(&mut self) -> Result<bool> {
@@ -2510,7 +2860,7 @@ impl Fs {
                     .retain(|id, _| reachable.contains(id));
             }
             if checkpoint.pack_locations.len()
-                > self.limits.metadata_bytes as usize / PACK_LOCATION_BYTES
+                > self.limits.metadata_bytes as usize / PACK_LOCATION_RECOVER_BYTES
             {
                 return Err(Error::new(
                     libc::ENOMEM,
@@ -2518,7 +2868,7 @@ impl Fs {
                 ));
             }
             if checkpoint.pack_locations.iter().any(|(id, location)| {
-                !reachable.contains(id) || location.len as usize > MAX_GROUP_OBJECT_BYTES
+                !reachable.contains(id) || location.len as usize > CHUNK
             }) {
                 return Err(Error::new(
                     libc::EIO,
@@ -2641,7 +2991,7 @@ impl Fs {
                 .map(|slot| slot.unwrap_or_else(|| Err(Error::new(libc::EIO, "segment missing"))))
                 .collect()
         });
-        let mut inodes = BTreeMap::new();
+        let mut inodes = InodeMap::new();
         let mut logical = 0usize;
         let mut stored = 0usize;
         for (index, result) in fetched.into_iter().enumerate() {
@@ -2658,15 +3008,13 @@ impl Fs {
             }
             logical += segment_logical;
             stored += segment_stored;
-            if logical > self.limits.metadata_bytes as usize {
+            if stored > self.limits.metadata_bytes as usize {
                 return Err(Error::new(
                     libc::ENOMEM,
                     "checkpoint segments exceed metadata budget while assembling",
                 ));
             }
-            for (ino, inode) in segment.inodes {
-                inodes.insert(ino, inode);
-            }
+            inodes.extend(segment.inodes);
         }
         Ok((
             Tree {
@@ -2739,7 +3087,7 @@ impl Fs {
                     })
                     .collect()
             });
-            let mut inodes = BTreeMap::new();
+            let mut inodes = InodeMap::new();
             for (index, result) in fetched.into_iter().enumerate() {
                 let (segment, segment_logical, segment_stored) = result?;
                 check_version(segment.v, segment.minor, "segment")?;
@@ -2754,15 +3102,13 @@ impl Fs {
                 }
                 logical += segment_logical;
                 stored += segment_stored;
-                if logical > self.limits.metadata_bytes as usize {
+                if stored > self.limits.metadata_bytes as usize {
                     return Err(Error::new(
                         libc::ENOMEM,
                         "checkpoint snapshot segments exceed metadata budget while assembling",
                     ));
                 }
-                for (ino, inode) in segment.inodes {
-                    inodes.insert(ino, inode);
-                }
+                inodes.extend(segment.inodes);
             }
             let next_ino = inodes
                 .keys()
@@ -2851,10 +3197,18 @@ impl Fs {
                         manifest.minor,
                         "manifest",
                     )?;
-                    let (tree, segments_logical, segments_stored) =
+                    let (tree, _segments_logical, segments_stored) =
                         self.assemble_segmented(&manifest)?;
-                    let (snapshots, snapshot_logical, snapshot_stored) =
+                    let (snapshots, _snapshot_logical, snapshot_stored) =
                         self.assemble_snapshot_trees(&manifest)?;
+                    let manifest_logical = checkpoint_codec::logical_size(&bytes)?;
+                    if manifest_logical > max_bytes {
+                        return Err(Error::new(
+                            libc::ENOMEM,
+                            "checkpoint manifest exceeds logical metadata budget",
+                        ));
+                    }
+                    let full_stored = bytes.len() + segments_stored + snapshot_stored;
                     self.checkpoint_read_format.store(2, Ordering::Relaxed);
                     break (
                         Checkpoint {
@@ -2865,10 +3219,8 @@ impl Fs {
                             list_limits: manifest.list_limits,
                             pack_locations: manifest.pack_locations,
                         },
-                        checkpoint_codec::logical_size(&bytes)?
-                            + segments_logical
-                            + snapshot_logical,
-                        bytes.len() + segments_stored + snapshot_stored,
+                        full_stored,
+                        full_stored,
                     );
                 }
                 self.checkpoint_read_format.store(1, Ordering::Relaxed);
@@ -3076,12 +3428,22 @@ impl Fs {
         if children.len() > self.list_limit(ino) {
             return Err(Error::new(libc::EOVERFLOW, "DirectoryListingDisabled"));
         }
-        let p = self.mutable(ino)?;
+        let was_none = n.dir_cookies.is_none();
+        let prev_next = n.dir_cookies.as_ref().map_or(0, |index| index.next);
+        let prev_len = n.dir_cookies.as_ref().map_or(0, |index| index.by_name.len());
+        let p = self
+            .tree
+            .inodes
+            .get_mut(&ino)
+            .map(Arc::make_mut)
+            .ok_or_else(|| Error::new(libc::ENOENT, "inode missing"))?;
         let index = Arc::make_mut(
             p.dir_cookies
                 .get_or_insert_with(|| Arc::new(DirCookies::default())),
         );
+        let before_retain = index.by_name.len();
         index.by_name.retain(|name, _| children.contains_key(name));
+        let mut persisted_changed = was_none || index.by_name.len() != before_retain;
         let mut next = index.next.max(1);
         for cookie in index.by_name.values() {
             next = next.max(cookie.saturating_add(1));
@@ -3089,10 +3451,14 @@ impl Fs {
         for name in children.keys() {
             if !index.by_name.contains_key(name) {
                 index.by_name.insert(name.clone(), next);
+                persisted_changed = true;
                 next = next
                     .checked_add(1)
                     .ok_or_else(|| Error::new(libc::EOVERFLOW, "readdir cookie space exhausted"))?;
             }
+        }
+        if next != prev_next || index.by_name.len() != prev_len {
+            persisted_changed = true;
         }
         index.next = next;
         index.by_cookie = index
@@ -3104,11 +3470,14 @@ impl Fs {
             return Err(Error::new(libc::EIO, "readdir cookie index corrupt"));
         }
         index.ordered = true;
-        // The cookie assignment is durable state: schedule it for the next
-        // checkpoint like any other metadata mutation (a crash before that
-        // checkpoint rebuilds the assignment, the same window the kernel
-        // server's in-memory cookies have across a module reload).
-        self.changed();
+        // Only dirty the checkpoint tree when the persisted cookie assignment
+        // (`by_name` / `next`) actually changed. Rebuilding derived in-memory
+        // `by_cookie` after a restart is purely read-only and must not bump
+        // `tree.generation` or schedule a redundant checkpoint.
+        if persisted_changed {
+            self.mark_range(ino);
+            self.changed();
+        }
         Ok(())
     }
     /// DTF1 READDIR_COOKIE(39) page: entries whose stable cookie is strictly
@@ -3157,6 +3526,95 @@ impl Fs {
             used += size;
         }
         Ok(out)
+    }
+    /// Xattr presence hint for a single inode:
+    /// `1` = exists with no xattrs, `2` = exists with >= 1 xattr, `0` = missing/unknown.
+    pub fn xattr_hint_for_ino(&self, ino: u64) -> u8 {
+        match self.tree.inodes.get(&ino) {
+            Some(n) if n.xattrs.is_empty() => 1,
+            Some(_) => 2,
+            None => 0,
+        }
+    }
+    /// Single-pass cookie readdir page returning `(name, stat, generation, xattr_hint, cookie)`.
+    ///
+    /// - Empty directories return `Ok(Some(Vec::new()))` immediately under `&self`.
+    /// - Single-page unindexed directories (`dir_cookies.is_none() && cookie == 0
+    ///   && children.len() < max_entries`) return `Ok(Some(entries))` directly from
+    ///   `BTreeMap` `children` order with synthetic monotonic cookies `1..=len` under
+    ///   `&self` — ZERO `ensure_cookie_index`, ZERO exclusive `fs.lock()`, and ZERO
+    ///   `self.changed()`. Because `fuse_grpc` requests `max_entries = limit + 1`,
+    ///   strict `< max_entries` guarantees `eof == true` so the client never issues
+    ///   a follow-up `cookie > 0` page for this listing.
+    /// - Multi-page unindexed directories (`children.len() >= max_entries`),
+    ///   resumptions (`cookie > 0`), and restored directories whose ordered
+    ///   `by_cookie` map is not yet rebuilt return `Ok(None)` so callers invoke
+    ///   `ensure_cookie_index(dir_ino)`.
+    pub fn list_cookie_page_with_meta(
+        &self,
+        dir_ino: u64,
+        cookie: u64,
+        max_entries: usize,
+        id: &Identity,
+    ) -> Result<Option<Vec<(String, Stat, u64, u8, u64)>>> {
+        let n = self.inode(dir_ino)?;
+        if n.stat.kind != Kind::Dir {
+            return Err(Error::new(libc::ENOTDIR, "readdir"));
+        }
+        n.acl.check(id, 5)?;
+        if n.children.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        if n.children.len() > self.list_limit(dir_ino) {
+            return Err(Error::new(libc::EOVERFLOW, "DirectoryListingDisabled"));
+        }
+        if max_entries == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if n.dir_cookies.is_none() {
+            if cookie == 0 && n.children.len() < max_entries {
+                let mut out = Vec::with_capacity(n.children.len());
+                for (idx, (name, &child_ino)) in n.children.iter().enumerate() {
+                    let child = self.inode(child_ino)?;
+                    let xattr_hint = if child.xattrs.is_empty() { 1 } else { 2 };
+                    out.push((
+                        name.clone(),
+                        child.stat.clone(),
+                        child.generation,
+                        xattr_hint,
+                        (idx as u64) + 1,
+                    ));
+                }
+                return Ok(Some(out));
+            }
+            return Ok(None);
+        }
+        let Some(index) = n.dir_cookies.as_ref().filter(|index| index.ordered) else {
+            return Ok(None);
+        };
+        let mut out = Vec::with_capacity(max_entries.min(n.children.len()));
+        for (&entry_cookie, name) in index
+            .by_cookie
+            .range((Bound::Excluded(cookie), Bound::Unbounded))
+        {
+            if out.len() >= max_entries {
+                break;
+            }
+            let child_ino = *n
+                .children
+                .get(name)
+                .ok_or_else(|| Error::new(libc::EIO, "readdir cookie index out of sync"))?;
+            let child = self.inode(child_ino)?;
+            let xattr_hint = if child.xattrs.is_empty() { 1 } else { 2 };
+            out.push((
+                name.clone(),
+                child.stat.clone(),
+                child.generation,
+                xattr_hint,
+                entry_cookie,
+            ));
+        }
+        Ok(Some(out))
     }
     pub fn list_page(
         &self,
@@ -3249,42 +3707,49 @@ impl Fs {
     /// differs from the one recorded at the last full publish.
     fn mark_range(&mut self, ino: u64) {
         let width = self.limits.checkpoint_segment_inodes.max(1) as u64;
-        let index = usize::try_from(ino / width).unwrap_or(usize::MAX);
+        let index = ino / width;
         self.range_epoch = self.range_epoch.wrapping_add(1).max(1);
-        if self.range_gen.len() <= index {
-            self.range_gen.resize(index + 1, 0);
+        self.range_gen.insert(index, self.range_epoch);
+    }
+    fn validate_entry_name(name: &str) -> Result<()> {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.len() > 255
+            || name.as_bytes().contains(&0)
+            || name.contains('/')
+        {
+            return Err(Error::new(libc::EINVAL, "invalid entry name"));
         }
-        self.range_gen[index] = self.range_epoch;
+        Ok(())
     }
-    pub fn create(
-        &mut self,
-        path: &str,
-        kind: Kind,
-        mode: u32,
-        id: &Identity,
-        target: Option<&str>,
-    ) -> Result<Stat> {
-        self.create_node(path, kind, mode, 0, id, target)
+
+    fn validate_parent_dir_access(&self, parent: u64, id: &Identity, want: u8) -> Result<&Inode> {
+        let p = self.inode(parent)?;
+        if p.stat.kind != Kind::Dir {
+            return Err(Error::new(libc::ENOTDIR, "parent not directory"));
+        }
+        if parent != self.tree.root && (p.stat.nlink == 0 || p.parent == 0) {
+            return Err(Error::new(libc::ESTALE, "detached directory"));
+        }
+        p.acl.check(id, want)?;
+        Ok(p)
     }
-    /// Create any inode kind, carrying the encoded dev_t for Char/Block nodes.
-    /// `create` keeps the historical zero-rdev signature for regular nodes.
-    pub fn create_node(
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_node_in_parent(
         &mut self,
-        path: &str,
+        parent: u64,
+        name: &str,
         kind: Kind,
         mode: u32,
         rdev: u32,
-        id: &Identity,
         target: Option<&str>,
+        id: &Identity,
+        owner_override: Option<(u32, u32)>,
     ) -> Result<Stat> {
-        if !matches!(kind, Kind::Char | Kind::Block) && rdev != 0 {
-            return Err(Error::new(
-                libc::EINVAL,
-                "device number on non-device inode",
-            ));
-        }
-        let (parent, name) = self.parent(path, id)?;
-        if self.inode(parent)?.children.contains_key(&name) {
+        let p = self.inode(parent)?;
+        if p.children.contains_key(name) {
             return Err(Error::new(libc::EEXIST, "entry exists"));
         }
         if self.tree.inodes.len() >= self.limits.max_inodes {
@@ -3294,11 +3759,24 @@ impl Fs {
         let next = ino
             .checked_add(1)
             .ok_or_else(|| Error::new(libc::ENOSPC, "inode space exhausted"))?;
+        if p.dir_cookies
+            .as_ref()
+            .is_some_and(|idx| idx.next.max(1).checked_add(1).is_none())
+        {
+            return Err(Error::new(libc::EOVERFLOW, "readdir cookie space exhausted"));
+        }
         let mut inode = Inode::new(ino, kind.clone(), mode, id);
         inode.stat.rdev = rdev;
         inode.parent = parent;
-        inode.name = name.clone();
-        let p = self.inode(parent)?;
+        inode.name = name.to_owned();
+        if id.uid == 0 {
+            if let Some((uid, gid)) = owner_override {
+                inode.stat.uid = uid;
+                inode.acl.owner = uid;
+                inode.stat.gid = gid;
+                inode.acl.group = gid;
+            }
+        }
         if p.stat.mode & 0o2000 != 0 {
             inode.stat.gid = p.stat.gid;
             inode.acl.group = p.stat.gid;
@@ -3343,8 +3821,8 @@ impl Fs {
         self.tree.inodes.insert(ino, Arc::new(inode));
         self.mark_range(ino);
         let p = self.mutable(parent)?;
-        p.dirent_cookie_assign(&name)?;
-        Arc::make_mut(&mut p.children).insert(name, ino);
+        p.dirent_cookie_assign(name)?;
+        Arc::make_mut(&mut p.children).insert(name.to_owned(), ino);
         if kind == Kind::Dir {
             p.stat.nlink += 1;
         }
@@ -3352,6 +3830,167 @@ impl Fs {
         self.logical_file_bytes = logical_file_bytes;
         self.changed();
         Ok(stat)
+    }
+
+    pub fn create(
+        &mut self,
+        path: &str,
+        kind: Kind,
+        mode: u32,
+        id: &Identity,
+        target: Option<&str>,
+    ) -> Result<Stat> {
+        self.create_node(path, kind, mode, 0, id, target)
+    }
+    /// Create any inode kind, carrying the encoded dev_t for Char/Block nodes.
+    /// `create` keeps the historical zero-rdev signature for regular nodes.
+    pub fn create_node(
+        &mut self,
+        path: &str,
+        kind: Kind,
+        mode: u32,
+        rdev: u32,
+        id: &Identity,
+        target: Option<&str>,
+    ) -> Result<Stat> {
+        if !matches!(kind, Kind::Char | Kind::Block) && rdev != 0 {
+            return Err(Error::new(
+                libc::EINVAL,
+                "device number on non-device inode",
+            ));
+        }
+        let (parent, name) = self.parent(path, id)?;
+        self.create_node_in_parent(parent, &name, kind, mode, rdev, target, id, None)
+    }
+    /// Create any inode kind directly under `parent` inode without path
+    /// construction or root-to-leaf path walks, atomically applying
+    /// `owner_override` (when `id.uid == 0`, preserving parent SGID and default
+    /// ACL inheritance) in the same operation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_node_at(
+        &mut self,
+        parent: u64,
+        name: &str,
+        kind: Kind,
+        mode: u32,
+        rdev: u64,
+        target: Option<&str>,
+        id: &Identity,
+        owner_override: Option<(u32, u32)>,
+    ) -> Result<Stat> {
+        Self::validate_entry_name(name)?;
+        let rdev =
+            u32::try_from(rdev).map_err(|_| Error::new(libc::EOVERFLOW, "device number"))?;
+        if !matches!(kind, Kind::Char | Kind::Block) && rdev != 0 {
+            return Err(Error::new(
+                libc::EINVAL,
+                "device number on non-device inode",
+            ));
+        }
+        self.validate_parent_dir_access(parent, id, 3)?;
+        self.create_node_in_parent(parent, name, kind, mode, rdev, target, id, owner_override)
+    }
+    /// Atomically open an existing regular file or create and open a new one
+    /// directly under `(parent, name)` in a single operation (zero path walks).
+    /// Handles `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_APPEND`, POSIX permissions,
+    /// SGID/default-ACL inheritance, handle allocation, and atomic
+    /// `owner_override` (when `id.uid == 0`). Returns `(stat, fh, created)`.
+    pub fn create_open_at_ino(
+        &mut self,
+        parent: u64,
+        name: &str,
+        mode: u32,
+        flags: u32,
+        id: &Identity,
+        owner_override: Option<(u32, u32)>,
+    ) -> Result<(Stat, u64, bool)> {
+        Self::validate_entry_name(name)?;
+        let flags = (flags as i32) | libc::O_CREAT;
+        if flags & libc::O_ACCMODE == libc::O_ACCMODE || flags & libc::O_PATH != 0 {
+            return Err(Error::new(libc::EINVAL, "invalid creation handle flags"));
+        }
+        let existing = self
+            .validate_parent_dir_access(parent, id, 1)?
+            .children
+            .get(name)
+            .copied();
+        if let Some(ino) = existing {
+            if flags & libc::O_EXCL != 0 {
+                return Err(Error::new(libc::EEXIST, "exclusive create collision"));
+            }
+            if self.inode(ino)?.stat.kind != Kind::File {
+                return Err(Error::new(
+                    libc::EISDIR,
+                    "create_open requires regular file",
+                ));
+            }
+            let fh = self.open(ino, flags & !(libc::O_CREAT | libc::O_EXCL), id)?;
+            return Ok((self.stat(ino)?, fh, false));
+        }
+        let p = self.validate_parent_dir_access(parent, id, 3)?;
+        if self.tree.inodes.len() >= self.limits.max_inodes {
+            return Err(Error::new(libc::ENOSPC, "inode quota exceeded"));
+        }
+        let ino = self.tree.next_ino;
+        let next_ino = ino
+            .checked_add(1)
+            .ok_or_else(|| Error::new(libc::ENOSPC, "inode space exhausted"))?;
+        if self.handles.len() >= self.limits.max_handles {
+            return Err(Error::new(libc::EMFILE, "handle limit"));
+        }
+        let fh = self.next_handle;
+        let next_handle = fh
+            .checked_add(1)
+            .ok_or_else(|| Error::new(libc::EMFILE, "handle overflow"))?;
+        if p.dir_cookies
+            .as_ref()
+            .is_some_and(|idx| idx.next.max(1).checked_add(1).is_none())
+        {
+            return Err(Error::new(libc::EOVERFLOW, "readdir cookie space exhausted"));
+        }
+        let mut inode = Inode::new(ino, Kind::File, mode, id);
+        inode.parent = parent;
+        inode.name = name.to_owned();
+        if id.uid == 0 {
+            if let Some((uid, gid)) = owner_override {
+                inode.stat.uid = uid;
+                inode.acl.owner = uid;
+                inode.stat.gid = gid;
+                inode.acl.group = gid;
+            }
+        }
+        if p.stat.mode & 0o2000 != 0 {
+            inode.stat.gid = p.stat.gid;
+            inode.acl.group = p.stat.gid;
+        }
+        if let Some(default) = p.xattrs.get(crate::acl::DEFAULT) {
+            inode.acl =
+                crate::acl::inherit(default, inode.stat.uid, inode.stat.gid, inode.stat.mode)?;
+            inode.stat.mode = inode.acl.mode;
+            inode
+                .xattrs
+                .insert(crate::acl::ACCESS.into(), crate::acl::encode(&inode.acl));
+        }
+        let stat = inode.stat.clone();
+        self.tree.next_ino = next_ino;
+        self.tree.inodes.insert(ino, Arc::new(inode));
+        self.mark_range(ino);
+        let p = self.mutable(parent)?;
+        p.dirent_cookie_assign(name)?;
+        Arc::make_mut(&mut p.children).insert(name.to_owned(), ino);
+        p.touched();
+        self.next_handle = next_handle;
+        self.insert_handle(
+            fh,
+            Handle {
+                ino,
+                uid: id.uid,
+                flags: flags & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC),
+                view: None,
+            },
+        );
+        self.changed();
+        Ok((stat, fh, true))
     }
 
     /// Allocate a contiguous inode lease `[base, base + count)` for DTF1
@@ -3367,6 +4006,12 @@ impl Fs {
     /// inode numbers still live in a reconnecting client's icache). Also
     /// enforces `limits.max_inodes` synchronously before issuing new leases.
     pub fn lease_inodes_from(&mut self, requested: u32, min_base: u64) -> Result<(u64, u32)> {
+        if min_base > self.tree.next_ino.saturating_add(MAX_INO_LEASE_MIN_BASE_JUMP) {
+            return Err(Error::new(
+                libc::EINVAL,
+                "inode lease min_base exceeds bounded jump",
+            ));
+        }
         let live = self.tree.inodes.len();
         if live >= self.limits.max_inodes {
             return Err(Error::new(libc::ENOSPC, "inode quota exceeded"));
@@ -3650,19 +4295,19 @@ impl Fs {
         if old_dir != new_dir && self.dirs_cross_quota_boundary(old_dir, new_dir)? {
             self.invalidate_subtree_quota_validation();
         }
-        if is_dir {
+        {
             let n = self.mutable(ino)?;
             n.parent = new_dir;
             n.name = new_name.to_owned();
         }
         if flags & 2 != 0 {
             let d = nde.unwrap();
-            let d_dir = self.inode(d)?.stat.kind == Kind::Dir;
-            if d_dir {
+            let d_dir = {
                 let n = self.mutable(d)?;
                 n.parent = old_dir;
                 n.name = old_name.to_owned();
-            }
+                n.stat.kind == Kind::Dir
+            };
             Arc::make_mut(&mut self.mutable(old_dir)?.children).insert(old_name.to_owned(), d);
             Arc::make_mut(&mut self.mutable(new_dir)?.children).insert(new_name.to_owned(), ino);
             if old_dir != new_dir && is_dir != d_dir {
@@ -3758,7 +4403,12 @@ impl Fs {
         p.touched();
         let m = self.mutable(ino)?;
         m.stat.nlink += 1;
+        if m.parent == 0 {
+            m.parent = dir_ino;
+            m.name = name.to_owned();
+        }
         m.stat.ctime_ns = now_ns();
+        self.zombies.remove(&ino);
         self.changed();
         Ok(())
     }
@@ -3906,10 +4556,28 @@ impl Fs {
                 "creation grant requires own unnamed inode",
             ));
         }
-        self.handles
-            .get_mut(&fh)
-            .ok_or_else(|| Error::new(libc::EBADF, "creation handle missing"))?
-            .flags = flags & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC);
+        let new_flags = flags & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC);
+        let (ino, uid, was_writable) = {
+            let handle = self
+                .handles
+                .get_mut(&fh)
+                .ok_or_else(|| Error::new(libc::EBADF, "creation handle missing"))?;
+            let was_writable = Self::is_writable_handle_flags(handle.flags);
+            handle.flags = new_flags;
+            (handle.ino, handle.uid, was_writable)
+        };
+        let now_writable = Self::is_writable_handle_flags(new_flags);
+        if was_writable != now_writable {
+            if now_writable {
+                *self.writable_handles_by_ino.entry((ino, uid)).or_insert(0) += 1;
+            } else if let Some(count) = self.writable_handles_by_ino.get_mut(&(ino, uid)) {
+                if *count <= 1 {
+                    self.writable_handles_by_ino.remove(&(ino, uid));
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
         Ok(())
     }
     pub fn dup_handle(&mut self, fh: u64, flags: i32, id: &Identity) -> Result<u64> {
@@ -3954,17 +4622,58 @@ impl Fs {
     pub fn owns_handle(&self, fh: u64, uid: u32) -> bool {
         self.handles.get(&fh).is_some_and(|h| h.uid == uid)
     }
+    #[inline]
+    fn is_writable_handle_flags(flags: i32) -> bool {
+        (flags & (libc::O_WRONLY | libc::O_RDWR)) != 0
+    }
+    #[inline]
+    fn has_writable_handle(&self, ino: u64, uid: u32) -> bool {
+        self.writable_handles_by_ino
+            .get(&(ino, uid))
+            .is_some_and(|&count| count > 0)
+    }
+    /// Active writable handle count for `(ino, uid)` (O(1)).
+    pub fn writable_handle_count(&self, ino: u64, uid: u32) -> u32 {
+        self.writable_handles_by_ino
+            .get(&(ino, uid))
+            .copied()
+            .unwrap_or(0)
+    }
     fn insert_handle(&mut self, fh: u64, handle: Handle) {
+        if handle.view.is_some() {
+            self.pinned_handle_views += 1;
+        }
         *self.handle_counts.entry(handle.ino).or_insert(0) += 1;
+        if Self::is_writable_handle_flags(handle.flags) {
+            *self
+                .writable_handles_by_ino
+                .entry((handle.ino, handle.uid))
+                .or_insert(0) += 1;
+        }
         self.handles.insert(fh, handle);
     }
     fn remove_handle(&mut self, fh: u64) -> Option<Handle> {
         let removed = self.handles.remove(&fh)?;
+        if removed.view.is_some() {
+            self.pinned_handle_views = self.pinned_handle_views.saturating_sub(1);
+        }
         if let Some(count) = self.handle_counts.get_mut(&removed.ino) {
             if *count <= 1 {
                 self.handle_counts.remove(&removed.ino);
             } else {
                 *count -= 1;
+            }
+        }
+        if Self::is_writable_handle_flags(removed.flags) {
+            if let Some(count) = self
+                .writable_handles_by_ino
+                .get_mut(&(removed.ino, removed.uid))
+            {
+                if *count <= 1 {
+                    self.writable_handles_by_ino.remove(&(removed.ino, removed.uid));
+                } else {
+                    *count -= 1;
+                }
             }
         }
         Some(removed)
@@ -4007,6 +4716,7 @@ impl Fs {
             return Err(Error::new(libc::EACCES, "handle owner mismatch"));
         }
         let ino = h.ino;
+        self.staging_handles.remove(&fh);
         self.remove_handle(fh);
         self.reap(ino);
         Ok(())
@@ -4025,23 +4735,41 @@ impl Fs {
             self.remove_inode(ino);
             return;
         }
-        if let Some(since) = self.zombies.get(&ino).copied() {
+        if let Some(entry) = self.zombies.get_mut(&ino) {
+            let since = entry.since;
             if since.elapsed() >= self.zombie_grace {
                 self.zombies.remove(&ino);
                 self.remove_inode(ino);
                 self.zombie_reaped = self.zombie_reaped.saturating_add(1);
+            } else if !entry.queued {
+                entry.queued = true;
+                self.zombie_order.push_front((since, ino));
             }
             return;
         }
         // Rename-over/unlink target: keep it openable by inode for the grace
         // window (overlay copy-up reopens the replaced inode by ino).
-        self.zombies.insert(ino, Instant::now());
+        let now = Instant::now();
+        self.zombies
+            .insert(ino, ZombieEntry { since: now, queued: true });
+        self.zombie_order.push_back((now, ino));
         self.zombie_created = self.zombie_created.saturating_add(1);
     }
-    fn remove_inode(&mut self, ino: u64) {
-        let Some(removed) = self.tree.inodes.remove(&ino) else {
-            return;
-        };
+    fn record_removed_ino(&mut self, ino: u64) {
+        const REMOVED_INOS_CAP: usize = 262_144;
+        if self.removed_inos.insert(ino) {
+            self.removed_inos_order.push_back(ino);
+            while self.removed_inos.len() > REMOVED_INOS_CAP {
+                let Some(old) = self.removed_inos_order.pop_front() else {
+                    break;
+                };
+                self.removed_inos.remove(&old);
+            }
+        }
+    }
+    fn remove_inode(&mut self, ino: u64) -> Option<Arc<Inode>> {
+        let removed = self.tree.inodes.remove(&ino)?;
+        self.record_removed_ino(ino);
         self.mark_range(ino);
         self.logical_file_bytes = self
             .logical_file_bytes
@@ -4050,38 +4778,85 @@ impl Fs {
         self.group_entries -= removed.overlay_groups.len();
         self.quotas.remove(&ino);
         self.changed();
+        Some(removed)
     }
-    /// Drop zombies whose grace elapsed and which have no open handles. Called
-    /// by the server's periodic sweeper; also prunes entries for inodes that
-    /// were relinked (nlink > 0) in the meantime.
-    pub fn reap_expired_zombies(&mut self, now: Instant) -> usize {
-        // Drop bookkeeping for inodes that were relinked (nlink > 0) or
-        // vanished before their grace expired.
-        let stale: Vec<u64> = self
-            .zombies
-            .iter()
-            .filter(|(ino, _)| self.tree.inodes.get(ino).is_none_or(|n| n.stat.nlink > 0))
-            .map(|(ino, _)| *ino)
-            .collect();
-        for ino in stale {
+    /// O(1) read-only check for whether the oldest queued zombie has reached
+    /// `zombie_grace` at `now`. Lets the periodic sweeper skip taking exclusive
+    /// `fs.lock()` entirely when no zombies have expired yet.
+    pub fn has_expired_zombies(&self, now: Instant) -> bool {
+        self.zombie_order
+            .front()
+            .is_some_and(|(since, _)| now.saturating_duration_since(*since) >= self.zombie_grace)
+    }
+    /// Drop up to `max_reap` expired zombies whose grace elapsed and which have
+    /// no open handles. Returns `(reaped_count, has_more_expired, dropped_inodes)`
+    /// so the caller can release `fs.lock()`, drop removed `Arc<Inode>`s
+    /// off-lock, and yield between bounded chunks during 100k+ unlink bursts.
+    pub fn reap_expired_zombies_bounded(
+        &mut self,
+        now: Instant,
+        max_reap: usize,
+    ) -> (usize, bool, Vec<Arc<Inode>>) {
+        if max_reap == 0 {
+            return (0, self.has_expired_zombies(now), Vec::new());
+        }
+        let max_scan = max_reap.saturating_mul(8).max(4_096);
+        let mut reaped = 0usize;
+        let mut scanned = 0usize;
+        let mut dropped = Vec::with_capacity(max_reap.min(4_096));
+        while reaped < max_reap && scanned < max_scan {
+            let Some(&(since, ino)) = self.zombie_order.front() else {
+                break;
+            };
+            if now.saturating_duration_since(since) < self.zombie_grace {
+                break;
+            }
+            self.zombie_order.pop_front();
+            scanned += 1;
+
+            let Some(entry) = self.zombies.get(&ino).copied() else {
+                continue;
+            };
+            if entry.since != since {
+                continue;
+            }
+            if self.tree.inodes.get(&ino).is_none_or(|n| n.stat.nlink > 0) {
+                self.zombies.remove(&ino);
+                continue;
+            }
+            if self.inode_has_handles(ino) {
+                // Still pinned by a graced open; dequeue so later chunks don't
+                // repeatedly re-scan it. Final close either reaps immediately
+                // or re-enqueues if wall-clock grace hasn't elapsed yet.
+                if let Some(live) = self.zombies.get_mut(&ino) {
+                    live.queued = false;
+                }
+                continue;
+            }
             self.zombies.remove(&ino);
-        }
-        let expired: Vec<u64> = self
-            .zombies
-            .iter()
-            .filter(|(ino, since)| {
-                now.saturating_duration_since(**since) >= self.zombie_grace
-                    && self.tree.inodes.get(ino).is_some_and(|n| n.stat.nlink == 0)
-                    && !self.inode_has_handles(**ino)
-            })
-            .map(|(ino, _)| *ino)
-            .collect();
-        for ino in &expired {
-            self.zombies.remove(ino);
-            self.remove_inode(*ino);
+            if let Some(removed) = self.remove_inode(ino) {
+                dropped.push(removed);
+            }
             self.zombie_reaped = self.zombie_reaped.saturating_add(1);
+            reaped += 1;
         }
-        expired.len()
+        let has_more = self.has_expired_zombies(now);
+        (reaped, has_more, dropped)
+    }
+    /// Drop all zombies whose grace elapsed and which have no open handles.
+    /// Also prunes entries for inodes that were relinked (nlink > 0) in the
+    /// meantime.
+    pub fn reap_expired_zombies(&mut self, now: Instant) -> usize {
+        let mut total = 0usize;
+        loop {
+            let (reaped, has_more, _dropped) =
+                self.reap_expired_zombies_bounded(now, usize::MAX);
+            total += reaped;
+            if !has_more {
+                break;
+            }
+        }
+        total
     }
     pub fn zombie_active(&self) -> usize {
         self.zombies.len()
@@ -4118,10 +4893,13 @@ impl Fs {
         view.acl.check(id, 4)?;
         let reservation = self.reserve_group_pin(view.overlay_groups.len())?;
         let fh = self.open(ino, libc::O_RDONLY, id)?;
-        self.handles
+        let handle = self
+            .handles
             .get_mut(&fh)
-            .ok_or_else(|| Error::new(libc::EBADF, "pin handle"))?
-            .view = Some((view.clone(), reservation));
+            .ok_or_else(|| Error::new(libc::EBADF, "pin handle"))?;
+        if handle.view.replace((view.clone(), reservation)).is_none() {
+            self.pinned_handle_views += 1;
+        }
         Ok((fh, view))
     }
     pub fn create_stage(&mut self, target: &str, id: &Identity) -> Result<(u64, u64)> {
@@ -4158,14 +4936,19 @@ impl Fs {
             return Err(Error::new(libc::EPERM, "not owned staging inode"));
         }
         let extra = n.stat.size;
-        self.check_subtree_quota(parent, extra, "upload target quota")?;
         let old = self.inode(parent)?.children.get(&name).copied();
-        if let Some(old) = old {
+        let old_size = if let Some(old) = old {
             self.sticky(parent, old, id)?;
-            if self.inode(old)?.stat.kind == Kind::Dir {
+            let old_node = self.inode(old)?;
+            if old_node.stat.kind == Kind::Dir {
                 return Err(Error::new(libc::EISDIR, "target directory"));
             }
-        }
+            old_node.stat.size
+        } else {
+            0
+        };
+        let net_extra = extra.saturating_sub(old_size);
+        self.check_subtree_quota(parent, net_extra, "upload target quota")?;
         let parent_node = self.mutable(parent)?;
         if old.is_some() {
             // O_TMPFILE publication over an existing name is a dirent
@@ -4173,14 +4956,23 @@ impl Fs {
             parent_node.dirent_cookie_forget(&name);
         }
         parent_node.dirent_cookie_assign(&name)?;
-        Arc::make_mut(&mut parent_node.children).insert(name, ino);
+        Arc::make_mut(&mut parent_node.children).insert(name.clone(), ino);
         self.mutable(parent)?.touched();
-        self.mutable(ino)?.stat.nlink = 1;
+        {
+            let published = self.mutable(ino)?;
+            published.stat.nlink = 1;
+            published.parent = parent;
+            published.name = name;
+        }
         if let Some(old) = old {
             self.mutable(old)?.stat.nlink -= 1;
             self.reap(old);
         }
-        self.charge_subtree_quota_growth(extra);
+        if old.is_some() && extra < old_size {
+            self.invalidate_subtree_quota_validation();
+        } else {
+            self.charge_subtree_quota_growth(net_extra);
+        }
         self.changed();
         self.stat(ino)
     }
@@ -4373,14 +5165,67 @@ impl Fs {
                     return Ok(None);
                 }
             }
-            extents.push(PeerReadExtent {
-                offset: inside,
-                size: take,
-                extent_size: Self::extent_size(inode.stat.size, index),
-                base: base.cloned(),
-                overlay: overlay.cloned(),
-                page: None,
-            });
+            let file_extent_size = Self::extent_size(inode.stat.size, index);
+            let valid_len = inode
+                .chunk_valid_lens
+                .get(&index)
+                .map(|&v| v as usize)
+                .unwrap_or(CHUNK);
+            let base_valid_len = file_extent_size.min(valid_len);
+            if base_valid_len < file_extent_size {
+                if overlay.is_some() {
+                    return Ok(None);
+                }
+                if inside >= base_valid_len {
+                    extents.push(PeerReadExtent {
+                        offset: inside,
+                        size: take,
+                        extent_size: file_extent_size,
+                        base: None,
+                        overlay: None,
+                        page: None,
+                    });
+                } else if inside + take <= base_valid_len {
+                    extents.push(PeerReadExtent {
+                        offset: inside,
+                        size: take,
+                        extent_size: base_valid_len,
+                        base: base.cloned(),
+                        overlay: None,
+                        page: None,
+                    });
+                } else {
+                    let prefix = base_valid_len - inside;
+                    extents
+                        .try_reserve(2)
+                        .map_err(|_| Error::new(libc::ENOMEM, "peer read layout allocation"))?;
+                    extents.push(PeerReadExtent {
+                        offset: inside,
+                        size: prefix,
+                        extent_size: base_valid_len,
+                        base: base.cloned(),
+                        overlay: None,
+                        page: None,
+                    });
+                    extents.push(PeerReadExtent {
+                        offset: base_valid_len,
+                        size: take - prefix,
+                        extent_size: file_extent_size,
+                        base: None,
+                        overlay: None,
+                        page: None,
+                    });
+                }
+            } else {
+                extents.push(PeerReadExtent {
+                    offset: inside,
+                    size: take,
+                    extent_size: file_extent_size,
+                    base: base.cloned(),
+                    overlay: overlay.cloned(),
+                    page: None,
+                });
+            }
             pos += take;
         }
         self.note_data_read(ino);
@@ -4495,7 +5340,13 @@ impl Fs {
         output: &mut [u8],
     ) -> Result<()> {
         let base = layout.bases.get(&index).map(String::as_str);
-        let extent_size = Self::extent_size(layout.file_size, index);
+        let file_extent_size = Self::extent_size(layout.file_size, index);
+        let valid_len = layout
+            .valid_lens
+            .get(&index)
+            .map(|&v| v as usize)
+            .unwrap_or(CHUNK);
+        let base_valid_len = file_extent_size.min(valid_len);
         let range = group_range(index, offset, output.len());
         if range.start() == range.end() {
             let group = *range.start();
@@ -4506,7 +5357,15 @@ impl Fs {
                 if pack.apply(inside, output) == output.len() {
                     return Ok(());
                 }
-                copy_extent(chunks, base, None, extent_size, offset, output)?;
+                copy_extent(
+                    chunks,
+                    base,
+                    None,
+                    file_extent_size,
+                    base_valid_len,
+                    offset,
+                    output,
+                )?;
                 pack.apply(inside, output);
                 return Ok(());
             }
@@ -4515,7 +5374,8 @@ impl Fs {
             chunks,
             base,
             layout.overlays.get(&index).map(String::as_str),
-            extent_size,
+            file_extent_size,
+            base_valid_len,
             offset,
             output,
         )?;
@@ -4557,7 +5417,12 @@ impl Fs {
     ) -> Result<Vec<u8>> {
         if let Some(hash) = layout.bases.get(&index) {
             let base = chunks.get(hash)?;
-            let bytes = &base[..base.len().min(limit)];
+            let valid_len = layout
+                .valid_lens
+                .get(&index)
+                .map(|&v| v as usize)
+                .unwrap_or(CHUNK);
+            let bytes = &base[..base.len().min(valid_len).min(limit)];
             block
                 .try_reserve_exact(bytes.len())
                 .map_err(|_| Error::new(libc::ENOMEM, "extent materialization buffer"))?;
@@ -5447,6 +6312,9 @@ impl Fs {
             .mutable(ino)
             .expect("validated donor is live under the namespace lock");
         Arc::make_mut(&mut inode.chunks).insert(extent, hash);
+        if inode.chunk_valid_lens.contains_key(&extent) {
+            Arc::make_mut(&mut inode.chunk_valid_lens).remove(&extent);
+        }
         let removed = remove_groups(&mut inode.overlay_groups, extent, extent);
         inode.generation = inode.generation.saturating_add(1);
         self.group_entries -= removed;
@@ -5552,9 +6420,14 @@ impl Fs {
         let group_pin = self.reserve_group_pin(groups.clone().count() + 1).ok()?;
         // Pin only this extent's digests. Holding entire live index maps
         // would add unrelated copy-on-write allocations while the read waits.
+        let valid_lens = match inode.chunk_valid_lens.get(&extent) {
+            Some(&v) => Arc::new(BTreeMap::from([(extent, v)])),
+            None => Arc::default(),
+        };
         let layout = ReadLayout {
             file_size: inode.stat.size,
             bases: Arc::new(BTreeMap::from([(extent, base.clone())])),
+            valid_lens,
             overlays: Arc::default(),
             groups: Arc::new(groups.map(|(&key, hash)| (key, hash.clone())).collect()),
         };
@@ -5680,6 +6553,7 @@ impl Fs {
         Arc::ptr_eq(&self.chunks, &pin.chunks)
             && inode.stat.size == pin.layout.file_size
             && inode.chunks.get(&extent) == pin.layout.bases.get(&extent)
+            && inode.chunk_valid_lens.get(&extent) == pin.layout.valid_lens.get(&extent)
             && inode
                 .overlay_groups
                 .range(group_range(extent, 0, CHUNK))
@@ -5897,6 +6771,12 @@ impl Fs {
         let n = self.mutable(ino)?;
         n.chunks = Arc::new(map);
         let last_index = (end - 1) / CHUNK as u64;
+        if !n.chunk_valid_lens.is_empty() {
+            let lens = Arc::make_mut(&mut n.chunk_valid_lens);
+            for index in first_index..=last_index {
+                lens.remove(&index);
+            }
+        }
         if !n.overlays.is_empty() {
             let overlays = Arc::make_mut(&mut n.overlays);
             for index in first_index..=last_index {
@@ -6045,6 +6925,9 @@ impl Fs {
         let inode = self.mutable(ino)?;
         let growth = size.saturating_sub(inode.stat.size);
         Arc::make_mut(&mut inode.chunks).insert(index, hash);
+        if inode.chunk_valid_lens.contains_key(&index) {
+            Arc::make_mut(&mut inode.chunk_valid_lens).remove(&index);
+        }
         if inode.overlays.contains_key(&index) {
             Arc::make_mut(&mut inode.overlays).remove(&index);
         }
@@ -6056,6 +6939,1872 @@ impl Fs {
         self.charge_subtree_quota_growth(growth);
         self.changed();
         Ok(CHUNK)
+    }
+
+    fn resolve_direct_object_loc(&self, digest: &str) -> Result<DirectObjectLoc> {
+        if let Some(loc) = self.chunks.pack_location(digest)? {
+            Ok(DirectObjectLoc::Packed {
+                digest: digest.to_owned(),
+                pack: loc.pack,
+                pack_offset: loc.offset,
+                pack_len: loc.len,
+            })
+        } else {
+            Ok(DirectObjectLoc::Chunk {
+                digest: digest.to_owned(),
+            })
+        }
+    }
+
+    /// Pure-metadata batch dedup probe strictly under `&self` (`Fs::read()`).
+    /// Returns the deduplicated subset of valid 64-hex digests already present
+    /// in `self.durable_chunks`.
+    pub fn check_durable_digests(&self, digests: &[String]) -> Result<Vec<String>> {
+        if digests.len() > DIRECT_MAX_CHECK_DIGESTS {
+            return Err(Error::new(
+                libc::EFBIG,
+                "too many digests in check-digests request",
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        let mut durable = Vec::new();
+        for digest in digests {
+            if !is_valid_digest(digest) {
+                continue;
+            }
+            if seen.insert(digest.as_str()) && self.durable_chunks.contains(digest) {
+                durable.push(digest.clone());
+            }
+        }
+        Ok(durable)
+    }
+
+    /// Extended dedup probe returning both the durable digest list and their
+    /// physical BOS object locations (`Chunk` vs `Packed`).
+    pub fn check_durable_digests_with_locations(
+        &self,
+        digests: &[String],
+    ) -> Result<(Vec<String>, BTreeMap<String, DirectObjectLoc>)> {
+        let durable = self.check_durable_digests(digests)?;
+        let mut locations = BTreeMap::new();
+        for digest in &durable {
+            locations.insert(digest.clone(), self.resolve_direct_object_loc(digest)?);
+        }
+        Ok((durable, locations))
+    }
+
+    /// Pure-metadata batch read-plan builder strictly under `&self` (`Fs::read()`).
+    /// Per-item errors (`ENOENT`, `EACCES`, `EISDIR`, `EFBIG`, etc.) are encoded
+    /// into that item's `DirectReadPlan` without aborting the rest of the batch.
+    pub fn get_direct_read_plan_batch(
+        &self,
+        reads: &[DirectReadPlanItem],
+        id: &Identity,
+    ) -> Result<Vec<DirectReadPlan>> {
+        // Metadata-only read plans carry 0 payload bytes, so allow up to 64 MiB
+        // logical range per item even when payload `limits.max_request_bytes` is 4–8 MiB.
+        const DIRECT_MAX_READ_PLAN_BYTES: usize = 64 * CHUNK;
+        if reads.len() > DIRECT_MAX_READ_PLAN_ITEMS {
+            return Err(Error::new(
+                libc::EFBIG,
+                "too many items in direct read-plan batch",
+            ));
+        }
+        let max_plan_bytes = self.limits.max_request_bytes.max(DIRECT_MAX_READ_PLAN_BYTES);
+        let mut plans = Vec::with_capacity(reads.len());
+        for item in reads {
+            let plan = (|| -> Result<DirectReadPlan> {
+                if item.size > max_plan_bytes {
+                    return Err(Error::new(libc::EFBIG, "read plan exceeds request bound"));
+                }
+                let inode = self
+                    .tree
+                    .inodes
+                    .get(&item.ino)
+                    .ok_or_else(|| Error::new(libc::ENOENT, "inode missing"))?;
+                inode.acl.check(id, 4)?;
+                let read_size = Self::read_size(inode, item.offset, item.size)?;
+                let mut extents = Vec::new();
+                if read_size != 0 {
+                    let extent_count =
+                        ((item.offset % CHUNK as u64) as usize + read_size).div_ceil(CHUNK);
+                    extents
+                        .try_reserve_exact(extent_count)
+                        .map_err(|_| Error::new(libc::ENOMEM, "direct read plan allocation"))?;
+                }
+                let has_groups = !inode.overlay_groups.is_empty();
+                let mut pos = 0usize;
+                while pos < read_size {
+                    let absolute = item.offset + pos as u64;
+                    let index = absolute / CHUNK as u64;
+                    let inside = (absolute % CHUNK as u64) as usize;
+                    let take = (CHUNK - inside).min(read_size - pos);
+                    if has_groups
+                        && inode
+                            .overlay_groups
+                            .range(group_range(index, inside, take))
+                            .next()
+                            .is_some()
+                    {
+                        return Err(Error::new(
+                            libc::EOPNOTSUPP,
+                            "legacy 16 KiB group overlay unsupported in direct read plan",
+                        ));
+                    }
+                    let base = match inode.chunks.get(&index) {
+                        Some(hash) => Some(self.resolve_direct_object_loc(hash)?),
+                        None => None,
+                    };
+                    let overlay = match inode.overlays.get(&index) {
+                        Some(hash) => Some(self.resolve_direct_object_loc(hash)?),
+                        None => None,
+                    };
+                    let mut overlay_pages = Vec::new();
+                    if has_groups {
+                        for (&key, hash) in
+                            inode.overlay_groups.range(page_range(index, inside, take))
+                        {
+                            let page_in_chunk = ((key & !PAGE_TAG) % PAGES_PER_EXTENT) as u16;
+                            overlay_pages.push(DirectPageOverlay {
+                                page_in_chunk,
+                                loc: self.resolve_direct_object_loc(hash)?,
+                            });
+                        }
+                    }
+                    let valid_len = inode
+                        .chunk_valid_lens
+                        .get(&index)
+                        .map(|&v| v as usize)
+                        .unwrap_or(CHUNK);
+                    extents.push(DirectReadExtent {
+                        chunk_index: index,
+                        inside_offset: inside,
+                        len: take,
+                        extent_size: Self::extent_size(inode.stat.size, index).min(valid_len),
+                        base,
+                        overlay,
+                        overlay_pages,
+                    });
+                    pos += take;
+                }
+                self.note_data_read(item.ino);
+                Ok(DirectReadPlan {
+                    ino: item.ino,
+                    errno: 0,
+                    file_size: inode.stat.size,
+                    generation: inode.generation,
+                    read_size,
+                    extents,
+                })
+            })();
+            plans.push(match plan {
+                Ok(plan) => plan,
+                Err(err) => DirectReadPlan {
+                    ino: item.ino,
+                    errno: err.code,
+                    file_size: 0,
+                    generation: 0,
+                    read_size: 0,
+                    extents: Vec::new(),
+                },
+            });
+        }
+        Ok(plans)
+    }
+
+    /// Pure CPU pre-validation for `DirectCommitBatchRequest` intended to run
+    /// strictly BEFORE acquiring exclusive `fs.lock()`.
+    pub fn validate_direct_commit_batch(req: &DirectCommitBatchRequest) -> Result<()> {
+        if req.packs.len() > DIRECT_MAX_COMMIT_PACKS {
+            return Err(Error::new(
+                libc::EFBIG,
+                "too many packs in direct commit batch",
+            ));
+        }
+        if req.writes.len() > DIRECT_MAX_COMMIT_WRITES {
+            return Err(Error::new(
+                libc::EFBIG,
+                "too many writes in direct commit batch",
+            ));
+        }
+        if req.standalone_digests.len() > DIRECT_MAX_COMMIT_WRITES {
+            return Err(Error::new(
+                libc::EFBIG,
+                "too many standalone digests in direct commit batch",
+            ));
+        }
+        for pack in &req.packs {
+            pack.validate()?;
+        }
+        for digest in &req.standalone_digests {
+            if !is_valid_digest(digest) {
+                return Err(Error::new(libc::EINVAL, "invalid standalone digest"));
+            }
+        }
+        for w in &req.writes {
+            w.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Pure-metadata batch commit for client-direct BOS writes. Registers every
+    /// pack in `Chunks::pack_index`, marks all pack members, standalone digests,
+    /// and committed write digests durable so subsequent checkpoints upload 0
+    /// data bytes, and applies per-item inode updates with error isolation.
+    pub fn commit_data_batch(
+        &mut self,
+        req: &DirectCommitBatchRequest,
+        id: &Identity,
+    ) -> Result<DirectCommitBatchReply> {
+        self.commit_data_batch_inner(req, id, false)
+    }
+
+    /// Fast path for callers (`direct_api`) that already validated `packs`,
+    /// `standalone_digests`, and `writes` before acquiring `fs.lock()`.
+    pub fn commit_data_batch_prevalidated(
+        &mut self,
+        req: &DirectCommitBatchRequest,
+        id: &Identity,
+    ) -> Result<DirectCommitBatchReply> {
+        self.commit_data_batch_inner(req, id, true)
+    }
+
+    fn commit_data_batch_inner(
+        &mut self,
+        req: &DirectCommitBatchRequest,
+        id: &Identity,
+        prevalidated: bool,
+    ) -> Result<DirectCommitBatchReply> {
+        if !prevalidated {
+            if req.packs.len() > DIRECT_MAX_COMMIT_PACKS {
+                return Err(Error::new(
+                    libc::EFBIG,
+                    "too many packs in direct commit batch",
+                ));
+            }
+            if req.writes.len() > DIRECT_MAX_COMMIT_WRITES {
+                return Err(Error::new(
+                    libc::EFBIG,
+                    "too many writes in direct commit batch",
+                ));
+            }
+            if req.standalone_digests.len() > DIRECT_MAX_COMMIT_WRITES {
+                return Err(Error::new(
+                    libc::EFBIG,
+                    "too many standalone digests in direct commit batch",
+                ));
+            }
+            for pack in &req.packs {
+                pack.validate()?;
+            }
+            for digest in &req.standalone_digests {
+                if !is_valid_digest(digest) {
+                    return Err(Error::new(libc::EINVAL, "invalid standalone digest"));
+                }
+            }
+        }
+
+        let pack_limit = self.pack_location_limit();
+        let mut newly_durable = BTreeSet::new();
+        let mut packs_registered = 0usize;
+        for pack in &req.packs {
+            // `pack.validate()` already ran either above or off-lock before
+            // entering `commit_data_batch_prevalidated`.
+            self.chunks
+                .register_direct_pack_bounded_validated(pack, pack_limit)?;
+            packs_registered += 1;
+            for member in &pack.members {
+                newly_durable.insert(member.id.clone());
+            }
+        }
+        for digest in &req.standalone_digests {
+            newly_durable.insert(digest.clone());
+        }
+
+        let mut results = Vec::with_capacity(req.writes.len());
+        let mut committed = 0usize;
+        let mut failed = 0usize;
+        for w in &req.writes {
+            let outcome: Result<(u64, u64)> = (|| {
+                if !prevalidated {
+                    w.validate()?;
+                }
+                let inode = self.inode(w.ino)?;
+                if inode.stat.kind != Kind::File {
+                    return Err(Error::new(libc::EISDIR, "not a regular file"));
+                }
+                // POSIX writeback semantics: a process may legally `open(O_CREAT|O_RDWR, 0444)`
+                // (e.g. `git` loose objects, `tar`, `dpkg`, `bazel`) and flush buffered writes
+                // through that writeback channel even though the inode mode is read-only.
+                // Kernel VFS / FUSE `default_permissions` already enforced open-time write ACLs,
+                // so allow the file owner (on a mounted client) or any active writable handle
+                // owned by `id.uid` alongside standard `inode.acl.check(id, 2)`.
+                let has_write_access = inode.acl.check(id, 2).is_ok()
+                    || (req.mount_id != 0 && inode.stat.uid == id.uid)
+                    || self.has_writable_handle(w.ino, id.uid);
+                if !has_write_access {
+                    inode.acl.check(id, 2)?;
+                }
+                // Fail-closed GC safety: never let a client commit a digest whose
+                // BOS object was garbage-collected or never registered. Returning
+                // ESTALE instructs `dtfs-clientd` to evict its local dedup cache,
+                // re-upload the chunk to BOS, and re-commit.
+                if !newly_durable.contains(&w.digest) && !self.durable_chunks.contains(&w.digest) {
+                    return Err(Error::new(
+                        libc::ESTALE,
+                        "chunk digest is not durable on server; client must re-upload",
+                    ));
+                }
+                let old_size = inode.stat.size;
+                let new_size = if w.exact_size {
+                    w.file_size
+                } else {
+                    old_size.max(w.file_size)
+                };
+                let growth = new_size.saturating_sub(old_size);
+                let logical_file_bytes = self.logical_used_after_resize(w.ino, new_size)?;
+                let inode = self.mutable(w.ino)?;
+                Arc::make_mut(&mut inode.chunks).insert(w.chunk_index, w.digest.clone());
+                if inode.chunk_valid_lens.contains_key(&w.chunk_index) {
+                    Arc::make_mut(&mut inode.chunk_valid_lens).remove(&w.chunk_index);
+                }
+                if inode.overlays.contains_key(&w.chunk_index) {
+                    Arc::make_mut(&mut inode.overlays).remove(&w.chunk_index);
+                }
+                let mut removed =
+                    remove_groups(&mut inode.overlay_groups, w.chunk_index, w.chunk_index);
+                if w.exact_size {
+                    let keep_chunks = new_size.div_ceil(CHUNK as u64);
+                    if inode.chunks.range(keep_chunks..).next().is_some() {
+                        Arc::make_mut(&mut inode.chunks).retain(|idx, _| *idx < keep_chunks);
+                    }
+                    if inode.chunk_valid_lens.range(keep_chunks..).next().is_some() {
+                        Arc::make_mut(&mut inode.chunk_valid_lens)
+                            .retain(|idx, _| *idx < keep_chunks);
+                    }
+                    if inode.overlays.range(keep_chunks..).next().is_some() {
+                        Arc::make_mut(&mut inode.overlays).retain(|idx, _| *idx < keep_chunks);
+                    }
+                    let tail_group = new_size.div_ceil(OVERLAY_GROUP as u64);
+                    let tail_page = PAGE_TAG.saturating_add(new_size / OVERLAY_PAGE as u64);
+                    if inode
+                        .overlay_groups
+                        .range(tail_group..PAGE_TAG)
+                        .next()
+                        .is_some()
+                        || inode.overlay_groups.range(tail_page..).next().is_some()
+                    {
+                        let groups = Arc::make_mut(&mut inode.overlay_groups);
+                        let before = groups.len();
+                        groups.retain(|&key, _| {
+                            key < tail_group || (is_page(key) && key < tail_page)
+                        });
+                        removed += before - groups.len();
+                    }
+                }
+                inode.stat.size = new_size;
+                inode.touched_with_mtime(w.mtime_mode.to_write_mtime(w.mtime_ns));
+                let generation = inode.generation;
+                self.group_entries -= removed;
+                self.logical_file_bytes = logical_file_bytes;
+                self.charge_subtree_quota_growth(growth);
+                Ok((generation, new_size))
+            })();
+            match outcome {
+                Ok((generation, file_size)) => {
+                    committed += 1;
+                    newly_durable.insert(w.digest.clone());
+                    results.push(DirectWriteCommitResult {
+                        ino: w.ino,
+                        chunk_index: w.chunk_index,
+                        errno: 0,
+                        generation,
+                        file_size,
+                        unlinked: false,
+                    });
+                }
+                Err(err) => {
+                    let unlinked = err.code == libc::ENOENT && self.removed_inos.contains(&w.ino);
+                    if !unlinked {
+                        failed += 1;
+                    }
+                    results.push(DirectWriteCommitResult {
+                        ino: w.ino,
+                        chunk_index: w.chunk_index,
+                        errno: err.code,
+                        generation: 0,
+                        file_size: 0,
+                        unlinked,
+                    });
+                }
+            }
+        }
+
+        if committed > 0 {
+            self.changed();
+        }
+        let commit_gen = if committed > 0 {
+            self.tree.generation
+        } else {
+            self.tree
+                .generation
+                .saturating_add(u64::from(self.checkpoint_dirty_since_ns.is_some()))
+        };
+        let durable_marked = self.durable_chunks.insert_direct(newly_durable, commit_gen);
+
+        Ok(DirectCommitBatchReply {
+            packs_registered,
+            durable_marked,
+            committed,
+            failed,
+            results,
+        })
+    }
+
+    // =========================================================================
+    // v0.3 Pure-Metadata Direct S3 Operations (0 payload bytes through server)
+    // =========================================================================
+
+    fn split_s3_abs_path(path: &str) -> Result<Vec<&str>> {
+        if !path.starts_with('/') || path.len() > 4096 || path.as_bytes().contains(&0) {
+            return Err(Error::new(libc::EINVAL, "invalid S3 path"));
+        }
+        let body = &path[1..];
+        let body = body.strip_suffix('/').unwrap_or(body);
+        if body.is_empty() {
+            return Err(Error::new(libc::EINVAL, "invalid empty S3 path"));
+        }
+        let parts: Vec<&str> = body.split('/').collect();
+        for part in &parts {
+            if part.is_empty() || *part == "." || *part == ".." || part.len() > 255 {
+                return Err(Error::new(libc::EINVAL, "invalid S3 path component"));
+            }
+        }
+        Ok(parts)
+    }
+
+    fn validate_s3_xattrs(xattrs: &BTreeMap<String, String>, id: &Identity) -> Result<()> {
+        let mut total = 0usize;
+        for (k, v) in xattrs {
+            if k.is_empty()
+                || k.len() > 255
+                || !k.contains('.')
+                || k.as_bytes().contains(&0)
+                || k == crate::acl::ACCESS
+                || k == crate::acl::DEFAULT
+            {
+                return Err(Error::new(libc::EINVAL, "invalid S3 xattr name"));
+            }
+            if !k.starts_with("user.") && id.uid != 0 {
+                return Err(Error::new(libc::EPERM, "privileged S3 xattr"));
+            }
+            total = total
+                .checked_add(k.len())
+                .and_then(|n| n.checked_add(v.len()))
+                .ok_or_else(|| Error::new(libc::E2BIG, "S3 xattr budget overflow"))?;
+            if total > 65536 {
+                return Err(Error::new(libc::E2BIG, "S3 xattr budget exceeded"));
+            }
+        }
+        Ok(())
+    }
+
+    fn is_s3_dir_marker(node: &Inode) -> bool {
+        node.xattrs
+            .get("user.s3-dir-marker")
+            .map(|v| v.as_slice())
+            == Some(b"1")
+    }
+
+    fn s3_etag_matches(header: &str, actual: &str) -> bool {
+        let trimmed = header.trim();
+        if trimmed == "*" {
+            return true;
+        }
+        let actual_unquoted = actual.trim().trim_matches('"');
+        trimmed.split(',').any(|cand| {
+            let mut c = cand.trim();
+            if let Some(rest) = c.strip_prefix("W/") {
+                c = rest.trim();
+            }
+            c.trim_matches('"') == actual_unquoted
+        })
+    }
+
+    /// Pre-validate target path, parent permissions, sticky bit, and `EISDIR`
+    /// completely read-only BEFORE performing any mutation.
+    /// Returns `(deepest_existing_dir_ino, missing_parent_dirs, existing_target_ino, leaf_name, normalized_path)`.
+    fn precheck_s3_target(
+        &self,
+        path: &str,
+        id: &Identity,
+    ) -> Result<(u64, usize, Option<u64>, String, String)> {
+        let parts = Self::split_s3_abs_path(path)?;
+        let normalized = format!("/{}", parts.join("/"));
+        let leaf_name = parts[parts.len() - 1].to_owned();
+        let parent_parts = &parts[..parts.len() - 1];
+
+        let mut at = self.tree.root;
+        let mut missing_dirs = 0usize;
+        for (idx, part) in parent_parts.iter().enumerate() {
+            let node = self.inode(at)?;
+            if node.stat.kind != Kind::Dir {
+                return Err(Error::new(libc::ENOTDIR, "prefix conflicts with file"));
+            }
+            match node.children.get(*part) {
+                Some(&child_ino) => {
+                    node.acl.check(id, 1)?;
+                    at = child_ino;
+                }
+                None => {
+                    // Creating the first missing parent dir requires write+exec on `at`.
+                    node.acl.check(id, 3)?;
+                    missing_dirs = parent_parts.len() - idx;
+                    return Ok((at, missing_dirs, None, leaf_name, normalized));
+                }
+            }
+        }
+        let parent_node = self.inode(at)?;
+        if parent_node.stat.kind != Kind::Dir {
+            return Err(Error::new(libc::ENOTDIR, "parent not directory"));
+        }
+        parent_node.acl.check(id, 3)?;
+        let existing = parent_node.children.get(&leaf_name).copied();
+        if let Some(old_ino) = existing {
+            self.sticky(at, old_ino, id)?;
+            if self.inode(old_ino)?.stat.kind == Kind::Dir {
+                return Err(Error::new(libc::EISDIR, "target directory"));
+            }
+        }
+        Ok((at, missing_dirs, existing, leaf_name, normalized))
+    }
+
+    /// Pure-metadata stat for S3 HeadObject / GetObject / HeadBucket.
+    pub fn resolve_s3_stat(
+        &self,
+        path: &str,
+        need_xattrs: bool,
+        id: &Identity,
+    ) -> Result<DirectS3StatPathReply> {
+        let ino = match self.resolve(path, id) {
+            Ok(ino) => ino,
+            Err(e) if e.code == libc::ENOENT || e.code == libc::ENOTDIR => {
+                return Ok(DirectS3StatPathReply {
+                    exists: false,
+                    stat: None,
+                    etag: None,
+                    xattrs: BTreeMap::new(),
+                    dir_marker: false,
+                    coherence_seq: 0,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        let node = self.inode(ino)?;
+        if node.stat.kind == Kind::Dir {
+            node.acl.check(id, 5)?;
+        } else {
+            node.acl.check(id, 4)?;
+        }
+        let etag = format_s3_etag(ino, node.generation, node.stat.size);
+        let dir_marker = Self::is_s3_dir_marker(node);
+        let mut xattrs = BTreeMap::new();
+        if need_xattrs {
+            for (k, v) in &node.xattrs {
+                if k.starts_with("user.s3-") {
+                    if let Ok(s) = std::str::from_utf8(v) {
+                        xattrs.insert(k.clone(), s.to_owned());
+                    }
+                }
+            }
+        }
+        Ok(DirectS3StatPathReply {
+            exists: true,
+            stat: Some(node.stat.clone()),
+            etag: Some(etag),
+            xattrs,
+            dir_marker,
+            coherence_seq: 0,
+        })
+    }
+
+    /// Prefix-pruned S3 listing with exact UTF-8 lexicographic sort order (P0-5).
+    /// When `req.delimiter == "/"`, scans ONLY the resolved directory's direct children
+    /// (O(entries_in_dir), zero recursion into child directories).
+    pub fn list_s3_prefix(
+        &self,
+        req: &DirectS3ListObjectsRequest,
+        id: &Identity,
+    ) -> Result<(Vec<DirectS3ListItem>, bool, Option<String>)> {
+        let root_ino = self.resolve(&req.root_path, id)?;
+        let root_node = self.inode(root_ino)?;
+        if root_node.stat.kind != Kind::Dir {
+            return Err(Error::new(libc::ENOTDIR, "list root is not a directory"));
+        }
+        root_node.acl.check(id, 5)?;
+
+        let limit = req.max_keys.min(DIRECT_S3_MAX_LIST_KEYS);
+        if limit == 0 {
+            return Ok((Vec::new(), false, None));
+        }
+
+        // Prefix pruning: split `req.prefix` at its last '/' to jump directly to the
+        // deepest matching directory under `root_path`.
+        let (dir_prefix, name_prefix) = match req.prefix.rfind('/') {
+            Some(pos) => (&req.prefix[..=pos], &req.prefix[pos + 1..]),
+            None => ("", req.prefix.as_str()),
+        };
+
+        let mut start_ino = root_ino;
+        if !dir_prefix.is_empty() {
+            let trimmed = &dir_prefix[..dir_prefix.len() - 1];
+            for seg in trimmed.split('/') {
+                if seg.is_empty() || seg == "." || seg == ".." || seg.len() > 255 {
+                    return Ok((Vec::new(), false, None));
+                }
+                let node = self.inode(start_ino)?;
+                if node.stat.kind != Kind::Dir {
+                    return Ok((Vec::new(), false, None));
+                }
+                node.acl.check(id, 1)?;
+                match node.children.get(seg) {
+                    Some(&child_ino) => start_ino = child_ino,
+                    None => return Ok((Vec::new(), false, None)),
+                }
+            }
+        }
+        let start_node = self.inode(start_ino)?;
+        if start_node.stat.kind != Kind::Dir {
+            return Ok((Vec::new(), false, None));
+        }
+        start_node.acl.check(id, 5)?;
+
+        let mut candidates = BTreeMap::<String, DirectS3ListItem>::new();
+
+        if req.delimiter == "/" {
+            if start_node.children.len() > self.list_limit(start_ino) {
+                return Err(Error::new(libc::EOVERFLOW, "DirectoryListingDisabled"));
+            }
+            if !dir_prefix.is_empty()
+                && name_prefix.is_empty()
+                && Self::is_s3_dir_marker(start_node)
+                && dir_prefix > req.after.as_str()
+            {
+                candidates.insert(
+                    dir_prefix.to_owned(),
+                    DirectS3ListItem {
+                        key: dir_prefix.to_owned(),
+                        is_prefix: false,
+                        ino: start_ino,
+                        size: 0,
+                        mtime_ns: start_node.stat.mtime_ns,
+                        generation: start_node.generation,
+                        etag: format_s3_etag(start_ino, start_node.generation, start_node.stat.size),
+                        owner_uid: if req.fetch_owner {
+                            start_node.stat.uid
+                        } else {
+                            0
+                        },
+                    },
+                );
+            }
+
+            // Use range scan starting at `name_prefix` when non-empty for O(log N + K) pruning.
+            let iter: Box<dyn Iterator<Item = (&String, &u64)>> = if name_prefix.is_empty() {
+                Box::new(start_node.children.iter())
+            } else {
+                Box::new(
+                    start_node
+                        .children
+                        .range::<str, _>((Bound::Included(name_prefix), Bound::Unbounded)),
+                )
+            };
+            for (name, &child_ino) in iter {
+                if !name_prefix.is_empty() && !name.starts_with(name_prefix) {
+                    break;
+                }
+                let child = self.inode(child_ino)?;
+                match child.stat.kind {
+                    Kind::File => {
+                        let key = format!("{dir_prefix}{name}");
+                        if key.starts_with(&req.prefix) && key.as_str() > req.after.as_str() {
+                            candidates.insert(
+                                key.clone(),
+                                DirectS3ListItem {
+                                    key,
+                                    is_prefix: false,
+                                    ino: child_ino,
+                                    size: child.stat.size,
+                                    mtime_ns: child.stat.mtime_ns,
+                                    generation: child.generation,
+                                    etag: format_s3_etag(
+                                        child_ino,
+                                        child.generation,
+                                        child.stat.size,
+                                    ),
+                                    owner_uid: if req.fetch_owner { child.stat.uid } else { 0 },
+                                },
+                            );
+                        }
+                    }
+                    Kind::Dir => {
+                        if !child.children.is_empty() || Self::is_s3_dir_marker(child) {
+                            let key = format!("{dir_prefix}{name}/");
+                            if key.starts_with(&req.prefix) && key.as_str() > req.after.as_str() {
+                                candidates.insert(
+                                    key.clone(),
+                                    DirectS3ListItem {
+                                        key,
+                                        is_prefix: true,
+                                        ino: 0,
+                                        size: 0,
+                                        mtime_ns: 0,
+                                        generation: 0,
+                                        etag: String::new(),
+                                        owner_uid: 0,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            let add_item = |candidates: &mut BTreeMap<String, DirectS3ListItem>,
+                            key: String,
+                            item: DirectS3ListItem| {
+                if !key.starts_with(&req.prefix) {
+                    return;
+                }
+                if !req.delimiter.is_empty() {
+                    if let Some(pos) = key[req.prefix.len()..].find(&req.delimiter) {
+                        let cp = format!(
+                            "{}{}",
+                            req.prefix,
+                            &key[req.prefix.len()..req.prefix.len() + pos + req.delimiter.len()]
+                        );
+                        if cp.as_str() > req.after.as_str() {
+                            candidates.entry(cp.clone()).or_insert(DirectS3ListItem {
+                                key: cp,
+                                is_prefix: true,
+                                ino: 0,
+                                size: 0,
+                                mtime_ns: 0,
+                                generation: 0,
+                                etag: String::new(),
+                                owner_uid: 0,
+                            });
+                        }
+                        return;
+                    }
+                }
+                if key.as_str() > req.after.as_str() {
+                    candidates.insert(key, item);
+                }
+            };
+
+            if !dir_prefix.is_empty()
+                && name_prefix.is_empty()
+                && Self::is_s3_dir_marker(start_node)
+            {
+                let key = dir_prefix.to_owned();
+                add_item(
+                    &mut candidates,
+                    key.clone(),
+                    DirectS3ListItem {
+                        key,
+                        is_prefix: false,
+                        ino: start_ino,
+                        size: 0,
+                        mtime_ns: start_node.stat.mtime_ns,
+                        generation: start_node.generation,
+                        etag: format_s3_etag(start_ino, start_node.generation, start_node.stat.size),
+                        owner_uid: if req.fetch_owner {
+                            start_node.stat.uid
+                        } else {
+                            0
+                        },
+                    },
+                );
+            }
+
+            let mut pending = vec![(dir_prefix.to_owned(), start_ino, true)];
+            let mut inspected = 0usize;
+            while let Some((cur_dir, cur_ino, is_start)) = pending.pop() {
+                let node = self.inode(cur_ino)?;
+                if !is_start {
+                    node.acl.check(id, 5)?;
+                }
+                if node.children.len() > self.list_limit(cur_ino) {
+                    return Err(Error::new(libc::EOVERFLOW, "DirectoryListingDisabled"));
+                }
+                for (name, &child_ino) in node.children.iter() {
+                    if is_start && !name_prefix.is_empty() && !name.starts_with(name_prefix) {
+                        continue;
+                    }
+                    inspected += 1;
+                    if inspected > self.limits.list_entries {
+                        return Err(Error::new(
+                            libc::EOVERFLOW,
+                            "DirectoryListingDisabled: recursive scan budget",
+                        ));
+                    }
+                    let child = self.inode(child_ino)?;
+                    match child.stat.kind {
+                        Kind::File => {
+                            let key = format!("{cur_dir}{name}");
+                            add_item(
+                                &mut candidates,
+                                key.clone(),
+                                DirectS3ListItem {
+                                    key,
+                                    is_prefix: false,
+                                    ino: child_ino,
+                                    size: child.stat.size,
+                                    mtime_ns: child.stat.mtime_ns,
+                                    generation: child.generation,
+                                    etag: format_s3_etag(
+                                        child_ino,
+                                        child.generation,
+                                        child.stat.size,
+                                    ),
+                                    owner_uid: if req.fetch_owner { child.stat.uid } else { 0 },
+                                },
+                            );
+                        }
+                        Kind::Dir => {
+                            let sub_dir = format!("{cur_dir}{name}/");
+                            if Self::is_s3_dir_marker(child) {
+                                add_item(
+                                    &mut candidates,
+                                    sub_dir.clone(),
+                                    DirectS3ListItem {
+                                        key: sub_dir.clone(),
+                                        is_prefix: false,
+                                        ino: child_ino,
+                                        size: 0,
+                                        mtime_ns: child.stat.mtime_ns,
+                                        generation: child.generation,
+                                        etag: format_s3_etag(
+                                            child_ino,
+                                            child.generation,
+                                            child.stat.size,
+                                        ),
+                                        owner_uid: if req.fetch_owner { child.stat.uid } else { 0 },
+                                    },
+                                );
+                            }
+                            pending.push((sub_dir, child_ino, false));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let is_truncated = candidates.len() > limit;
+        let items: Vec<DirectS3ListItem> = candidates.into_values().take(limit).collect();
+        let next_after = if is_truncated {
+            items.last().map(|item| item.key.clone())
+        } else {
+            None
+        };
+        Ok((items, is_truncated, next_after))
+    }
+
+    /// Create missing intermediate parent directories with `0o755` for an S3 path.
+    /// Intermediate subdirectories created implicitly below the bucket root carry
+    /// `user.s3-implicit-dir = "1"` so `delete_s3_object` can prune empty implicit
+    /// S3 prefixes without ever removing explicit POSIX directories or dir markers.
+    /// Returns the immediate parent directory inode or `ENOTDIR` if a prefix hits a non-dir.
+    pub fn ensure_parents_s3(&mut self, path: &str, id: &Identity) -> Result<u64> {
+        let parts = Self::split_s3_abs_path(path)?;
+        let mut current = String::new();
+        let mut cur_ino = self.tree.root;
+        for (idx, part) in parts[..parts.len().saturating_sub(1)].iter().enumerate() {
+            current.push('/');
+            current.push_str(part);
+            match self.resolve(&current, id) {
+                Ok(ino) => {
+                    if self.inode(ino)?.stat.kind != Kind::Dir {
+                        return Err(Error::new(libc::ENOTDIR, "prefix conflicts with file"));
+                    }
+                    cur_ino = ino;
+                }
+                Err(e) if e.code == libc::ENOENT => {
+                    let stat = self.create(&current, Kind::Dir, 0o755, id, None)?;
+                    if idx > 0 {
+                        if let Ok(node) = self.mutable(stat.ino) {
+                            node.xattrs
+                                .insert("user.s3-implicit-dir".to_owned(), b"1".to_vec());
+                        }
+                    }
+                    cur_ino = stat.ino;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(cur_ino)
+    }
+
+    /// Evaluate RFC 9110 / AWS S3 conditional preconditions (`If-Match`,
+    /// `If-Unmodified-Since`, `If-None-Match`, `If-Modified-Since`) with exact precedence.
+    /// Returns `Ok(Some((http_status, s3_code, message)))` when a precondition fails/short-circuits.
+    pub fn evaluate_s3_conditions(
+        &self,
+        path: &str,
+        cond: &DirectS3Conditions,
+        id: &Identity,
+        is_read: bool,
+    ) -> Result<Option<(u16, &'static str, &'static str)>> {
+        if cond.if_match.is_none()
+            && cond.if_none_match.is_none()
+            && cond.if_modified_since_ns.is_none()
+            && cond.if_unmodified_since_ns.is_none()
+        {
+            return Ok(None);
+        }
+        let existing = match self.resolve(path, id) {
+            Ok(ino) => {
+                let node = self.inode(ino)?;
+                Some((
+                    format_s3_etag(ino, node.generation, node.stat.size),
+                    node.stat.mtime_ns,
+                ))
+            }
+            Err(e) if e.code == libc::ENOENT || e.code == libc::ENOTDIR => None,
+            Err(e) => return Err(e),
+        };
+
+        // Step 1: If-Match
+        if let Some(ref im) = cond.if_match {
+            let matched = existing
+                .as_ref()
+                .is_some_and(|(tag, _)| Self::s3_etag_matches(im, tag));
+            if !matched {
+                return Ok(Some((
+                    412,
+                    "PreconditionFailed",
+                    "At least one of the pre-conditions you specified did not hold",
+                )));
+            }
+        } else if let Some(ius_ns) = cond.if_unmodified_since_ns {
+            // Step 2: If-Unmodified-Since (evaluated only when If-Match is absent)
+            if let Some((_, mtime_ns)) = existing {
+                if mtime_ns / 1_000_000_000 > ius_ns / 1_000_000_000 {
+                    return Ok(Some((
+                        412,
+                        "PreconditionFailed",
+                        "At least one of the pre-conditions you specified did not hold",
+                    )));
+                }
+            }
+        }
+
+        // Step 3: If-None-Match
+        if let Some(ref inm) = cond.if_none_match {
+            let matched = existing
+                .as_ref()
+                .is_some_and(|(tag, _)| Self::s3_etag_matches(inm, tag));
+            if matched {
+                return Ok(Some(if is_read {
+                    (304, "NotModified", "Not Modified")
+                } else {
+                    (
+                        412,
+                        "PreconditionFailed",
+                        "At least one of the pre-conditions you specified did not hold",
+                    )
+                }));
+            }
+        } else if let Some(ims_ns) = cond.if_modified_since_ns {
+            // Step 4: If-Modified-Since (evaluated only when If-None-Match is absent)
+            if let Some((_, mtime_ns)) = existing {
+                if mtime_ns / 1_000_000_000 <= ims_ns / 1_000_000_000 {
+                    return Ok(Some(if is_read {
+                        (304, "NotModified", "Not Modified")
+                    } else {
+                        (
+                            412,
+                            "PreconditionFailed",
+                            "At least one of the pre-conditions you specified did not hold",
+                        )
+                    }));
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Create an S3 directory (or directory marker) atomically with missing parents.
+    pub fn make_dir_s3(
+        &mut self,
+        req: &DirectS3MakeDirRequest,
+        id: &Identity,
+    ) -> Result<(Stat, String, u64, u64, String)> {
+        let parts = Self::split_s3_abs_path(&req.path)?;
+        let normalized = format!("/{}", parts.join("/"));
+        let leaf_name = parts[parts.len() - 1].to_owned();
+        Self::validate_s3_xattrs(&req.xattrs, id)?;
+
+        let parent_ino = self.ensure_parents_s3(&normalized, id)?;
+        let ino = match self.resolve(&normalized, id) {
+            Ok(existing) => {
+                let node = self.inode(existing)?;
+                if node.stat.kind != Kind::Dir {
+                    return Err(Error::new(
+                        libc::EEXIST,
+                        "directory marker collides with existing file",
+                    ));
+                }
+                node.acl.check(id, 2)?;
+                existing
+            }
+            Err(e) if e.code == libc::ENOENT => {
+                self.create(&normalized, Kind::Dir, 0o755, id, None)?.ino
+            }
+            Err(e) => return Err(e),
+        };
+        if req.dir_marker || !req.xattrs.is_empty() {
+            let n = self.mutable(ino)?;
+            if req.dir_marker {
+                n.xattrs.remove("user.s3-implicit-dir");
+                n.xattrs.insert("user.s3-dir-marker".to_owned(), b"1".to_vec());
+            }
+            for (k, v) in &req.xattrs {
+                n.xattrs.insert(k.clone(), v.as_bytes().to_vec());
+            }
+            n.stat.ctime_ns = now_ns();
+            n.generation = n.generation.saturating_add(1);
+            self.changed();
+        }
+        let node = self.inode(ino)?;
+        let stat = node.stat.clone();
+        let etag = format_s3_etag(ino, node.generation, stat.size);
+        let dir_gen = self.inode(parent_ino)?.generation;
+        Ok((stat, etag, parent_ino, dir_gen, leaf_name))
+    }
+
+    /// Delete an S3 object or directory marker.
+    /// Returns `(deleted, parent_ino, target_ino, dir_gen, name)`.
+    pub fn delete_s3_object(
+        &mut self,
+        path: &str,
+        is_dir_marker: bool,
+        id: &Identity,
+    ) -> Result<(bool, u64, u64, u64, String)> {
+        let parts = Self::split_s3_abs_path(path)?;
+        let normalized = format!("/{}", parts.join("/"));
+        let leaf_name = parts[parts.len() - 1].to_owned();
+        let ino = match self.resolve(&normalized, id) {
+            Ok(ino) => ino,
+            Err(e) if e.code == libc::ENOENT || e.code == libc::ENOTDIR => {
+                return Ok((false, 0, 0, 0, leaf_name));
+            }
+            Err(e) => return Err(e),
+        };
+        if is_dir_marker {
+            let (is_dir, is_empty, parent_ino, has_marker) = {
+                let n = self.inode(ino)?;
+                (
+                    n.stat.kind == Kind::Dir,
+                    n.children.is_empty(),
+                    n.parent,
+                    Self::is_s3_dir_marker(n),
+                )
+            };
+            if !is_dir {
+                return Ok((false, 0, 0, 0, leaf_name));
+            }
+            if has_marker {
+                self.inode(ino)?.acl.check(id, 2)?;
+                let n = self.mutable(ino)?;
+                n.xattrs.remove("user.s3-dir-marker");
+                n.stat.ctime_ns = now_ns();
+                n.generation = n.generation.saturating_add(1);
+                self.changed();
+            }
+            if is_empty {
+                self.unlink(&normalized, true, id)?;
+                self.prune_empty_s3_implicit_parents(&parts, id);
+            }
+            let dir_gen = self
+                .inode(parent_ino)
+                .map(|p| p.generation)
+                .unwrap_or(0);
+            return Ok((true, parent_ino, ino, dir_gen, leaf_name));
+        }
+        let (kind, parent_ino, is_implicit_dir) = {
+            let n = self.inode(ino)?;
+            let implicit = n.stat.kind == Kind::Dir
+                && !Self::is_s3_dir_marker(n)
+                && n.xattrs
+                    .get("user.s3-implicit-dir")
+                    .map(Vec::as_slice)
+                    == Some(b"1");
+            (n.stat.kind.clone(), n.parent, implicit)
+        };
+        if kind == Kind::Dir {
+            if is_implicit_dir {
+                // S3 prefix directories created implicitly by nested keys are
+                // not objects; DELETE on the bare prefix key is idempotent 204.
+                return Ok((false, 0, 0, 0, leaf_name));
+            }
+            return Err(Error::new(
+                libc::EISDIR,
+                "object key is a directory",
+            ));
+        }
+        self.unlink(&normalized, false, id)?;
+        self.prune_empty_s3_implicit_parents(&parts, id);
+        let dir_gen = self
+            .inode(parent_ino)
+            .map(|p| p.generation)
+            .unwrap_or(0);
+        Ok((true, parent_ino, ino, dir_gen, leaf_name))
+    }
+
+    /// Prune empty intermediate directories that were implicitly created by S3
+    /// object uploads (`user.s3-implicit-dir == "1"` and not an explicit dir
+    /// marker), stopping strictly below the bucket root (`parts[0]`).
+    fn prune_empty_s3_implicit_parents(&mut self, parts: &[&str], id: &Identity) {
+        if parts.len() <= 2 {
+            return;
+        }
+        for end in (2..parts.len()).rev() {
+            let anc_path = format!("/{}", parts[..end].join("/"));
+            let should_prune = match self.resolve(&anc_path, id) {
+                Ok(anc_ino) => match self.inode(anc_ino) {
+                    Ok(n) => {
+                        n.stat.kind == Kind::Dir
+                            && n.children.is_empty()
+                            && !Self::is_s3_dir_marker(n)
+                            && n.xattrs
+                                .get("user.s3-implicit-dir")
+                                .map(Vec::as_slice)
+                                == Some(b"1")
+                    }
+                    Err(_) => false,
+                },
+                Err(_) => false,
+            };
+            if !should_prune {
+                break;
+            }
+            if self.unlink(&anc_path, true, id).is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Single-RTT atomic direct S3 object publication (0 payload bytes, zero partial
+    /// state on error, single quota debit, fail-closed ESTALE durability check).
+    pub fn publish_direct_object(
+        &mut self,
+        req: &DirectS3PublishObjectRequest,
+        id: &Identity,
+    ) -> Result<PublishDirectOutcome> {
+        if req.chunks.len() > DIRECT_S3_MAX_PUBLISH_CHUNKS {
+            return Err(Error::new(
+                libc::EFBIG,
+                "too many chunks in direct s3 publish-object",
+            ));
+        }
+        if req.packs.len() > DIRECT_MAX_COMMIT_PACKS {
+            return Err(Error::new(
+                libc::EFBIG,
+                "too many packs in direct s3 publish-object",
+            ));
+        }
+        if req.standalone_digests.len() > DIRECT_S3_MAX_PUBLISH_CHUNKS {
+            return Err(Error::new(
+                libc::EFBIG,
+                "too many standalone digests in direct s3 publish-object",
+            ));
+        }
+        for pack in &req.packs {
+            pack.validate()?;
+        }
+        for d in &req.standalone_digests {
+            if !is_valid_digest(d) {
+                return Err(Error::new(libc::EINVAL, "invalid standalone digest"));
+            }
+        }
+        for chunk in &req.chunks {
+            chunk.validate()?;
+            let end = chunk
+                .chunk_index
+                .checked_mul(CHUNK as u64)
+                .and_then(|off| off.checked_add(chunk.chunk_len as u64))
+                .ok_or_else(|| Error::new(libc::EINVAL, "S3 chunk offset overflow"))?;
+            if end > req.total_size {
+                return Err(Error::new(
+                    libc::EINVAL,
+                    "S3 chunk extends past total_size",
+                ));
+            }
+        }
+        Self::validate_s3_xattrs(&req.xattrs, id)?;
+
+        // Pre-validate path, ACLs, EISDIR, sticky bit without mutating anything.
+        let (deepest_dir, missing_dirs, existing_target, leaf_name, normalized) =
+            self.precheck_s3_target(&req.path, id)?;
+
+        // Evaluate atomic CAS conditions BEFORE mutating anything.
+        if let Some((status, code, msg)) =
+            self.evaluate_s3_conditions(&normalized, &req.conditions, id, false)?
+        {
+            return Ok(PublishDirectOutcome {
+                precondition_status: status,
+                precondition_code: Some(code),
+                precondition_message: Some(msg),
+                stat: None,
+                etag: None,
+                parent_ino: deepest_dir,
+                replaced_ino: existing_target,
+                dir_gen: 0,
+                new_gen: 0,
+                name: leaf_name,
+            });
+        }
+
+        // Pre-validate GC-safe durability of EVERY chunk digest BEFORE mutating anything.
+        let mut newly_durable = BTreeSet::new();
+        for pack in &req.packs {
+            for member in &pack.members {
+                newly_durable.insert(member.id.clone());
+            }
+        }
+        for d in &req.standalone_digests {
+            newly_durable.insert(d.clone());
+        }
+        for chunk in &req.chunks {
+            if !newly_durable.contains(&chunk.digest)
+                && !self.durable_chunks.contains(&chunk.digest)
+            {
+                return Err(Error::new(
+                    libc::ESTALE,
+                    "direct s3 chunk digest not durable (re-upload required)",
+                ));
+            }
+        }
+
+        // Pre-validate inode, handle, logical-bytes, and subtree quota capacities.
+        // Account for an existing file target being atomically replaced so overwrites
+        // do not double-charge global or subtree logical-byte quotas.
+        let (existing_size, reclaimable_existing) = existing_target
+            .and_then(|ino| self.tree.inodes.get(&ino))
+            .filter(|n| n.stat.kind == Kind::File)
+            .map(|n| (n.stat.size, if n.stat.nlink == 1 { n.stat.size } else { 0 }))
+            .unwrap_or((0, 0));
+        let needed_inodes = missing_dirs.saturating_add(1);
+        if self.tree.inodes.len().saturating_add(needed_inodes) > self.limits.max_inodes
+            || self.tree.next_ino.checked_add(needed_inodes as u64).is_none()
+        {
+            return Err(Error::new(libc::ENOSPC, "inode quota exceeded"));
+        }
+        if self.handles.len() >= self.limits.max_handles {
+            return Err(Error::new(libc::EMFILE, "handle quota exceeded"));
+        }
+        self.logical_file_bytes
+            .saturating_sub(reclaimable_existing)
+            .checked_add(req.total_size)
+            .filter(|v| *v <= self.limits.logical_bytes)
+            .ok_or_else(|| Error::new(libc::EDQUOT, "logical quota exceeded"))?;
+        let new_logical = self
+            .logical_file_bytes
+            .checked_add(req.total_size)
+            .ok_or_else(|| Error::new(libc::EDQUOT, "logical quota exceeded"))?;
+        self.check_subtree_quota(
+            deepest_dir,
+            req.total_size.saturating_sub(existing_size),
+            "upload target quota",
+        )?;
+
+        // All pre-validations succeeded; commit atomically.
+        let pack_limit = self.pack_location_limit();
+        for pack in &req.packs {
+            self.chunks.register_direct_pack_bounded(pack, pack_limit)?;
+        }
+        let parent_ino = self.ensure_parents_s3(&normalized, id)?;
+        let replaced_ino = self.inode(parent_ino)?.children.get(&leaf_name).copied();
+        let (stage_ino, fh) = self.create_stage(&normalized, id)?;
+
+        let commit_result: Result<Stat> = (|| {
+            let mut chunk_map = BTreeMap::new();
+            for c in &req.chunks {
+                chunk_map.insert(c.chunk_index, c.digest.clone());
+            }
+            {
+                let n = self.mutable(stage_ino)?;
+                n.chunks = Arc::new(chunk_map);
+                n.stat.size = req.total_size;
+                n.stat.mode = 0o644;
+                n.acl.mode = 0o644;
+                for (k, v) in &req.xattrs {
+                    n.xattrs.insert(k.clone(), v.as_bytes().to_vec());
+                }
+                if n.xattrs.contains_key(crate::acl::ACCESS) {
+                    n.xattrs
+                        .insert(crate::acl::ACCESS.into(), crate::acl::encode(&n.acl));
+                }
+                let now = now_ns();
+                n.stat.ctime_ns = now;
+                n.stat.mtime_ns = now;
+            }
+            self.logical_file_bytes = new_logical;
+            // publish_stage sets parent/name/nlink=1, replaces old, and debits subtree quota ONCE.
+            self.publish_stage(stage_ino, &normalized, id)
+        })();
+
+        let close_res = self.close(fh, id);
+        let stat = match commit_result {
+            Ok(stat) => {
+                close_res?;
+                stat
+            }
+            Err(err) => return Err(err),
+        };
+        let commit_gen = self.tree.generation;
+        self.durable_chunks.insert_direct(newly_durable, commit_gen);
+        let new_gen = self.inode(stat.ino)?.generation;
+        let dir_gen = self.inode(parent_ino)?.generation;
+        let etag = format_s3_etag(stat.ino, new_gen, stat.size);
+        Ok(PublishDirectOutcome {
+            precondition_status: 0,
+            precondition_code: None,
+            precondition_message: None,
+            stat: Some(stat),
+            etag: Some(etag),
+            parent_ino,
+            replaced_ino,
+            dir_gen,
+            new_gen,
+            name: leaf_name,
+        })
+    }
+
+    /// Begin a multi-batch staged publication for objects `> 8 GiB` (P0-3).
+    pub fn stage_begin_direct(&mut self, path: &str, id: &Identity) -> Result<(u64, u64)> {
+        let now = now_ns();
+        self.reap_expired_stages_at(now, S3_STAGE_TTL_NS);
+        let (_deepest_dir, missing_dirs, _existing, _leaf, normalized) =
+            self.precheck_s3_target(path, id)?;
+        let needed_inodes = missing_dirs.saturating_add(1);
+        if self.tree.inodes.len().saturating_add(needed_inodes) > self.limits.max_inodes
+            || self.tree.next_ino.checked_add(needed_inodes as u64).is_none()
+        {
+            return Err(Error::new(libc::ENOSPC, "inode quota exceeded"));
+        }
+        if self.handles.len() >= self.limits.max_handles {
+            return Err(Error::new(libc::EMFILE, "handle quota exceeded"));
+        }
+        self.ensure_parents_s3(&normalized, id)?;
+        let (ino, fh) = self.create_stage(&normalized, id)?;
+        self.staging_handles.insert(fh, now);
+        Ok((ino, fh))
+    }
+
+    /// Append a batch of durable chunk references to an open staging inode (P0-3).
+    pub fn stage_append_direct(
+        &mut self,
+        req: &DirectS3StageAppendRequest,
+        id: &Identity,
+    ) -> Result<(usize, usize)> {
+        if req.chunks.len() > DIRECT_S3_MAX_PUBLISH_CHUNKS {
+            return Err(Error::new(
+                libc::EFBIG,
+                "too many chunks in direct s3 stage-append",
+            ));
+        }
+        if req.packs.len() > DIRECT_MAX_COMMIT_PACKS {
+            return Err(Error::new(
+                libc::EFBIG,
+                "too many packs in direct s3 stage-append",
+            ));
+        }
+        if req.standalone_digests.len() > DIRECT_S3_MAX_PUBLISH_CHUNKS {
+            return Err(Error::new(
+                libc::EFBIG,
+                "too many standalone digests in direct s3 stage-append",
+            ));
+        }
+        for pack in &req.packs {
+            pack.validate()?;
+        }
+        for d in &req.standalone_digests {
+            if !is_valid_digest(d) {
+                return Err(Error::new(libc::EINVAL, "invalid standalone digest"));
+            }
+        }
+        for chunk in &req.chunks {
+            chunk.validate()?;
+        }
+
+        let handle_ino = self.handle_inode(req.fh, id, true)?;
+        if handle_ino != req.ino {
+            return Err(Error::new(libc::EBADF, "stage handle mismatch"));
+        }
+        let n = self.inode(req.ino)?;
+        if (id.uid != 0 && n.stat.uid != id.uid) || n.stat.nlink != 0 || n.stat.kind != Kind::File {
+            return Err(Error::new(libc::EPERM, "not an owned staging inode"));
+        }
+
+        let mut newly_durable = BTreeSet::new();
+        for pack in &req.packs {
+            for member in &pack.members {
+                newly_durable.insert(member.id.clone());
+            }
+        }
+        for d in &req.standalone_digests {
+            newly_durable.insert(d.clone());
+        }
+        for chunk in &req.chunks {
+            if !newly_durable.contains(&chunk.digest)
+                && !self.durable_chunks.contains(&chunk.digest)
+            {
+                return Err(Error::new(
+                    libc::ESTALE,
+                    "direct s3 stage chunk digest not durable (re-upload required)",
+                ));
+            }
+        }
+
+        let pack_limit = self.pack_location_limit();
+        let mut packs_registered = 0usize;
+        for pack in &req.packs {
+            self.chunks.register_direct_pack_bounded(pack, pack_limit)?;
+            packs_registered += 1;
+        }
+        {
+            let stage = self.mutable(req.ino)?;
+            let map = Arc::make_mut(&mut stage.chunks);
+            for c in &req.chunks {
+                map.insert(c.chunk_index, c.digest.clone());
+            }
+        }
+        self.staging_handles.insert(req.fh, now_ns());
+        let commit_gen = self.tree.generation.saturating_add(1);
+        self.durable_chunks.insert_direct(newly_durable, commit_gen);
+        Ok((req.chunks.len(), packs_registered))
+    }
+
+    /// Atomically publish an open staging inode after all chunks have been appended (P0-3).
+    pub fn stage_publish_direct(
+        &mut self,
+        req: &DirectS3StagePublishRequest,
+        id: &Identity,
+    ) -> Result<PublishDirectOutcome> {
+        Self::validate_s3_xattrs(&req.xattrs, id)?;
+        let handle_ino = self.handle_inode(req.fh, id, true)?;
+        if handle_ino != req.ino {
+            return Err(Error::new(libc::EBADF, "stage handle mismatch"));
+        }
+        let old_stage_size = {
+            let n = self.inode(req.ino)?;
+            if (id.uid != 0 && n.stat.uid != id.uid)
+                || n.stat.nlink != 0
+                || n.stat.kind != Kind::File
+            {
+                return Err(Error::new(libc::EPERM, "not an owned staging inode"));
+            }
+            if let Some((&last_idx, _)) = n.chunks.iter().next_back() {
+                if last_idx.saturating_mul(CHUNK as u64) >= req.total_size && req.total_size > 0 {
+                    return Err(Error::new(
+                        libc::EINVAL,
+                        "staged chunk extends past total_size",
+                    ));
+                }
+                if req.total_size == 0 {
+                    return Err(Error::new(
+                        libc::EINVAL,
+                        "non-empty staged chunks with total_size == 0",
+                    ));
+                }
+            }
+            n.stat.size
+        };
+
+        let (deepest_dir, missing_dirs, existing_target, leaf_name, normalized) =
+            self.precheck_s3_target(&req.path, id)?;
+
+        if let Some((status, code, msg)) =
+            self.evaluate_s3_conditions(&normalized, &req.conditions, id, false)?
+        {
+            let _ = self.close(req.fh, id);
+            return Ok(PublishDirectOutcome {
+                precondition_status: status,
+                precondition_code: Some(code),
+                precondition_message: Some(msg),
+                stat: None,
+                etag: None,
+                parent_ino: deepest_dir,
+                replaced_ino: existing_target,
+                dir_gen: 0,
+                new_gen: 0,
+                name: leaf_name,
+            });
+        }
+
+        let (existing_size, reclaimable_existing) = existing_target
+            .and_then(|ino| self.tree.inodes.get(&ino))
+            .filter(|n| n.stat.kind == Kind::File)
+            .map(|n| (n.stat.size, if n.stat.nlink == 1 { n.stat.size } else { 0 }))
+            .unwrap_or((0, 0));
+        if missing_dirs > 0
+            && (self.tree.inodes.len().saturating_add(missing_dirs) > self.limits.max_inodes
+                || self.tree.next_ino.checked_add(missing_dirs as u64).is_none())
+        {
+            return Err(Error::new(libc::ENOSPC, "inode quota exceeded"));
+        }
+        self.logical_file_bytes
+            .saturating_sub(reclaimable_existing)
+            .saturating_sub(old_stage_size)
+            .checked_add(req.total_size)
+            .filter(|v| *v <= self.limits.logical_bytes)
+            .ok_or_else(|| Error::new(libc::EDQUOT, "logical quota exceeded"))?;
+        let size_delta = req.total_size.saturating_sub(old_stage_size);
+        let new_logical = self
+            .logical_file_bytes
+            .checked_add(size_delta)
+            .and_then(|v| v.checked_sub(old_stage_size.saturating_sub(req.total_size)))
+            .ok_or_else(|| Error::new(libc::EDQUOT, "logical quota exceeded"))?;
+        self.check_subtree_quota(
+            deepest_dir,
+            req.total_size.saturating_sub(existing_size),
+            "upload target quota",
+        )?;
+
+        let parent_ino = self.ensure_parents_s3(&normalized, id)?;
+        let replaced_ino = self.inode(parent_ino)?.children.get(&leaf_name).copied();
+        let commit_result: Result<Stat> = (|| {
+            {
+                let n = self.mutable(req.ino)?;
+                n.stat.size = req.total_size;
+                n.stat.mode = 0o644;
+                n.acl.mode = 0o644;
+                for (k, v) in &req.xattrs {
+                    n.xattrs.insert(k.clone(), v.as_bytes().to_vec());
+                }
+                if n.xattrs.contains_key(crate::acl::ACCESS) {
+                    n.xattrs
+                        .insert(crate::acl::ACCESS.into(), crate::acl::encode(&n.acl));
+                }
+                let now = now_ns();
+                n.stat.ctime_ns = now;
+                n.stat.mtime_ns = now;
+            }
+            self.logical_file_bytes = new_logical;
+            self.publish_stage(req.ino, &normalized, id)
+        })();
+
+        let close_res = self.close(req.fh, id);
+        let stat = match commit_result {
+            Ok(stat) => {
+                close_res?;
+                stat
+            }
+            Err(err) => return Err(err),
+        };
+        let new_gen = self.inode(stat.ino)?.generation;
+        let dir_gen = self.inode(parent_ino)?.generation;
+        let etag = format_s3_etag(stat.ino, new_gen, stat.size);
+        Ok(PublishDirectOutcome {
+            precondition_status: 0,
+            precondition_code: None,
+            precondition_message: None,
+            stat: Some(stat),
+            etag: Some(etag),
+            parent_ino,
+            replaced_ino,
+            dir_gen,
+            new_gen,
+            name: leaf_name,
+        })
+    }
+
+    /// Abort and reap an unpublished staging inode.
+    pub fn stage_abort_direct(&mut self, ino: u64, fh: u64, id: &Identity) -> Result<()> {
+        let handle_ino = self.handle_inode(fh, id, true)?;
+        if handle_ino != ino {
+            return Err(Error::new(libc::EBADF, "stage handle mismatch"));
+        }
+        let n = self.inode(ino)?;
+        if (id.uid != 0 && n.stat.uid != id.uid) || n.stat.nlink != 0 {
+            return Err(Error::new(libc::EPERM, "not an owned staging inode"));
+        }
+        self.close(fh, id)
+    }
+
+    /// Pure-metadata O(1) COW object copy (0 BOS data reads/writes).
+    /// Supports both `"COPY"` and `"REPLACE"` metadata directives including atomic
+    /// self-copy with `"REPLACE"`.
+    pub fn copy_direct_object(
+        &mut self,
+        req: &DirectS3CopyObjectRequest,
+        id: &Identity,
+    ) -> Result<PublishDirectOutcome> {
+        let directive = req.metadata_directive.as_str();
+        if directive != "COPY" && directive != "REPLACE" {
+            return Err(Error::new(libc::EINVAL, "invalid metadata directive"));
+        }
+        let src_parts = Self::split_s3_abs_path(&req.source_path)?;
+        let src_norm = format!("/{}", src_parts.join("/"));
+        let dst_parts = Self::split_s3_abs_path(&req.target_path)?;
+        let dst_norm = format!("/{}", dst_parts.join("/"));
+        let has_storage_class_change = req.xattrs.contains_key("user.s3-storage-class");
+        if src_norm == dst_norm && directive == "COPY" && !has_storage_class_change {
+            return Err(Error::new(
+                libc::EINVAL,
+                "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata",
+            ));
+        }
+        if directive == "REPLACE" || !req.xattrs.is_empty() {
+            Self::validate_s3_xattrs(&req.xattrs, id)?;
+        }
+
+        let src_ino = self.resolve(&src_norm, id)?;
+        {
+            let src = self.inode(src_ino)?;
+            if src.stat.kind != Kind::File {
+                return Err(Error::new(libc::EINVAL, "copy source not a regular file"));
+            }
+            src.acl.check(id, 4)?;
+        }
+
+        // Source conditions evaluated before target checks/mutations.
+        if let Some((status, code, msg)) =
+            self.evaluate_s3_conditions(&src_norm, &req.source_conditions, id, false)?
+        {
+            return Ok(PublishDirectOutcome {
+                precondition_status: status,
+                precondition_code: Some(code),
+                precondition_message: Some(msg),
+                stat: None,
+                etag: None,
+                parent_ino: 0,
+                replaced_ino: None,
+                dir_gen: 0,
+                new_gen: 0,
+                name: String::new(),
+            });
+        }
+
+        let (deepest_dir, missing_dirs, existing_target, leaf_name, normalized) =
+            self.precheck_s3_target(&dst_norm, id)?;
+
+        if let Some((status, code, msg)) =
+            self.evaluate_s3_conditions(&normalized, &req.target_conditions, id, false)?
+        {
+            return Ok(PublishDirectOutcome {
+                precondition_status: status,
+                precondition_code: Some(code),
+                precondition_message: Some(msg),
+                stat: None,
+                etag: None,
+                parent_ino: deepest_dir,
+                replaced_ino: existing_target,
+                dir_gen: 0,
+                new_gen: 0,
+                name: leaf_name,
+            });
+        }
+
+        let (src_size, src_chunks, src_valid_lens, src_overlays, src_overlay_groups, copied_xattrs) = {
+            let src = self.inode(src_ino)?;
+            let mut xattrs: BTreeMap<String, Vec<u8>> = if directive == "COPY" {
+                src.xattrs
+                    .iter()
+                    .filter(|(k, _)| k.starts_with("user.s3-"))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            } else {
+                // Metadata-only REPLACE keeps content-derived checksums and
+                // multipart part-size manifests intact unless explicitly replaced.
+                src.xattrs
+                    .iter()
+                    .filter(|(k, _)| {
+                        k.starts_with("user.s3-checksum-") || k.as_str() == "user.s3-part-sizes"
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            };
+            for (k, v) in &req.xattrs {
+                xattrs.insert(k.clone(), v.as_bytes().to_vec());
+            }
+            (
+                src.stat.size,
+                Arc::clone(&src.chunks),
+                Arc::clone(&src.chunk_valid_lens),
+                Arc::clone(&src.overlays),
+                Arc::clone(&src.overlay_groups),
+                xattrs,
+            )
+        };
+        let src_group_count = src_overlay_groups.len();
+        if !self.group_budget_allows(src_group_count) {
+            return Err(Error::new(
+                libc::ENOSPC,
+                "copy overwrite group budget exceeded",
+            ));
+        }
+
+        let (existing_size, reclaimable_existing) = existing_target
+            .and_then(|ino| self.tree.inodes.get(&ino))
+            .filter(|n| n.stat.kind == Kind::File)
+            .map(|n| (n.stat.size, if n.stat.nlink == 1 { n.stat.size } else { 0 }))
+            .unwrap_or((0, 0));
+        let needed_inodes = missing_dirs.saturating_add(1);
+        if self.tree.inodes.len().saturating_add(needed_inodes) > self.limits.max_inodes
+            || self.tree.next_ino.checked_add(needed_inodes as u64).is_none()
+        {
+            return Err(Error::new(libc::ENOSPC, "inode quota exceeded"));
+        }
+        if self.handles.len() >= self.limits.max_handles {
+            return Err(Error::new(libc::EMFILE, "handle quota exceeded"));
+        }
+        self.logical_file_bytes
+            .saturating_sub(reclaimable_existing)
+            .checked_add(src_size)
+            .filter(|v| *v <= self.limits.logical_bytes)
+            .ok_or_else(|| Error::new(libc::EDQUOT, "logical quota exceeded"))?;
+        let new_logical = self
+            .logical_file_bytes
+            .checked_add(src_size)
+            .ok_or_else(|| Error::new(libc::EDQUOT, "logical quota exceeded"))?;
+        self.check_subtree_quota(
+            deepest_dir,
+            src_size.saturating_sub(existing_size),
+            "upload target quota",
+        )?;
+
+        let parent_ino = self.ensure_parents_s3(&normalized, id)?;
+        let replaced_ino = self.inode(parent_ino)?.children.get(&leaf_name).copied();
+        let (stage_ino, fh) = self.create_stage(&normalized, id)?;
+
+        let commit_result: Result<Stat> = (|| {
+            {
+                let n = self.mutable(stage_ino)?;
+                n.chunks = src_chunks;
+                n.chunk_valid_lens = src_valid_lens;
+                n.overlays = src_overlays;
+                n.overlay_groups = src_overlay_groups;
+                n.stat.size = src_size;
+                n.stat.mode = 0o644;
+                n.acl.mode = 0o644;
+                for (k, v) in copied_xattrs {
+                    n.xattrs.insert(k, v);
+                }
+                if n.xattrs.contains_key(crate::acl::ACCESS) {
+                    n.xattrs
+                        .insert(crate::acl::ACCESS.into(), crate::acl::encode(&n.acl));
+                }
+                let now = now_ns();
+                n.stat.ctime_ns = now;
+                n.stat.mtime_ns = now;
+            }
+            self.group_entries += src_group_count;
+            self.logical_file_bytes = new_logical;
+            self.publish_stage(stage_ino, &normalized, id)
+        })();
+
+        let close_res = self.close(fh, id);
+        let stat = match commit_result {
+            Ok(stat) => {
+                close_res?;
+                stat
+            }
+            Err(err) => return Err(err),
+        };
+        let new_gen = self.inode(stat.ino)?.generation;
+        let dir_gen = self.inode(parent_ino)?.generation;
+        let etag = format_s3_etag(stat.ino, new_gen, stat.size);
+        Ok(PublishDirectOutcome {
+            precondition_status: 0,
+            precondition_code: None,
+            precondition_message: None,
+            stat: Some(stat),
+            etag: Some(etag),
+            parent_ino,
+            replaced_ino,
+            dir_gen,
+            new_gen,
+            name: leaf_name,
+        })
+    }
+
+    /// O(1) whole-file COW reflink (`DTFS_CLONE(38)`), enforcing the
+    /// `kernel/WIRE.md` CLONE errno contract.
+    pub fn clone_file_handle(
+        &mut self,
+        src_ino: u64,
+        src_fh: Option<u64>,
+        dst_ino: u64,
+        dst_fh: Option<u64>,
+        id: &Identity,
+    ) -> Result<()> {
+        if src_ino == 0 || dst_ino == 0 || src_ino == dst_ino {
+            return Err(Error::new(libc::EINVAL, "invalid clone inode pair"));
+        }
+        if let Some(h) = src_fh {
+            if self.handle_inode(h, id, false)? != src_ino {
+                return Err(Error::new(libc::EBADF, "source clone handle mismatch"));
+            }
+        }
+        if let Some(h) = dst_fh {
+            if self.handle_inode(h, id, true)? != dst_ino {
+                return Err(Error::new(libc::EBADF, "destination clone handle mismatch"));
+            }
+        }
+        let src = self.inode(src_ino)?;
+        let dst = self.inode(dst_ino)?;
+        if src_fh.is_none() {
+            src.acl.check(id, 4)?;
+        }
+        if dst_fh.is_none() {
+            dst.acl.check(id, 2)?;
+        }
+        for node in [src, dst] {
+            match node.stat.kind {
+                Kind::File => {}
+                Kind::Dir => return Err(Error::new(libc::EISDIR, "cannot clone directory")),
+                _ => return Err(Error::new(libc::EINVAL, "clone requires regular files")),
+            }
+        }
+        if dst.stat.size != 0
+            || !dst.chunks.is_empty()
+            || !dst.overlays.is_empty()
+            || !dst.overlay_groups.is_empty()
+        {
+            return Err(Error::new(libc::EBUSY, "clone target must be empty"));
+        }
+        let src_size = src.stat.size;
+        let src_chunks = Arc::clone(&src.chunks);
+        let src_valid_lens = Arc::clone(&src.chunk_valid_lens);
+        let src_overlays = Arc::clone(&src.overlays);
+        let src_overlay_groups = Arc::clone(&src.overlay_groups);
+        let src_group_count = src_overlay_groups.len();
+        if !self.group_budget_allows(src_group_count) {
+            return Err(Error::new(
+                libc::ENOSPC,
+                "clone overwrite group budget exceeded",
+            ));
+        }
+        let logical_file_bytes = self.logical_used_after_resize(dst_ino, src_size)?;
+        let dst_mut = self.mutable(dst_ino)?;
+        dst_mut.chunks = src_chunks;
+        dst_mut.chunk_valid_lens = src_valid_lens;
+        dst_mut.overlays = src_overlays;
+        dst_mut.overlay_groups = src_overlay_groups;
+        dst_mut.stat.size = src_size;
+        dst_mut.touched();
+        self.group_entries += src_group_count;
+        self.logical_file_bytes = logical_file_bytes;
+        self.charge_subtree_quota_growth(src_size);
+        self.changed();
+        Ok(())
     }
 
     fn write_target(
@@ -6105,9 +8854,11 @@ impl Fs {
         let growth = size.saturating_sub(n.stat.size);
         let logical_file_bytes = self.logical_used_after_resize(ino, size)?;
         let mut map = (*n.chunks).clone();
+        let mut valid_lens = (*n.chunk_valid_lens).clone();
         let shrinking = size < n.stat.size;
         if shrinking {
             map.retain(|idx, _| *idx * (CHUNK as u64) < size);
+            valid_lens.retain(|idx, _| *idx * (CHUNK as u64) < size);
             if size % CHUNK as u64 != 0 {
                 let index = size / CHUNK as u64;
                 if let Some(hash) = map.get(&index) {
@@ -6117,11 +8868,33 @@ impl Fs {
                         let bytes = self.extent_bytes(n, index, tail)?;
                         let hash = self.store_chunk(&bytes, &map, &mut reclaimed)?;
                         map.insert(index, hash);
+                        valid_lens.remove(&index);
+                    } else if self
+                        .chunks
+                        .pack_location(hash)?
+                        .map(|loc| loc.len as usize <= tail)
+                        .unwrap_or(false)
+                    {
+                        // Direct-BOS client already uploaded the trimmed tail chunk;
+                        // skip server-side backend read & store (0 server data bytes!).
+                    } else if self.durable_chunks.contains(hash) {
+                        // Pure-metadata Direct-BOS shrink: keep the existing durable
+                        // chunk reference in BOS (0 server chunk reads, 0 server chunk
+                        // writes, immediately readable by S3/FUSE/Kernel without waiting
+                        // for checkpoint!) and clamp valid byte ceiling to `tail` so
+                        // any subsequent extend zero-fills `[tail..CHUNK)`.
+                        let clamped = valid_lens
+                            .get(&index)
+                            .copied()
+                            .unwrap_or(CHUNK as u32)
+                            .min(tail as u32);
+                        valid_lens.insert(index, clamped);
                     } else {
                         let bytes = self.chunks.get(hash)?;
                         if tail < bytes.len() {
                             let hash = self.store_chunk(&bytes[..tail], &map, &mut reclaimed)?;
                             map.insert(index, hash);
+                            valid_lens.remove(&index);
                         }
                     }
                 }
@@ -6130,6 +8903,7 @@ impl Fs {
         let n = self.mutable(ino)?;
         n.stat.size = size;
         n.chunks = Arc::new(map);
+        n.chunk_valid_lens = Arc::new(valid_lens);
         if shrinking && !n.overlays.is_empty() {
             Arc::make_mut(&mut n.overlays).retain(|index, _| *index < size / CHUNK as u64);
         }
@@ -6174,12 +8948,17 @@ impl Fs {
             Ok(())
         }
     }
-    pub fn unlink(&mut self, path: &str, directory: bool, id: &Identity) -> Result<()> {
-        let (parent, name) = self.parent(path, id)?;
+    fn unlink_in_parent(
+        &mut self,
+        parent: u64,
+        name: &str,
+        directory: bool,
+        id: &Identity,
+    ) -> Result<()> {
         let ino = *self
             .inode(parent)?
             .children
-            .get(&name)
+            .get(name)
             .ok_or_else(|| Error::new(libc::ENOENT, "entry missing"))?;
         self.sticky(parent, ino, id)?;
         let n = self.inode(ino)?;
@@ -6194,8 +8973,8 @@ impl Fs {
             return Err(Error::new(libc::EISDIR, "is a directory"));
         }
         let p = self.mutable(parent)?;
-        p.dirent_cookie_forget(&name);
-        Arc::make_mut(&mut p.children).remove(&name);
+        p.dirent_cookie_forget(name);
+        Arc::make_mut(&mut p.children).remove(name);
         if directory {
             p.stat.nlink -= 1;
         }
@@ -6207,7 +8986,24 @@ impl Fs {
         self.changed();
         Ok(())
     }
-    pub fn link(&mut self, source: u64, target: &str, id: &Identity) -> Result<Stat> {
+    pub fn unlink(&mut self, path: &str, directory: bool, id: &Identity) -> Result<()> {
+        let (parent, name) = self.parent(path, id)?;
+        self.unlink_in_parent(parent, &name, directory, id)
+    }
+    /// Unlink a file (`directory == false`) or remove an empty directory
+    /// (`directory == true`) directly under `parent` inode without path walks.
+    pub fn unlink_at(
+        &mut self,
+        parent: u64,
+        name: &str,
+        directory: bool,
+        id: &Identity,
+    ) -> Result<()> {
+        Self::validate_entry_name(name)?;
+        self.validate_parent_dir_access(parent, id, 3)?;
+        self.unlink_in_parent(parent, name, directory, id)
+    }
+    fn validate_link_source(&self, source: u64, id: &Identity) -> Result<()> {
         let n = self.inode(source)?;
         if n.stat.kind == Kind::Dir {
             return Err(Error::new(libc::EPERM, "directory hard link"));
@@ -6218,44 +9014,78 @@ impl Fs {
         if n.stat.nlink == u32::MAX {
             return Err(Error::new(libc::EMLINK, "too many links"));
         }
-        let (p, name) = self.parent(target, id)?;
-        if self.inode(p)?.children.contains_key(&name) {
+        Ok(())
+    }
+    fn link_in_parent(&mut self, source: u64, parent: u64, name: &str) -> Result<Stat> {
+        let p_node = self.inode(parent)?;
+        if p_node.children.contains_key(name) {
             return Err(Error::new(libc::EEXIST, "target exists"));
         }
+        if p_node
+            .dir_cookies
+            .as_ref()
+            .is_some_and(|idx| idx.next.max(1).checked_add(1).is_none())
+        {
+            return Err(Error::new(libc::EOVERFLOW, "readdir cookie space exhausted"));
+        }
         let link_size = self.inode(source)?.stat.size;
-        if link_size != 0 && self.dir_has_ancestor_quota(p)? {
+        if link_size != 0 && self.dir_has_ancestor_quota(parent)? {
             self.debit_or_invalidate_subtree_quota_headroom(link_size);
         }
-        let parent_node = self.mutable(p)?;
-        parent_node.dirent_cookie_assign(&name)?;
-        Arc::make_mut(&mut parent_node.children).insert(name, source);
-        self.mutable(source)?.stat.nlink += 1;
-        self.mutable(p)?.touched();
+        let parent_node = self.mutable(parent)?;
+        parent_node.dirent_cookie_assign(name)?;
+        Arc::make_mut(&mut parent_node.children).insert(name.to_owned(), source);
+        {
+            let src = self.mutable(source)?;
+            src.stat.nlink += 1;
+            if src.parent == 0 {
+                // O_TMPFILE / staged inode promoted into the namespace via link():
+                // establish canonical parent/name backlinks for claim ancestry,
+                // coherence recall, clone, and snapshot resolution.
+                src.parent = parent;
+                src.name = name.to_owned();
+            }
+            src.stat.ctime_ns = now_ns();
+        }
+        self.zombies.remove(&source);
+        self.mutable(parent)?.touched();
         self.changed();
         self.stat(source)
     }
-    pub fn rename(&mut self, source: &str, target: &str, flags: u32, id: &Identity) -> Result<()> {
-        // flags: 1 RENAME_NOREPLACE, 2 RENAME_EXCHANGE, 4 RENAME_WHITEOUT.
-        // Exchange and whiteout cannot be requested together.
-        if flags & !7 != 0 || flags == 3 || flags & 6 == 6 {
-            return Err(Error::new(libc::EINVAL, "unsupported rename flags"));
-        }
-        // The whiteout inode is created in the source directory after the
-        // move; refuse up front instead of leaving a half-applied rename.
-        if flags & 4 != 0
-            && (self.tree.inodes.len() >= self.limits.max_inodes
-                || self.tree.next_ino.checked_add(1).is_none())
-        {
-            return Err(Error::new(libc::ENOSPC, "inode quota exceeded"));
-        }
-        let (sp, sn) = self.parent(source, id)?;
-        let (tp, tn) = self.parent(target, id)?;
+    pub fn link(&mut self, source: u64, target: &str, id: &Identity) -> Result<Stat> {
+        self.validate_link_source(source, id)?;
+        let (p, name) = self.parent(target, id)?;
+        self.link_in_parent(source, p, &name)
+    }
+    /// Create a hard link directly by `(ino, new_parent, new_name)` without path walks.
+    pub fn link_at(
+        &mut self,
+        ino: u64,
+        new_parent: u64,
+        new_name: &str,
+        id: &Identity,
+    ) -> Result<Stat> {
+        self.validate_link_source(ino, id)?;
+        Self::validate_entry_name(new_name)?;
+        self.validate_parent_dir_access(new_parent, id, 3)?;
+        self.link_in_parent(ino, new_parent, new_name)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn rename_in_parents(
+        &mut self,
+        sp: u64,
+        sn: &str,
+        tp: u64,
+        tn: &str,
+        flags: u32,
+        id: &Identity,
+    ) -> Result<()> {
         let ino = *self
             .inode(sp)?
             .children
-            .get(&sn)
+            .get(sn)
             .ok_or_else(|| Error::new(libc::ENOENT, "source missing"))?;
-        let dest = self.inode(tp)?.children.get(&tn).copied();
+        let dest = self.inode(tp)?.children.get(tn).copied();
         if sp == tp && sn == tn {
             return Ok(());
         }
@@ -6296,22 +9126,23 @@ impl Fs {
         if sp != tp && self.dirs_cross_quota_boundary(sp, tp)? {
             self.invalidate_subtree_quota_validation();
         }
-        // Update directory backlinks alongside the atomic dentry mutation.
-        if is_dir {
+        // Update primary parent/name backlinks alongside the atomic dentry mutation
+        // for both directories and regular files (including both swapped inodes on RENAME_EXCHANGE).
+        {
             let n = self.mutable(ino)?;
             n.parent = tp;
-            n.name = tn.clone();
+            n.name = tn.to_owned();
         }
         if flags & 2 != 0 {
             let d = dest.unwrap();
-            if self.inode(d)?.stat.kind == Kind::Dir {
+            let d_dir = {
                 let n = self.mutable(d)?;
                 n.parent = sp;
-                n.name = sn.clone();
-            }
-            let d_dir = self.inode(d)?.stat.kind == Kind::Dir;
-            Arc::make_mut(&mut self.mutable(sp)?.children).insert(sn, d);
-            Arc::make_mut(&mut self.mutable(tp)?.children).insert(tn, ino);
+                n.name = sn.to_owned();
+                n.stat.kind == Kind::Dir
+            };
+            Arc::make_mut(&mut self.mutable(sp)?.children).insert(sn.to_owned(), d);
+            Arc::make_mut(&mut self.mutable(tp)?.children).insert(tn.to_owned(), ino);
             if sp != tp && is_dir != d_dir {
                 if is_dir {
                     self.mutable(sp)?.stat.nlink -= 1;
@@ -6324,18 +9155,18 @@ impl Fs {
         } else {
             {
                 let source_parent = self.mutable(sp)?;
-                source_parent.dirent_cookie_forget(&sn);
-                Arc::make_mut(&mut source_parent.children).remove(&sn);
+                source_parent.dirent_cookie_forget(sn);
+                Arc::make_mut(&mut source_parent.children).remove(sn);
             }
             let target_parent = self.mutable(tp)?;
             if dest.is_some() {
                 // Rename-over deletes the replaced dirent and creates a new
                 // one, exactly like the kernel server: the destination name
                 // receives a fresh cookie.
-                target_parent.dirent_cookie_forget(&tn);
+                target_parent.dirent_cookie_forget(tn);
             }
-            target_parent.dirent_cookie_assign(&tn)?;
-            Arc::make_mut(&mut target_parent.children).insert(tn, ino);
+            target_parent.dirent_cookie_assign(tn)?;
+            Arc::make_mut(&mut target_parent.children).insert(tn.to_owned(), ino);
             if let Some(d) = dest {
                 let n = self.mutable(d)?;
                 n.stat.nlink = if is_dir { 0 } else { n.stat.nlink - 1 };
@@ -6357,12 +9188,12 @@ impl Fs {
                 self.tree.next_ino += 1;
                 let mut whiteout = Inode::new(wino, Kind::Char, 0, id);
                 whiteout.parent = sp;
-                whiteout.name = sn.clone();
+                whiteout.name = sn.to_owned();
                 self.tree.inodes.insert(wino, Arc::new(whiteout));
                 self.mark_range(wino);
                 let source_parent = self.mutable(sp)?;
-                source_parent.dirent_cookie_assign(&sn)?;
-                Arc::make_mut(&mut source_parent.children).insert(sn.clone(), wino);
+                source_parent.dirent_cookie_assign(sn)?;
+                Arc::make_mut(&mut source_parent.children).insert(sn.to_owned(), wino);
             }
         }
         self.mutable(sp)?.touched();
@@ -6370,6 +9201,53 @@ impl Fs {
         self.mutable(ino)?.stat.ctime_ns = now_ns();
         self.changed();
         Ok(())
+    }
+    pub fn rename(&mut self, source: &str, target: &str, flags: u32, id: &Identity) -> Result<()> {
+        // flags: 1 RENAME_NOREPLACE, 2 RENAME_EXCHANGE, 4 RENAME_WHITEOUT.
+        // Exchange and whiteout cannot be requested together.
+        if flags & !7 != 0 || flags == 3 || flags & 6 == 6 {
+            return Err(Error::new(libc::EINVAL, "unsupported rename flags"));
+        }
+        // The whiteout inode is created in the source directory after the
+        // move; refuse up front instead of leaving a half-applied rename.
+        if flags & 4 != 0
+            && (self.tree.inodes.len() >= self.limits.max_inodes
+                || self.tree.next_ino.checked_add(1).is_none())
+        {
+            return Err(Error::new(libc::ENOSPC, "inode quota exceeded"));
+        }
+        let (sp, sn) = self.parent(source, id)?;
+        let (tp, tn) = self.parent(target, id)?;
+        self.rename_in_parents(sp, &sn, tp, &tn, flags, id)
+    }
+    /// Directly rename between parent inodes without path walks (supports
+    /// `RENAME_NOREPLACE`, `RENAME_EXCHANGE`, `RENAME_WHITEOUT`, sticky bit,
+    /// directory cycle detection, and quota boundary invalidation).
+    pub fn rename_at(
+        &mut self,
+        old_parent: u64,
+        old_name: &str,
+        new_parent: u64,
+        new_name: &str,
+        flags: u32,
+        id: &Identity,
+    ) -> Result<()> {
+        if flags & !7 != 0 || flags == 3 || flags & 6 == 6 {
+            return Err(Error::new(libc::EINVAL, "unsupported rename flags"));
+        }
+        if flags & 4 != 0
+            && (self.tree.inodes.len() >= self.limits.max_inodes
+                || self.tree.next_ino.checked_add(1).is_none())
+        {
+            return Err(Error::new(libc::ENOSPC, "inode quota exceeded"));
+        }
+        Self::validate_entry_name(old_name)?;
+        Self::validate_entry_name(new_name)?;
+        self.validate_parent_dir_access(old_parent, id, 3)?;
+        if new_parent != old_parent {
+            self.validate_parent_dir_access(new_parent, id, 3)?;
+        }
+        self.rename_in_parents(old_parent, old_name, new_parent, new_name, flags, id)
     }
     pub fn validate_setattr(
         &self,
@@ -6430,6 +9308,9 @@ impl Fs {
         if n.xattrs.contains_key(crate::acl::ACCESS) {
             n.xattrs
                 .insert(crate::acl::ACCESS.into(), crate::acl::encode(&n.acl));
+        }
+        if mode.is_some() || uid.is_some() || gid.is_some() || mtime.is_some() {
+            n.generation = n.generation.saturating_add(1);
         }
         n.stat.ctime_ns = now_ns();
         self.changed();
@@ -6638,77 +9519,162 @@ impl Fs {
         tree: &Tree,
         snapshots: &BTreeMap<String, Snapshot>,
     ) -> (BTreeSet<String>, u32) {
-        let mut schema = CHECKPOINT_SCHEMA_BASE;
-        let mut hashes = BTreeSet::new();
-        let visit = |inode: &Inode, schema: &mut u32, hashes: &mut BTreeSet<String>| {
-            visit_live_inode(inode, schema, hashes);
-        };
-        // Snapshot trees share `Arc<Inode>` with the live tree and each other,
-        // so the same allocation can be reached once per snapshot. Visiting
-        // by pointer keeps the live-hash set build at one pass instead of
-        // one per snapshot. Unchanged shared inodes hash identically, so
-        // skipping repeats cannot drop a live chunk.
         if snapshots.is_empty() {
-            for inode in tree.inodes.values() {
-                visit(inode, &mut schema, &mut hashes);
+            let mut schema = CHECKPOINT_SCHEMA_BASE;
+            let mut hashes = BTreeSet::new();
+            for page in tree.inodes.pages() {
+                for inode in page.values() {
+                    visit_live_inode(inode, &mut schema, &mut hashes);
+                }
             }
-        } else {
-            let mut seen = HashSet::new();
-            let trees = std::iter::once(tree)
-                .chain(snapshots.values().map(|snapshot| snapshot.tree.as_ref()));
+            return (hashes, schema);
+        }
+        let mut trees = Vec::with_capacity(1 + snapshots.len());
+        trees.push(tree);
+        trees.extend(snapshots.values().map(|snapshot| snapshot.tree.as_ref()));
+        Self::live_chunk_set_for_trees_parallel(&trees, 1)
+    }
+    /// Sharded live-set derivation across COW 4096-inode pages: workers each
+    /// own a disjoint subset of page IDs without collecting flat inode keys
+    /// into a `Vec`. Unchanged pages shared across the live tree and snapshots
+    /// share the same `Arc<BTreeMap<..>>` pointer and are visited once with
+    /// zero per-inode hashing; only diverged pages dedup per-inode pointers
+    /// inside a bounded 4096-entry scratch set.
+    fn live_chunk_set_parallel(
+        tree: &Tree,
+        snapshots: &BTreeMap<String, Snapshot>,
+        _segment_inodes: usize,
+        parallel: usize,
+    ) -> (BTreeSet<String>, u32) {
+        let mut trees = Vec::with_capacity(1 + snapshots.len());
+        trees.push(tree);
+        trees.extend(snapshots.values().map(|snapshot| snapshot.tree.as_ref()));
+        Self::live_chunk_set_for_trees_parallel(&trees, parallel)
+    }
+    fn live_chunk_set_for_trees_parallel(
+        trees: &[&Tree],
+        parallel: usize,
+    ) -> (BTreeSet<String>, u32) {
+        if trees.is_empty() {
+            return (BTreeSet::new(), CHECKPOINT_SCHEMA_BASE);
+        }
+        let parallel = parallel.clamp(1, 32);
+        if trees.len() == 1 {
+            let pages: Vec<&Arc<BTreeMap<u64, Arc<Inode>>>> = trees[0].inodes.pages().collect();
+            if parallel <= 1 || pages.len() < 4 {
+                let mut schema = CHECKPOINT_SCHEMA_BASE;
+                let mut hashes = BTreeSet::new();
+                for page in pages {
+                    for inode in page.values() {
+                        visit_live_inode(inode, &mut schema, &mut hashes);
+                    }
+                }
+                return (hashes, schema);
+            }
+            let workers = parallel.min(pages.len());
+            let shards: Vec<(BTreeSet<String>, u32)> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for worker in 0..workers {
+                    let pages = &pages;
+                    handles.push(scope.spawn(move || {
+                        let mut hashes = BTreeSet::new();
+                        let mut schema = CHECKPOINT_SCHEMA_BASE;
+                        for index in (worker..pages.len()).step_by(workers) {
+                            for inode in pages[index].values() {
+                                visit_live_inode(inode, &mut schema, &mut hashes);
+                            }
+                        }
+                        (hashes, schema)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| (BTreeSet::new(), CHECKPOINT_SCHEMA_BASE))
+                    })
+                    .collect()
+            });
+            let mut hashes = BTreeSet::new();
+            let mut schema = CHECKPOINT_SCHEMA_BASE;
+            for (mut shard, shard_schema) in shards {
+                hashes.append(&mut shard);
+                schema = schema.max(shard_schema);
+            }
+            return (hashes, schema);
+        }
+
+        let mut page_ids = Vec::with_capacity(trees[0].inodes.page_count());
+        for tree in trees {
+            page_ids.extend(tree.inodes.page_ids());
+        }
+        page_ids.sort_unstable();
+        page_ids.dedup();
+        fn visit_page_id<'a>(
+            trees: &[&'a Tree],
+            page_id: u64,
+            distinct_pages: &mut Vec<&'a Arc<BTreeMap<u64, Arc<Inode>>>>,
+            seen_inodes: &mut HashSet<usize>,
+            schema: &mut u32,
+            hashes: &mut BTreeSet<String>,
+        ) {
+            distinct_pages.clear();
             for tree in trees {
-                for inode in tree.inodes.values() {
-                    if seen.insert(Arc::as_ptr(inode) as usize) {
-                        visit(inode, &mut schema, &mut hashes);
+                if let Some(page) = tree.inodes.page(page_id) {
+                    if !distinct_pages.iter().any(|existing| Arc::ptr_eq(existing, page)) {
+                        distinct_pages.push(page);
+                    }
+                }
+            }
+            if distinct_pages.len() == 1 {
+                for inode in distinct_pages[0].values() {
+                    visit_live_inode(inode, schema, hashes);
+                }
+            } else if distinct_pages.len() > 1 {
+                seen_inodes.clear();
+                for page in distinct_pages.iter() {
+                    for inode in page.values() {
+                        if seen_inodes.insert(Arc::as_ptr(inode) as usize) {
+                            visit_live_inode(inode, schema, hashes);
+                        }
                     }
                 }
             }
         }
-        (hashes, schema)
-    }
-    /// Sharded live-set derivation for the lock-free persist path: workers
-    /// each own an inode-range slice and visit the live tree plus every
-    /// snapshot over that slice. `Inode` keys are the same `ino` in every
-    /// tree, so an allocation shared between live and snapshot trees always
-    /// falls in one shard and the per-shard pointer set still dedupes it
-    /// exactly once. Falls back to the serial pass for small trees.
-    fn live_chunk_set_parallel(
-        tree: &Tree,
-        snapshots: &BTreeMap<String, Snapshot>,
-        segment_inodes: usize,
-        parallel: usize,
-    ) -> (BTreeSet<String>, u32) {
-        let parallel = parallel.clamp(1, 32);
-        if parallel <= 1 || tree.inodes.len() < segment_inodes.saturating_mul(2) {
-            return Self::live_chunk_set(tree, snapshots);
+        if parallel <= 1 || page_ids.len() < 4 {
+            let mut hashes = BTreeSet::new();
+            let mut schema = CHECKPOINT_SCHEMA_BASE;
+            let mut distinct_pages = Vec::with_capacity(trees.len());
+            let mut seen_inodes = HashSet::new();
+            for page_id in page_ids {
+                visit_page_id(
+                    trees,
+                    page_id,
+                    &mut distinct_pages,
+                    &mut seen_inodes,
+                    &mut schema,
+                    &mut hashes,
+                );
+            }
+            return (hashes, schema);
         }
-        let boundaries: Vec<u64> = tree
-            .inodes
-            .keys()
-            .enumerate()
-            .filter(|(index, _)| index % segment_inodes == 0)
-            .map(|(_, &ino)| ino)
-            .collect();
-        if boundaries.len() < 2 {
-            return Self::live_chunk_set(tree, snapshots);
-        }
+        let workers = parallel.min(page_ids.len());
         let shards: Vec<(BTreeSet<String>, u32)> = std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for worker in 0..parallel.min(boundaries.len()) {
-                let boundaries = &boundaries;
+            let mut handles = Vec::with_capacity(workers);
+            for worker in 0..workers {
+                let page_ids = &page_ids;
                 handles.push(scope.spawn(move || {
                     let mut hashes = BTreeSet::new();
                     let mut schema = CHECKPOINT_SCHEMA_BASE;
-                    let mut seen: HashSet<u64> = HashSet::new();
-                    for index in (worker..boundaries.len()).step_by(parallel) {
-                        let start = boundaries[index];
-                        let end = boundaries.get(index + 1).copied();
-                        Self::visit_live_range(
-                            tree,
-                            snapshots,
-                            start,
-                            end,
-                            &mut seen,
+                    let mut distinct_pages = Vec::with_capacity(trees.len());
+                    let mut seen_inodes = HashSet::new();
+                    for index in (worker..page_ids.len()).step_by(workers) {
+                        visit_page_id(
+                            trees,
+                            page_ids[index],
+                            &mut distinct_pages,
+                            &mut seen_inodes,
                             &mut schema,
                             &mut hashes,
                         );
@@ -6732,31 +9698,6 @@ impl Fs {
             schema = schema.max(shard_schema);
         }
         (hashes, schema)
-    }
-    fn visit_live_range(
-        tree: &Tree,
-        snapshots: &BTreeMap<String, Snapshot>,
-        start: u64,
-        end: Option<u64>,
-        seen: &mut HashSet<u64>,
-        schema: &mut u32,
-        hashes: &mut BTreeSet<String>,
-    ) {
-        let mut visit_tree = |map: &BTreeMap<u64, Arc<Inode>>| {
-            let iter = match end {
-                Some(end) => map.range(start..end),
-                None => map.range(start..),
-            };
-            for inode in iter.map(|(_, inode)| inode) {
-                if seen.insert(Arc::as_ptr(inode) as u64) {
-                    visit_live_inode(inode, schema, hashes);
-                }
-            }
-        };
-        visit_tree(&tree.inodes);
-        for snapshot in snapshots.values() {
-            visit_tree(&snapshot.tree.inodes);
-        }
     }
     fn checkpoint_chunks(&self) -> (BTreeSet<String>, u32) {
         Self::live_chunk_set(&self.tree, &self.snapshots)
@@ -6834,16 +9775,61 @@ impl Fs {
         })
     }
 
+    fn capture_deferred_pack_prune(&self) -> DeferredPackPrune {
+        let cutoff_seq = self.chunks.current_pack_seq();
+        let pending_capture_pins = self.pending_capture_pins.values().cloned().collect();
+        let volatile_snapshot_trees = self.volatile_snapshot_trees.values().cloned().collect();
+        let pinned_handle_inodes = if self.pinned_handle_views > 0 {
+            self.handles
+                .values()
+                .filter_map(|h| h.view.as_ref().map(|(n, _)| n.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut extra_digests = BTreeSet::new();
+        if !self.group_write_pins.is_empty() {
+            extra_digests.extend(
+                self.group_write_pins
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .map(|pin| pin.hash.clone()),
+            );
+        }
+        if !self.read_leases.is_empty() {
+            for lease in self.read_leases.iter().filter_map(Weak::upgrade) {
+                let layout = &lease.layout;
+                extra_digests.extend(
+                    layout
+                        .bases
+                        .values()
+                        .chain(layout.overlays.values())
+                        .chain(layout.groups.values())
+                        .cloned(),
+                );
+            }
+        }
+        DeferredPackPrune {
+            cutoff_seq,
+            pending_capture_pins,
+            volatile_snapshot_trees,
+            pinned_handle_inodes,
+            extra_digests,
+        }
+    }
+
     fn capture_full_checkpoint(&self) -> Result<PreparedFullCheckpoint> {
         let packed_locations = self.chunks.has_pack_locations()?;
         let volatile_writes =
             self.limits.volatile_packed_writes || self.limits.volatile_raw_extents;
-        // Only the volatile/pack pruning below needs the live set before
-        // publication. Without volatile or pack state the set (plus the
-        // schema bits it reveals) is derived from the frozen clone inside
-        // persist instead, where the fs write lock is already released; at
-        // millions of inodes that visit is most of the capture window.
-        let (live, schema) = if volatile_writes || packed_locations {
+        let needs_volatile_prune = volatile_writes && self.chunks.volatile_used()? > 0;
+        // Only active volatile RAM writes need synchronous pruning before
+        // releasing the fs write lock. Pack-location pruning (always true in
+        // Direct-BOS!) is deferred off-lock into `persist_phases` using a
+        // monotonic `pack_seq` cutoff so concurrent post-capture pack inserts
+        // are never evicted and multi-million-inode live walks never stall
+        // exclusive `fs.lock()`.
+        let (live, schema, deferred_pack_prune) = if needs_volatile_prune {
             // The visit is a full-tree pointer walk; at millions of inodes it
             // was the largest single term of the capture window (measured
             // 341 ms of a 543 ms capture at 1M inodes empty-file shape). It
@@ -6858,18 +9844,17 @@ impl Fs {
                 Self::live_chunk_set_parallel(&self.tree, &self.snapshots, width, parallel);
             let mut pins = BTreeSet::new();
             self.extend_live_pins(&mut pins);
-            if volatile_writes {
-                self.chunks
-                    .prune_volatile(|id| live.contains(id) || pins.contains(id))?;
-            }
+            self.chunks
+                .prune_volatile(|id| live.contains(id) || pins.contains(id))?;
             if packed_locations {
                 self.chunks.retain_pack_locations(|id| {
                     live.contains(id) || pins.contains(id) || self.durable_chunks.contains(id)
                 })?;
             }
-            (Some(Arc::new(live)), schema)
+            (Some(Arc::new(live)), schema, None)
         } else {
-            (None, CHECKPOINT_SCHEMA_BASE)
+            let deferred = packed_locations.then(|| self.capture_deferred_pack_prune());
+            (None, CHECKPOINT_SCHEMA_BASE, deferred)
         };
         let metadata = Arc::new(Checkpoint {
             schema,
@@ -6884,6 +9869,7 @@ impl Fs {
             schema,
             live,
             range_gen: Arc::new(self.range_gen.clone()),
+            deferred_pack_prune,
         })
     }
 
@@ -6894,15 +9880,17 @@ impl Fs {
         if self.checkpoint_dirty_since_ns.is_some() {
             return Err(Error::new(libc::EBUSY, "checkpoint already in progress"));
         }
-        if let Ok(inc_bytes) = serde_json::to_vec(&serde_json::json!({
+        let incremental_breadcrumb = serde_json::to_vec(&serde_json::json!({
             "generation": self.tree.generation,
             "durable_generation": self.durable_generation,
             "inodes": self.tree.inodes.len(),
             "snapshots": self.snapshots.keys().collect::<Vec<_>>(),
-        })) {
+        }))
+        .ok()
+        .map(|inc_bytes| {
             let inc_digest = crate::storage::digest(&inc_bytes);
-            self.chunks.stage_metadata_blob(&inc_digest, &inc_bytes);
-        }
+            (inc_digest, inc_bytes)
+        });
         let upload_headroom = self
             .limits
             .memory_bytes
@@ -6945,7 +9933,9 @@ impl Fs {
                     .collect();
                 // The unchanged root is already durable. Keep its pack index
                 // and pin only the new pages until the pointer PUT completes.
-                if self.limits.volatile_packed_writes || self.limits.volatile_raw_extents {
+                if (self.limits.volatile_packed_writes || self.limits.volatile_raw_extents)
+                    && self.chunks.volatile_used()? > 0
+                {
                     let mut pins = BTreeSet::new();
                     self.extend_live_pins(&mut pins);
                     self.chunks.prune_volatile(|id| {
@@ -7006,11 +9996,13 @@ impl Fs {
                 0
             });
         // Retain the serial path when the budget has no room for parallel uploads.
-        let max_upload_lanes = if self.chunks.backend().name() == "sharded" {
-            SHARDED_CHECKPOINT_UPLOAD_LANES
-        } else {
-            MAX_CHECKPOINT_UPLOAD_LANES
-        };
+        let backend_name = self.chunks.backend().name();
+        let max_upload_lanes =
+            if backend_name == "sharded" || backend_name.starts_with("multi-bucket") {
+                SHARDED_CHECKPOINT_UPLOAD_LANES
+            } else {
+                MAX_CHECKPOINT_UPLOAD_LANES
+            };
         let upload_lanes = (upload_headroom / CHECKPOINT_UPLOAD_SCRATCH_BYTES)
             .clamp(1, max_upload_lanes as u64) as usize;
         let group_upload_lanes = (upload_headroom / GROUP_UPLOAD_SCRATCH_BYTES)
@@ -7018,7 +10010,7 @@ impl Fs {
         let range_gen = full
             .as_ref()
             .map(|prepared| prepared.range_gen.clone())
-            .unwrap_or_else(|| Arc::new(Vec::new()));
+            .unwrap_or_else(|| Arc::new(BTreeMap::new()));
         self.pending_bytes.store(0, Ordering::Relaxed);
         let published_segments = self.published_segments.clone();
         let segments_outcome = self.pending_segments.clone();
@@ -7028,7 +10020,7 @@ impl Fs {
             next_ino: self.tree.next_ino,
             fence: self.fence.clone(),
             full,
-            durable: self.durable_chunks.clone(),
+            durable: self.durable_chunks.snapshot_for_checkpoint(),
             max_bytes: self.limits.metadata_bytes as usize,
             upload_lanes,
             group_upload_lanes,
@@ -7053,6 +10045,7 @@ impl Fs {
             published_segments,
             segments_outcome,
             pending_bytes: self.pending_bytes.clone(),
+            incremental_breadcrumb,
         }))
     }
     pub fn finish_checkpoint(&mut self, generation: u64, success: bool) {
@@ -7060,70 +10053,110 @@ impl Fs {
     }
 
     /// Close a checkpoint window and return any large replaced in-memory sets
-    /// (e.g. the previous `DurableChunks` full set) so the caller can drop them
-    /// after releasing the exclusive `Fs` write lock.
+    /// (e.g. `pending_frozen`, replaced `published_segments`, previous
+    /// `DurableChunks` full/frozen sets, `pending_live`) so the caller can drop
+    /// them strictly after releasing the exclusive `Fs` write lock.
     pub fn finish_checkpoint_defer_drop(
         &mut self,
         generation: u64,
         success: bool,
     ) -> Option<Box<dyn std::any::Any + Send>> {
-        let mut deferred_drop: Option<Box<dyn std::any::Any + Send>> = None;
+        let mut deferred: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
         // Admission v2 tier 1: the persist is over (published or failed);
         // release the in-flight accounting before anything else so waiting
         // writers are admitted as soon as the capture is no longer pending.
         self.pending_bytes.store(0, Ordering::Relaxed);
-        self.pending_frozen = None;
-        let segments_outcome = self
-            .pending_segments
-            .take()
+        if let Some(frozen) = self.pending_frozen.take() {
+            deferred.push(Box::new(frozen));
+        }
+        let pending_segments_slot = self.pending_segments.take();
+        let segments_outcome = pending_segments_slot
+            .as_ref()
             .and_then(|slot| slot.get().cloned());
+        if let Some(slot) = pending_segments_slot {
+            deferred.push(Box::new(slot));
+        }
         let completed = std::mem::take(&mut self.pending_checkpoint);
         let mut deferred_missing = false;
         let completed = match self.pending_live.take() {
-            Some(slot) => match slot.get() {
-                Some(live) => live.clone(),
-                None => {
-                    // Only reachable when a caller reports success without
-                    // persisting the deferred capture; keep the last durable
-                    // set instead of replacing it with an empty one.
-                    deferred_missing = true;
-                    completed
-                }
-            },
+            Some(slot) => {
+                let resolved = match slot.get() {
+                    Some(live) => {
+                        deferred.push(Box::new(completed));
+                        live.clone()
+                    }
+                    None => {
+                        // Only reachable when a caller reports success without
+                        // persisting the deferred capture; keep the last durable
+                        // set instead of replacing it with an empty one.
+                        deferred_missing = true;
+                        completed
+                    }
+                };
+                deferred.push(Box::new(slot));
+                resolved
+            }
             None => completed,
         };
         let capture = std::mem::take(&mut self.pending_capture);
-        let head = self
-            .pending_head
-            .take()
-            .and_then(|head| head.get().cloned());
+        let pending_head_slot = self.pending_head.take();
+        let head = pending_head_slot
+            .as_ref()
+            .and_then(|slot| slot.get().cloned());
+        if let Some(slot) = pending_head_slot {
+            deferred.push(Box::new(slot));
+        }
         let remaining_since = self.checkpoint_dirty_since_ns.take().unwrap_or(0);
         if success && (capture == CheckpointCapture::Full || head.is_some()) {
             if let Some(ref h) = head {
                 self.note_retained_root(h.digest.clone());
             }
-            self.durable_head = head;
+            if let Some(old_head) = std::mem::replace(&mut self.durable_head, head) {
+                deferred.push(Box::new(old_head));
+            }
             match segments_outcome {
                 Some(SegmentsOutcome::Publish(published)) => {
-                    self.published_segments = Some(published);
+                    if let Some(old_segments) = self.published_segments.replace(published) {
+                        deferred.push(Box::new(old_segments));
+                    }
                 }
-                Some(SegmentsOutcome::Reset) => self.published_segments = None,
+                Some(SegmentsOutcome::Reset) => {
+                    if let Some(old_segments) = self.published_segments.take() {
+                        deferred.push(Box::new(old_segments));
+                    }
+                }
                 Some(SegmentsOutcome::Keep) | None => {}
             }
             match capture {
                 CheckpointCapture::Full => {
                     if !deferred_missing {
-                        let old = std::mem::replace(
-                            &mut self.durable_chunks,
-                            DurableChunks::from_full(completed),
-                        );
-                        deferred_drop = Some(Box::new(old));
+                        let old = self.durable_chunks.replace_full(completed, generation);
+                        deferred.push(Box::new(old));
                         self.sparse_folds = 0;
+                    } else {
+                        deferred.push(Box::new(completed));
                     }
                 }
-                CheckpointCapture::Sparse => self.durable_chunks.append(completed),
+                CheckpointCapture::Sparse => {
+                    self.durable_chunks.append(completed);
+                    let dropped = self
+                        .durable_chunks
+                        .prune_expired_direct(self.durable_generation.max(generation), now_ns());
+                    if !dropped.is_empty() {
+                        deferred.push(Box::new(dropped));
+                    }
+                }
                 CheckpointCapture::SparseFold => {
-                    self.durable_chunks.replace_recent(completed);
+                    let old_recent = self.durable_chunks.replace_recent(completed);
+                    if !old_recent.is_empty() {
+                        deferred.push(Box::new(old_recent));
+                    }
+                    let dropped = self
+                        .durable_chunks
+                        .prune_expired_direct(self.durable_generation.max(generation), now_ns());
+                    if !dropped.is_empty() {
+                        deferred.push(Box::new(dropped));
+                    }
                     self.sparse_folds += 1;
                 }
             }
@@ -7143,9 +10176,22 @@ impl Fs {
             }
         } else {
             // The failed capture and subsequent writes now share the last durable base.
-            self.page_edits = None;
+            deferred.push(Box::new(completed));
+            if let Some(old_edits) = self.page_edits.take() {
+                deferred.push(Box::new(old_edits));
+            }
+            if let Some(segments_outcome) = segments_outcome {
+                deferred.push(Box::new(segments_outcome));
+            }
+            if let Some(head) = head {
+                deferred.push(Box::new(head));
+            }
         }
-        deferred_drop
+        if deferred.is_empty() {
+            None
+        } else {
+            Some(Box::new(deferred))
+        }
     }
     /// Format of the last decoded checkpoint root: 0 unknown, 1 v1, 2 v2.
     pub fn checkpoint_read_format(&self) -> u64 {
@@ -7860,16 +10906,7 @@ impl Fs {
                 last_seg = seg;
             }
         }
-        if self.tree.inodes.last_key_value().is_none_or(|(&last_k, _)| {
-            cloned_nodes
-                .first()
-                .is_none_or(|&(first_k, _)| last_k < first_k)
-        }) {
-            let mut tail = BTreeMap::from_iter(cloned_nodes);
-            self.tree.inodes.append(&mut tail);
-        } else {
-            self.tree.inodes.extend(cloned_nodes);
-        }
+        self.tree.inodes.extend(cloned_nodes);
         self.tree.next_ino = next;
         let p = self.mutable(parent)?;
         p.dirent_cookie_assign(&name)?;
@@ -7949,33 +10986,132 @@ impl Fs {
             used,
         ))
     }
-    pub fn remove_tree(&mut self, path: &str, id: &Identity) -> Result<()> {
+    /// Resolve `(root_ino, parent_ino, name)` for `remove_tree` / chunked
+    /// `remove_tree_chunk` in a single read-only path lookup.
+    pub fn resolve_remove_tree(&self, path: &str, id: &Identity) -> Result<(u64, u64, String)> {
         let ino = self.resolve(path, id)?;
         if ino == self.tree.root {
             return Err(Error::new(libc::EBUSY, "cannot remove namespace root"));
         }
-        let ids = self.subtree(ino)?;
-        for i in &ids {
-            self.inode(*i)?.acl.check(id, 3)?;
+        let (parent_ino, name) = self.parent(path, id)?;
+        let child_ino = *self
+            .inode(parent_ino)?
+            .children
+            .get(&name)
+            .ok_or_else(|| Error::new(libc::ENOENT, "entry missing"))?;
+        if child_ino != ino {
+            return Err(Error::new(libc::ENOENT, "entry changed"));
         }
-        let mut paths = vec![path.to_owned()];
-        let mut order = vec![];
-        while let Some(p) = paths.pop() {
-            let i = self.resolve(&p, id)?;
-            let n = self.inode(i)?;
-            if n.stat.kind == Kind::Dir {
-                paths.extend(
-                    n.children
-                        .keys()
-                        .map(|name| format!("{}/{name}", p.trim_end_matches('/'))),
-                );
+        self.sticky(parent_ino, child_ino, id)?;
+        Ok((child_ino, parent_ino, name))
+    }
+
+    /// Remove up to `max_ops` leaves/empty directories from the subtree rooted
+    /// at `(parent_ino, name) -> root_ino` using direct by-inode `unlink_at`
+    /// calls (zero path formatting and zero per-entry `resolve()`). Callers
+    /// holding `state.fs.lock()` can invoke this in bounded batches (e.g. 512)
+    /// and release `fs.lock()` between chunks so large tree removals never
+    /// stall concurrent metadata RPCs.
+    pub fn remove_tree_chunk(
+        &mut self,
+        root_ino: u64,
+        parent_ino: u64,
+        name: &str,
+        max_ops: usize,
+        id: &Identity,
+    ) -> Result<RemoveTreeProgress> {
+        if root_ino == self.tree.root {
+            return Err(Error::new(libc::EBUSY, "cannot remove namespace root"));
+        }
+        let budget = max_ops.max(1);
+        let Some(parent_node) = self.tree.inodes.get(&parent_ino) else {
+            return Ok(RemoveTreeProgress::Done { removed: 0 });
+        };
+        match parent_node.children.get(name).copied() {
+            Some(cur) if cur == root_ino => {}
+            None => return Ok(RemoveTreeProgress::Done { removed: 0 }),
+            Some(_) => return Err(Error::new(libc::ENOENT, "remove_tree target replaced")),
+        }
+        self.validate_parent_dir_access(parent_ino, id, 3)?;
+        self.sticky(parent_ino, root_ino, id)?;
+
+        if self.inode(root_ino)?.stat.kind != Kind::Dir {
+            self.unlink_at(parent_ino, name, false, id)?;
+            return Ok(RemoveTreeProgress::Done { removed: 1 });
+        }
+
+        let mut removed = 0usize;
+        let mut stack: Vec<(u64, Option<(u64, String)>)> = vec![(root_ino, None)];
+        let mut leaves: Vec<String> = Vec::new();
+        while removed < budget {
+            let Some(&(cur_dir, _)) = stack.last() else {
+                return Ok(RemoveTreeProgress::Done { removed });
+            };
+            let node = self.inode(cur_dir)?;
+            node.acl.check(id, 3)?;
+            if node.children.is_empty() {
+                let (_, link_info) = stack.pop().expect("stack non-empty");
+                match link_info {
+                    Some((dir_parent, dir_name)) => {
+                        self.unlink_at(dir_parent, &dir_name, true, id)?;
+                        removed += 1;
+                    }
+                    None => {
+                        self.unlink_at(parent_ino, name, true, id)?;
+                        removed += 1;
+                        return Ok(RemoveTreeProgress::Done { removed });
+                    }
+                }
+                continue;
             }
-            order.push((p, n.stat.kind == Kind::Dir));
+            let remaining = budget - removed;
+            leaves.clear();
+            let mut next_subdir: Option<(u64, String)> = None;
+            for (child_name, &child_ino) in node.children.iter() {
+                let child = self.inode(child_ino)?;
+                if child.stat.kind == Kind::Dir {
+                    if leaves.is_empty() {
+                        next_subdir = Some((child_ino, child_name.clone()));
+                    }
+                    break;
+                }
+                leaves.push(child_name.clone());
+                if leaves.len() >= remaining {
+                    break;
+                }
+            }
+            if let Some((sub_ino, sub_name)) = next_subdir {
+                if stack.len() > self.limits.max_inodes {
+                    return Err(Error::new(libc::ELOOP, "directory cycle in remove_tree"));
+                }
+                stack.push((sub_ino, Some((cur_dir, sub_name))));
+                continue;
+            }
+            for leaf_name in leaves.drain(..) {
+                self.unlink_at(cur_dir, &leaf_name, false, id)?;
+                removed += 1;
+            }
         }
-        for (p, dir) in order.into_iter().rev() {
-            self.unlink(&p, dir, id)?;
+        Ok(RemoveTreeProgress::InProgress { removed })
+    }
+
+    pub fn remove_tree(&mut self, path: &str, id: &Identity) -> Result<()> {
+        let (root_ino, parent_ino, name) = self.resolve_remove_tree(path, id)?;
+        if id.uid != 0 {
+            let ids = self.subtree(root_ino)?;
+            for i in &ids {
+                let n = self.inode(*i)?;
+                if n.stat.kind == Kind::Dir {
+                    n.acl.check(id, 3)?;
+                }
+            }
         }
-        Ok(())
+        loop {
+            match self.remove_tree_chunk(root_ino, parent_ino, &name, usize::MAX, id)? {
+                RemoveTreeProgress::Done { .. } => return Ok(()),
+                RemoveTreeProgress::InProgress { .. } => continue,
+            }
+        }
     }
     pub fn lseek(&self, ino: u64, offset: u64, whence: i32) -> Result<u64> {
         let n = self.inode(ino)?;
@@ -8017,6 +11153,17 @@ impl Fs {
         mode: i32,
         id: &Identity,
     ) -> Result<()> {
+        self.fallocate_with_handle(ino, offset, length, mode, id, None)
+    }
+    pub fn fallocate_with_handle(
+        &mut self,
+        ino: u64,
+        offset: u64,
+        length: u64,
+        mode: i32,
+        id: &Identity,
+        fh: Option<u64>,
+    ) -> Result<()> {
         let end = offset
             .checked_add(length)
             .ok_or_else(|| Error::new(libc::EFBIG, "allocation overflow"))?;
@@ -8032,8 +11179,20 @@ impl Fs {
         if mode & libc::FALLOC_FL_PUNCH_HOLE != 0 && mode & libc::FALLOC_FL_KEEP_SIZE == 0 {
             return Err(Error::new(libc::EINVAL, "punch requires keep-size"));
         }
+        if let Some(fh) = fh {
+            if self.handle_inode(fh, id, true)? != ino {
+                return Err(Error::new(libc::EBADF, "fallocate handle mismatch"));
+            }
+        }
         let n = self.inode(ino)?;
-        n.acl.check(id, 2)?;
+        match n.stat.kind {
+            Kind::File => {}
+            Kind::Dir => return Err(Error::new(libc::EISDIR, "cannot fallocate directory")),
+            _ => return Err(Error::new(libc::EINVAL, "fallocate requires regular file")),
+        }
+        if fh.is_none() {
+            n.acl.check(id, 2)?;
+        }
         let size = n.stat.size;
         if mode & (libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_ZERO_RANGE) == 0 {
             return Err(Error::new(
@@ -8042,6 +11201,7 @@ impl Fs {
             ));
         }
         let mut map = (*n.chunks).clone();
+        let mut valid_lens = (*n.chunk_valid_lens).clone();
         let mut overlays = (*n.overlays).clone();
         let mut groups = n.overlay_groups.clone();
         let mut removed = 0;
@@ -8053,17 +11213,28 @@ impl Fs {
             let start = idx * CHUNK as u64;
             let low = offset.saturating_sub(start).min(CHUNK as u64) as usize;
             let high = stop.saturating_sub(start).min(CHUNK as u64) as usize;
-            if low == 0 && high == CHUNK {
+            if low == 0 && (high == CHUNK || start + high as u64 == size) {
                 map.remove(&idx);
+                valid_lens.remove(&idx);
                 overlays.remove(&idx);
                 removed += remove_groups(&mut groups, idx, idx);
-            } else if map.contains_key(&idx) {
+            } else if map.contains_key(&idx)
+                || overlays.contains_key(&idx)
+                || has_group_overlay(n, idx, 0, CHUNK)
+            {
+                if self.metadata_only {
+                    return Err(Error::new(
+                        libc::EOPNOTSUPP,
+                        "sub-chunk fallocate is unsupported in metadata_only mode",
+                    ));
+                }
                 let mut block = self.extent_bytes(n, idx, CHUNK)?;
                 let high = high.min(block.len());
                 if low < high {
                     block[low..high].fill(0);
                     let hash = self.store_chunk(&block, &map, &mut reclaimed)?;
                     map.insert(idx, hash);
+                    valid_lens.remove(&idx);
                     overlays.remove(&idx);
                     removed += remove_groups(&mut groups, idx, idx);
                 }
@@ -8077,6 +11248,7 @@ impl Fs {
         let logical_file_bytes = self.logical_used_after_resize(ino, new_size)?;
         let n = self.mutable(ino)?;
         n.chunks = Arc::new(map);
+        n.chunk_valid_lens = Arc::new(valid_lens);
         n.overlays = Arc::new(overlays);
         n.overlay_groups = groups;
         n.stat.size = new_size;
@@ -8090,6 +11262,61 @@ impl Fs {
     pub fn gc(&self) -> Result<u64> {
         self.gc_with_staged(std::iter::empty())
     }
+    /// Capture all liveness inputs needed for off-lock backend data GC and
+    /// local cache GC in O(pages) (~50 us at 17M inodes) under `&self`.
+    pub fn snapshot_live_data_inputs(&self) -> LiveDataSnapshot {
+        let parallel = match self.limits.checkpoint_segment_parallel as usize {
+            0 => 8,
+            configured => configured.min(32),
+        };
+        let pinned_handle_inodes = if self.pinned_handle_views > 0 {
+            self.handles
+                .values()
+                .filter_map(|h| h.view.as_ref().map(|(n, _)| Arc::clone(n)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let group_write_pins = if self.group_write_pins.is_empty() {
+            Vec::new()
+        } else {
+            self.group_write_pins
+                .iter()
+                .filter_map(Weak::upgrade)
+                .map(|pin| pin.hash.clone())
+                .collect()
+        };
+        let read_leases = if self.read_leases.is_empty() {
+            Vec::new()
+        } else {
+            self.read_leases.iter().filter_map(Weak::upgrade).collect()
+        };
+        LiveDataSnapshot {
+            tree_generation: self.tree.generation,
+            staged_chunks: Vec::new(),
+            chunks: Arc::clone(&self.chunks),
+            tree: self.tree.clone(),
+            snapshots: self.snapshots.clone(),
+            durable_chunks: self.durable_chunks.clone(),
+            pending_checkpoint: Arc::clone(&self.pending_checkpoint),
+            pending_capture_pins: self.pending_capture_pins.values().cloned().collect(),
+            volatile_snapshot_trees: self.volatile_snapshot_trees.values().cloned().collect(),
+            pending_live: self.pending_live.clone(),
+            pending_frozen: self.pending_frozen.clone(),
+            group_write_pins,
+            pinned_handle_inodes,
+            read_leases,
+            parallel,
+        }
+    }
+    /// Associated-function alias for [`derive_live_backend_data_keys_off_lock`].
+    pub fn derive_live_backend_data_keys_off_lock(snap: &LiveDataSnapshot) -> BTreeSet<String> {
+        derive_live_backend_data_keys_off_lock(snap)
+    }
+    /// Associated-function alias for [`gc_local_from_snapshot`].
+    pub fn gc_local_from_snapshot(chunks: &Chunks, snap: &LiveDataSnapshot) -> Result<u64> {
+        gc_local_from_snapshot(chunks, snap)
+    }
     /// All backend data object keys (`chunks/<id>` and `group-packs/<pack>`)
     /// currently reachable from the live tree, snapshots, durable root,
     /// in-flight checkpoints, open handles, and read leases.
@@ -8097,9 +11324,21 @@ impl Fs {
         let mut digests = self.checkpoint_chunks().0;
         self.extend_live_pins(&mut digests);
         self.durable_chunks.extend_into(&mut digests);
-        let packs = self.chunks.pack_locations(&digests)?;
+        self.backend_data_keys_for_digests(&digests)
+    }
+    /// Resolve an explicit set of chunk digests (such as live volatile kernel
+    /// snapshots) into backend object keys (`chunks/<id>` and
+    /// `group-packs/<pack>`).
+    pub fn backend_data_keys_for_digests(
+        &self,
+        digests: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>> {
+        if digests.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let packs = self.chunks.pack_locations(digests)?;
         let mut keys = BTreeSet::new();
-        for id in &digests {
+        for id in digests {
             keys.insert(format!("chunks/{id}"));
         }
         for loc in packs.values() {
@@ -8166,6 +11405,9 @@ impl Fs {
         result
     }
     fn gc_with_staged<'a>(&self, staged: impl Iterator<Item = &'a String>) -> Result<u64> {
+        if !self.chunks.has_local_or_volatile_data() {
+            return Ok(0);
+        }
         let mut live = self.checkpoint_chunks().0;
         self.extend_live_pins(&mut live);
         live.extend(staged.cloned());
@@ -8176,6 +11418,11 @@ impl Fs {
         live.extend(self.pending_checkpoint.iter().cloned());
         for pins in self.pending_capture_pins.values() {
             live.extend(pins.iter().cloned());
+        }
+        for tree in self.volatile_snapshot_trees.values() {
+            for inode in tree.inodes.values() {
+                live.extend(inode.chunk_hashes().cloned());
+            }
         }
         if let Some(slot) = &self.pending_live {
             // Pressure GC during the staged window must keep the chunks the
@@ -8197,9 +11444,11 @@ impl Fs {
                 .filter_map(Weak::upgrade)
                 .map(|pin| pin.hash.clone()),
         );
-        for h in self.handles.values() {
-            if let Some((n, _)) = &h.view {
-                live.extend(n.chunk_hashes().cloned());
+        if self.pinned_handle_views > 0 {
+            for h in self.handles.values() {
+                if let Some((n, _)) = &h.view {
+                    live.extend(n.chunk_hashes().cloned());
+                }
             }
         }
         for lease in self.read_leases.iter().filter_map(Weak::upgrade) {
@@ -8736,7 +11985,7 @@ mod checkpoint_lag_tests {
                 root: 1,
                 next_ino: 2,
                 generation: 1,
-                inodes: BTreeMap::from([(1u64, Arc::new(root_inode))]),
+                inodes: InodeMap::from([(1u64, Arc::new(root_inode))]),
             }),
         };
         let manifest = crate::checkpoint_segments::CheckpointManifest {
@@ -9918,5 +13167,3418 @@ mod checkpoint_lag_tests {
         fs.finish_checkpoint(prepared.generation(), false);
         drop(prepared);
         std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod direct_v02_tests {
+    use super::*;
+    use crate::bos::{route::BucketRole, BucketEntry, MultiBucketBackend};
+    use crate::direct::{
+        DirectMtimeMode, DirectPackCommit, DirectPackMember, DirectWriteCommit,
+    };
+    use crate::storage::{Backend, FileBackend};
+
+    struct TestDir(std::path::PathBuf);
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "dtfs-v02-{label}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_fs(dir: &std::path::Path, limits: Limits) -> (Fs, Arc<FileBackend>) {
+        let backend = Arc::new(FileBackend::new(dir.join("objects")).unwrap());
+        let chunks = Arc::new(
+            Chunks::new(
+                dir.join("cache"),
+                backend.clone(),
+                limits.hot_bytes,
+                limits.disk_bytes,
+            )
+            .unwrap(),
+        );
+        (Fs::new(chunks, limits).unwrap(), backend)
+    }
+
+    #[test]
+    fn direct_check_durable_digests_bounds_dedup_and_validation() {
+        let dir = TestDir::new("check-digests");
+        let (mut fs, backend) = test_fs(&dir.0, Limits::default());
+        let root = Identity::root();
+        let file = fs.create("/a", Kind::File, 0o644, &root, None).unwrap();
+
+        // Exceeding DIRECT_MAX_CHECK_DIGESTS returns EFBIG.
+        let too_many = vec!["a".repeat(64); DIRECT_MAX_CHECK_DIGESTS + 1];
+        assert_eq!(
+            fs.check_durable_digests(&too_many).unwrap_err().code,
+            libc::EFBIG
+        );
+
+        let payload = vec![0x12u8; 4096];
+        let d_durable = digest(&payload);
+        let d_missing = "b".repeat(64);
+        backend
+            .put(&format!("chunks/{d_durable}"), &payload)
+            .unwrap();
+
+        let reply = fs
+            .commit_data_batch(
+                &DirectCommitBatchRequest {
+                    mount_id: 1,
+                    claim_epoch: 0,
+                    lease_id: None,
+                    packs: vec![],
+                    standalone_digests: vec![d_durable.clone()],
+                    writes: vec![DirectWriteCommit {
+                        ino: file.ino,
+                        chunk_index: 0,
+                        chunk_len: payload.len() as u32,
+                        file_size: payload.len() as u64,
+                        exact_size: false,
+                        digest: d_durable.clone(),
+                        mtime_mode: DirectMtimeMode::Now,
+                        mtime_ns: 0,
+                    }],
+                },
+                &root,
+            )
+            .unwrap();
+        assert_eq!(reply.durable_marked, 1);
+        assert_eq!(reply.committed, 1);
+
+        // Dedupes repeated digests, skips non-durable and invalid 64-hex entries.
+        let found = fs
+            .check_durable_digests(&[
+                d_durable.clone(),
+                d_missing,
+                "not-hex".to_string(),
+                "A".repeat(64),
+                d_durable.clone(),
+            ])
+            .unwrap();
+        assert_eq!(found, vec![d_durable]);
+    }
+
+    #[test]
+    fn direct_commit_data_batch_multi_mib_pack_zero_checkpoint_data_and_recovery() {
+        let dir = TestDir::new("commit-batch");
+        let limits = Limits::default();
+        let (mut fs, backend) = test_fs(&dir.0, limits.clone());
+        let root = Identity::root();
+        let non_root = Identity {
+            uid: 1000,
+            gid: 1000,
+            groups: vec![],
+        };
+
+        let f_ok = fs.create("/ok.bin", Kind::File, 0o644, &root, None).unwrap();
+        let f_dir = fs.create("/dir", Kind::Dir, 0o755, &root, None).unwrap();
+        let f_ro = fs.create("/ro.bin", Kind::File, 0o444, &root, None).unwrap();
+        let orig_mtime = fs.inode(f_ok.ino).unwrap().stat.mtime_ns;
+
+        // Build a 3 MiB pack (3 x 1 MiB chunks) uploaded directly to BOS.
+        let c0 = vec![0x31u8; CHUNK];
+        let c1 = vec![0x32u8; CHUNK];
+        let c2 = vec![0x33u8; CHUNK];
+        let d0 = digest(&c0);
+        let d1 = digest(&c1);
+        let d2 = digest(&c2);
+        let mut pack_bytes = Vec::with_capacity(3 * CHUNK);
+        pack_bytes.extend_from_slice(&c0);
+        pack_bytes.extend_from_slice(&c1);
+        pack_bytes.extend_from_slice(&c2);
+        let pack_hash = digest(&pack_bytes);
+        let pack_key = format!("group-packs/{pack_hash}");
+        backend.put(&pack_key, &pack_bytes).unwrap();
+
+        let standalone = vec![0x44u8; 8192];
+        let d_standalone = digest(&standalone);
+        let standalone_key = format!("chunks/{d_standalone}");
+        backend.put(&standalone_key, &standalone).unwrap();
+
+        let custom_mtime: u64 = 1_700_000_000_000_000_000;
+        let reply = fs
+            .commit_data_batch(
+                &DirectCommitBatchRequest {
+                    mount_id: 7,
+                    claim_epoch: 1,
+                    lease_id: None,
+                    packs: vec![DirectPackCommit {
+                        pack: pack_hash.clone(),
+                        members: vec![
+                            DirectPackMember {
+                                id: d0.clone(),
+                                offset: 0,
+                                len: CHUNK as u32,
+                            },
+                            DirectPackMember {
+                                id: d1.clone(),
+                                offset: CHUNK as u32,
+                                len: CHUNK as u32,
+                            },
+                            DirectPackMember {
+                                id: d2.clone(),
+                                offset: (2 * CHUNK) as u32,
+                                len: CHUNK as u32,
+                            },
+                        ],
+                    }],
+                    standalone_digests: vec![d_standalone.clone()],
+                    writes: vec![
+                        // Chunk 0 with Preserve mtime
+                        DirectWriteCommit {
+                            ino: f_ok.ino,
+                            chunk_index: 0,
+                            chunk_len: CHUNK as u32,
+                            file_size: CHUNK as u64,
+                            exact_size: false,
+                            digest: d0.clone(),
+                            mtime_mode: DirectMtimeMode::Preserve,
+                            mtime_ns: 0,
+                        },
+                        // Unlinked/missing inode fails per-item with ENOENT without aborting batch
+                        DirectWriteCommit {
+                            ino: 999_999,
+                            chunk_index: 0,
+                            chunk_len: 1024,
+                            file_size: 1024,
+                            exact_size: false,
+                            digest: d_standalone.clone(),
+                            mtime_mode: DirectMtimeMode::Now,
+                            mtime_ns: 0,
+                        },
+                        // Directory target fails per-item with EISDIR
+                        DirectWriteCommit {
+                            ino: f_dir.ino,
+                            chunk_index: 0,
+                            chunk_len: 1024,
+                            file_size: 1024,
+                            exact_size: false,
+                            digest: d_standalone.clone(),
+                            mtime_mode: DirectMtimeMode::Now,
+                            mtime_ns: 0,
+                        },
+                        // Chunk 1 & Chunk 2 with explicit Set mtime
+                        DirectWriteCommit {
+                            ino: f_ok.ino,
+                            chunk_index: 1,
+                            chunk_len: CHUNK as u32,
+                            file_size: (2 * CHUNK) as u64,
+                            exact_size: false,
+                            digest: d1.clone(),
+                            mtime_mode: DirectMtimeMode::Preserve,
+                            mtime_ns: 0,
+                        },
+                        DirectWriteCommit {
+                            ino: f_ok.ino,
+                            chunk_index: 2,
+                            chunk_len: CHUNK as u32,
+                            file_size: (3 * CHUNK) as u64,
+                            exact_size: false,
+                            digest: d2.clone(),
+                            mtime_mode: DirectMtimeMode::Set,
+                            mtime_ns: custom_mtime,
+                        },
+                    ],
+                },
+                &root,
+            )
+            .unwrap();
+
+        assert_eq!(reply.packs_registered, 1);
+        assert_eq!(reply.durable_marked, 4);
+        assert_eq!(reply.committed, 3);
+        assert_eq!(reply.failed, 2);
+        assert_eq!(reply.results.len(), 5);
+        assert_eq!(reply.results[0].errno, 0);
+        assert_eq!(reply.results[1].errno, libc::ENOENT);
+        assert_eq!(reply.results[2].errno, libc::EISDIR);
+        assert_eq!(reply.results[3].errno, 0);
+        assert_eq!(reply.results[4].errno, 0);
+        assert_eq!(reply.results[4].file_size, (3 * CHUNK) as u64);
+        assert_eq!(fs.inode(f_ok.ino).unwrap().stat.mtime_ns, custom_mtime);
+        assert_ne!(orig_mtime, custom_mtime);
+        assert_eq!(fs.logical_file_bytes, (3 * CHUNK) as u64);
+
+        // Non-root write to 0444 file fails per-item with EACCES.
+        let denied = fs
+            .commit_data_batch(
+                &DirectCommitBatchRequest {
+                    mount_id: 7,
+                    claim_epoch: 1,
+                    lease_id: None,
+                    packs: vec![],
+                    standalone_digests: vec![],
+                    writes: vec![DirectWriteCommit {
+                        ino: f_ro.ino,
+                        chunk_index: 0,
+                        chunk_len: 8192,
+                        file_size: 8192,
+                        exact_size: false,
+                        digest: d_standalone.clone(),
+                        mtime_mode: DirectMtimeMode::Now,
+                        mtime_ns: 0,
+                    }],
+                },
+                &non_root,
+            )
+            .unwrap();
+        assert_eq!(denied.committed, 0);
+        assert_eq!(denied.failed, 1);
+        assert_eq!(denied.results[0].errno, libc::EACCES);
+
+        // live_backend_data_keys protects the direct pack and standalone object from GC.
+        let live_keys = fs.live_backend_data_keys().unwrap();
+        assert!(live_keys.contains(&pack_key));
+        assert!(live_keys.contains(&standalone_key));
+
+        // Checkpoint uploads 0 data bytes (data_ms ~ 0, persisted_chunks == 0)!
+        let persisted_chunks_before = fs.chunks.persisted_chunks.load(Ordering::Relaxed);
+        let persisted_bytes_before = fs.chunks.persisted_bytes.load(Ordering::Relaxed);
+        let mut prepared = fs.prepare_checkpoint().unwrap().unwrap();
+        let (res, _timings) = prepared.persist_timed();
+        res.unwrap();
+        fs.finish_checkpoint(prepared.generation(), true);
+        assert_eq!(
+            fs.chunks.persisted_chunks.load(Ordering::Relaxed) - persisted_chunks_before,
+            0,
+            "direct-committed chunks must not be re-uploaded during checkpoint"
+        );
+        assert_eq!(
+            fs.chunks.persisted_bytes.load(Ordering::Relaxed) - persisted_bytes_before,
+            0
+        );
+
+        // Cold Fs recovers the published checkpoint including 3 MiB pack locations and reads chunk 2!
+        let cold_chunks = Arc::new(
+            Chunks::new(
+                dir.0.join("cold-cache"),
+                backend.clone(),
+                limits.hot_bytes,
+                limits.disk_bytes,
+            )
+            .unwrap(),
+        );
+        let mut cold = Fs::new(cold_chunks, limits).unwrap();
+        assert!(cold.recover().unwrap());
+        assert_eq!(cold.inode(f_ok.ino).unwrap().stat.size, (3 * CHUNK) as u64);
+        assert_eq!(
+            cold.read(f_ok.ino, (2 * CHUNK) as u64, CHUNK, &root, false)
+                .unwrap(),
+            c2
+        );
+
+        // exact_size shrinks file and trims chunks strictly past new_size.div_ceil(CHUNK).
+        let shrink_reply = fs
+            .commit_data_batch(
+                &DirectCommitBatchRequest {
+                    mount_id: 7,
+                    claim_epoch: 1,
+                    lease_id: None,
+                    packs: vec![],
+                    standalone_digests: vec![d_standalone.clone()],
+                    writes: vec![DirectWriteCommit {
+                        ino: f_ok.ino,
+                        chunk_index: 0,
+                        chunk_len: 8192,
+                        file_size: 8192,
+                        exact_size: true,
+                        digest: d_standalone,
+                        mtime_mode: DirectMtimeMode::Preserve,
+                        mtime_ns: 0,
+                    }],
+                },
+                &root,
+            )
+            .unwrap();
+        assert_eq!(shrink_reply.committed, 1);
+        let shrunk = fs.inode(f_ok.ino).unwrap();
+        assert_eq!(shrunk.stat.size, 8192);
+        assert_eq!(shrunk.chunks.len(), 1);
+        assert!(shrunk.chunks.contains_key(&0));
+        assert_eq!(fs.logical_file_bytes, 8192);
+    }
+
+    #[test]
+    fn direct_commit_data_batch_survives_concurrent_inflight_checkpoint() {
+        let dir = TestDir::new("concurrent-ckpt");
+        let (mut fs, backend) = test_fs(&dir.0, Limits::default());
+        let root = Identity::root();
+        let f1 = fs.create("/f1", Kind::File, 0o644, &root, None).unwrap();
+        let f2 = fs.create("/f2", Kind::File, 0o644, &root, None).unwrap();
+
+        let b1 = vec![0x51u8; 4096];
+        let d1 = digest(&b1);
+        backend.put(&format!("chunks/{d1}"), &b1).unwrap();
+        fs.commit_data_batch(
+            &DirectCommitBatchRequest {
+                mount_id: 1,
+                claim_epoch: 0,
+                lease_id: None,
+                packs: vec![],
+                standalone_digests: vec![d1.clone()],
+                writes: vec![DirectWriteCommit {
+                    ino: f1.ino,
+                    chunk_index: 0,
+                    chunk_len: 4096,
+                    file_size: 4096,
+                    exact_size: false,
+                    digest: d1.clone(),
+                    mtime_mode: DirectMtimeMode::Now,
+                    mtime_ns: 0,
+                }],
+            },
+            &root,
+        )
+        .unwrap();
+
+        // Start checkpoint G1, then commit f2 while G1 is still in flight!
+        let mut ckpt1 = fs.prepare_checkpoint().unwrap().unwrap();
+
+        let b2 = vec![0x52u8; 4096];
+        let d2 = digest(&b2);
+        backend.put(&format!("chunks/{d2}"), &b2).unwrap();
+        fs.commit_data_batch(
+            &DirectCommitBatchRequest {
+                mount_id: 1,
+                claim_epoch: 0,
+                lease_id: None,
+                packs: vec![],
+                standalone_digests: vec![d2.clone()],
+                writes: vec![DirectWriteCommit {
+                    ino: f2.ino,
+                    chunk_index: 0,
+                    chunk_len: 4096,
+                    file_size: 4096,
+                    exact_size: false,
+                    digest: d2.clone(),
+                    mtime_mode: DirectMtimeMode::Now,
+                    mtime_ns: 0,
+                }],
+            },
+            &root,
+        )
+        .unwrap();
+
+        // Finish G1 — d2 (committed at G2 > G1) must remain durable!
+        ckpt1.persist().unwrap();
+        fs.finish_checkpoint(ckpt1.generation(), true);
+        assert_eq!(
+            fs.check_durable_digests(&[d1.clone(), d2.clone()]).unwrap(),
+            vec![d1, d2.clone()]
+        );
+
+        // Next checkpoint G2 must upload 0 data bytes for d2!
+        let persisted_before = fs.chunks.persisted_chunks.load(Ordering::Relaxed);
+        let mut ckpt2 = fs.prepare_checkpoint().unwrap().unwrap();
+        ckpt2.persist().unwrap();
+        fs.finish_checkpoint(ckpt2.generation(), true);
+        assert_eq!(
+            fs.chunks.persisted_chunks.load(Ordering::Relaxed) - persisted_before,
+            0
+        );
+        assert_eq!(fs.check_durable_digests(&[d2.clone()]).unwrap(), vec![d2]);
+    }
+
+    #[test]
+    fn direct_read_plan_batch_covers_packed_whole_hole_legacy_overlays_and_errors() {
+        let dir = TestDir::new("read-plan");
+        let mut limits = Limits::default();
+        limits.packed_overwrites = true;
+        limits.grouped_overwrites = true;
+        limits.page_overwrites = true;
+        let (mut fs, backend) = test_fs(&dir.0, limits);
+        let root = Identity::root();
+        let other = Identity {
+            uid: 2000,
+            gid: 2000,
+            groups: vec![],
+        };
+
+        // 1. Multi-chunk file with chunk 0 packed, chunk 1 hole, chunk 2 standalone.
+        let f_multi = fs
+            .create("/multi", Kind::File, 0o600, &root, None)
+            .unwrap();
+        let f_dir = fs.create("/adir", Kind::Dir, 0o755, &root, None).unwrap();
+
+        let c0 = vec![0x10u8; CHUNK];
+        let c2 = vec![0x20u8; 4096];
+        let d0 = digest(&c0);
+        let d2 = digest(&c2);
+        let pack_bytes = [&vec![0u8; CHUNK][..], &c0[..]].concat();
+        let pack_hash = digest(&pack_bytes);
+        backend
+            .put(&format!("group-packs/{pack_hash}"), &pack_bytes)
+            .unwrap();
+        backend.put(&format!("chunks/{d2}"), &c2).unwrap();
+
+        fs.commit_data_batch(
+            &DirectCommitBatchRequest {
+                mount_id: 1,
+                claim_epoch: 0,
+                lease_id: None,
+                packs: vec![DirectPackCommit {
+                    pack: pack_hash.clone(),
+                    members: vec![DirectPackMember {
+                        id: d0.clone(),
+                        offset: CHUNK as u32,
+                        len: CHUNK as u32,
+                    }],
+                }],
+                standalone_digests: vec![d2.clone()],
+                writes: vec![
+                    DirectWriteCommit {
+                        ino: f_multi.ino,
+                        chunk_index: 0,
+                        chunk_len: CHUNK as u32,
+                        file_size: CHUNK as u64,
+                        exact_size: false,
+                        digest: d0.clone(),
+                        mtime_mode: DirectMtimeMode::Now,
+                        mtime_ns: 0,
+                    },
+                    DirectWriteCommit {
+                        ino: f_multi.ino,
+                        chunk_index: 2,
+                        chunk_len: 4096,
+                        file_size: (2 * CHUNK + 4096) as u64,
+                        exact_size: false,
+                        digest: d2.clone(),
+                        mtime_mode: DirectMtimeMode::Now,
+                        mtime_ns: 0,
+                    },
+                ],
+            },
+            &root,
+        )
+        .unwrap();
+
+        // 2. Legacy file with 4 KiB page overlay in overlay_groups and a legacy full-chunk overlay.
+        let f_legacy = fs
+            .create("/legacy", Kind::File, 0o644, &root, None)
+            .unwrap();
+        let base_bytes = vec![0xAAu8; 16 * 1024];
+        fs.write(f_legacy.ino, 0, &base_bytes, &root, None).unwrap();
+        let page_bytes = vec![0xBBu8; OVERLAY_PAGE];
+        fs.write(f_legacy.ino, OVERLAY_PAGE as u64, &page_bytes, &root, None)
+            .unwrap();
+        let page_digest = digest(&page_bytes);
+        assert!(fs
+            .inode(f_legacy.ino)
+            .unwrap()
+            .overlay_groups
+            .contains_key(&page_key(OVERLAY_PAGE as u64)));
+
+        // Request across packed + hole + standalone + legacy + ENOENT + EISDIR + EOF.
+        let plans = fs
+            .get_direct_read_plan_batch(
+                &[
+                    DirectReadPlanItem {
+                        ino: f_multi.ino,
+                        offset: (CHUNK - 4096) as u64,
+                        size: CHUNK + 8192,
+                    },
+                    DirectReadPlanItem {
+                        ino: f_legacy.ino,
+                        offset: 0,
+                        size: 16 * 1024,
+                    },
+                    DirectReadPlanItem {
+                        ino: 888_888,
+                        offset: 0,
+                        size: 4096,
+                    },
+                    DirectReadPlanItem {
+                        ino: f_dir.ino,
+                        offset: 0,
+                        size: 4096,
+                    },
+                    DirectReadPlanItem {
+                        ino: f_multi.ino,
+                        offset: (10 * CHUNK) as u64,
+                        size: 4096,
+                    },
+                ],
+                &root,
+            )
+            .unwrap();
+
+        assert_eq!(plans.len(), 5);
+
+        // Plan 0: spans end of chunk 0 (packed), all of chunk 1 (hole), start of chunk 2 (whole).
+        assert_eq!(plans[0].errno, 0);
+        assert_eq!(plans[0].read_size, CHUNK + 8192);
+        assert_eq!(plans[0].extents.len(), 3);
+        assert_eq!(plans[0].extents[0].chunk_index, 0);
+        assert_eq!(plans[0].extents[0].inside_offset, CHUNK - 4096);
+        assert_eq!(plans[0].extents[0].len, 4096);
+        assert_eq!(plans[0].extents[0].extent_size, CHUNK);
+        assert_eq!(
+            plans[0].extents[0].base,
+            Some(DirectObjectLoc::Packed {
+                digest: d0,
+                pack: pack_hash,
+                pack_offset: CHUNK as u32,
+                pack_len: CHUNK as u32,
+            })
+        );
+        assert_eq!(plans[0].extents[1].chunk_index, 1);
+        assert_eq!(plans[0].extents[1].base, None);
+        assert_eq!(plans[0].extents[1].len, CHUNK);
+        assert_eq!(plans[0].extents[2].chunk_index, 2);
+        assert_eq!(plans[0].extents[2].extent_size, 4096);
+        assert_eq!(
+            plans[0].extents[2].base,
+            Some(DirectObjectLoc::Chunk { digest: d2 })
+        );
+
+        // Plan 1: legacy file returns base + 4 KiB page overlay at page_in_chunk == 1.
+        assert_eq!(plans[1].errno, 0);
+        assert_eq!(plans[1].extents.len(), 1);
+        assert_eq!(plans[1].extents[0].overlay_pages.len(), 1);
+        assert_eq!(plans[1].extents[0].overlay_pages[0].page_in_chunk, 1);
+        assert_eq!(
+            plans[1].extents[0].overlay_pages[0].loc,
+            DirectObjectLoc::Chunk {
+                digest: page_digest
+            }
+        );
+
+        // Plan 2 & 3: per-item errors do not abort the batch.
+        assert_eq!(plans[2].errno, libc::ENOENT);
+        assert_eq!(plans[3].errno, libc::EISDIR);
+
+        // Plan 4: past EOF succeeds with 0 bytes and empty extents.
+        assert_eq!(plans[4].errno, 0);
+        assert_eq!(plans[4].read_size, 0);
+        assert!(plans[4].extents.is_empty());
+
+        // Permission check for non-owner on 0600 file returns EACCES per-item.
+        let denied = fs
+            .get_direct_read_plan_batch(
+                &[DirectReadPlanItem {
+                    ino: f_multi.ino,
+                    offset: 0,
+                    size: 4096,
+                }],
+                &other,
+            )
+            .unwrap();
+        assert_eq!(denied[0].errno, libc::EACCES);
+
+        // Batch item cap returns EFBIG.
+        let oversized = vec![
+            DirectReadPlanItem {
+                ino: f_multi.ino,
+                offset: 0,
+                size: 4096,
+            };
+            DIRECT_MAX_READ_PLAN_ITEMS + 1
+        ];
+        assert_eq!(
+            fs.get_direct_read_plan_batch(&oversized, &root)
+                .unwrap_err()
+                .code,
+            libc::EFBIG
+        );
+    }
+
+    #[test]
+    fn direct_clone_file_handle_cow_and_wire_errno_contract() {
+        let dir = TestDir::new("clone-fh");
+        let (mut fs, _backend) = test_fs(&dir.0, Limits::default());
+        let root = Identity::root();
+
+        let src = fs.create("/src", Kind::File, 0o644, &root, None).unwrap();
+        let dst = fs.create("/dst", Kind::File, 0o644, &root, None).unwrap();
+        let empty_src = fs
+            .create("/empty-src", Kind::File, 0o644, &root, None)
+            .unwrap();
+        let empty_dst = fs
+            .create("/empty-dst", Kind::File, 0o644, &root, None)
+            .unwrap();
+        let nonempty_dst = fs
+            .create("/nonempty-dst", Kind::File, 0o644, &root, None)
+            .unwrap();
+        let subdir = fs.create("/sub", Kind::Dir, 0o755, &root, None).unwrap();
+        let link = fs
+            .create("/lnk", Kind::Symlink, 0o777, &root, Some("/src"))
+            .unwrap();
+
+        let payload = vec![0x77u8; 65536];
+        fs.write(src.ino, 0, &payload, &root, None).unwrap();
+        fs.write(nonempty_dst.ino, 0, b"occupied", &root, None)
+            .unwrap();
+
+        let src_ro = fs.open(src.ino, libc::O_RDONLY, &root).unwrap();
+        let src_wo = fs.open(src.ino, libc::O_WRONLY, &root).unwrap();
+        let dst_ro = fs.open(dst.ino, libc::O_RDONLY, &root).unwrap();
+        let dst_wo = fs.open(dst.ino, libc::O_WRONLY, &root).unwrap();
+
+        // WIRE.md errno contract:
+        // 1. Self-clone and zero inode -> EINVAL
+        assert_eq!(
+            fs.clone_file_handle(src.ino, Some(src_ro), src.ino, Some(dst_wo), &root)
+                .unwrap_err()
+                .code,
+            libc::EINVAL
+        );
+        assert_eq!(
+            fs.clone_file_handle(0, None, dst.ino, None, &root)
+                .unwrap_err()
+                .code,
+            libc::EINVAL
+        );
+        // 2. Non-writable dst_fh (O_RDONLY), write-only src_fh, or mismatched handle -> EBADF
+        assert_eq!(
+            fs.clone_file_handle(src.ino, Some(src_ro), dst.ino, Some(dst_ro), &root)
+                .unwrap_err()
+                .code,
+            libc::EBADF
+        );
+        assert_eq!(
+            fs.clone_file_handle(src.ino, Some(src_wo), dst.ino, Some(dst_wo), &root)
+                .unwrap_err()
+                .code,
+            libc::EBADF
+        );
+        assert_eq!(
+            fs.clone_file_handle(src.ino, Some(dst_ro), dst.ino, Some(dst_wo), &root)
+                .unwrap_err()
+                .code,
+            libc::EBADF
+        );
+        // 3. Dir -> EISDIR, Symlink -> EINVAL
+        assert_eq!(
+            fs.clone_file_handle(subdir.ino, None, dst.ino, None, &root)
+                .unwrap_err()
+                .code,
+            libc::EISDIR
+        );
+        assert_eq!(
+            fs.clone_file_handle(link.ino, None, dst.ino, None, &root)
+                .unwrap_err()
+                .code,
+            libc::EINVAL
+        );
+        // 4. Non-empty destination (even from empty source) -> EBUSY
+        assert_eq!(
+            fs.clone_file_handle(empty_src.ino, None, nonempty_dst.ino, None, &root)
+                .unwrap_err()
+                .code,
+            libc::EBUSY
+        );
+        // 5. Missing inode -> ENOENT
+        assert_eq!(
+            fs.clone_file_handle(777_777, None, dst.ino, None, &root)
+                .unwrap_err()
+                .code,
+            libc::ENOENT
+        );
+
+        // Empty source into empty destination succeeds.
+        fs.clone_file_handle(empty_src.ino, None, empty_dst.ino, None, &root)
+            .unwrap();
+        assert_eq!(fs.inode(empty_dst.ino).unwrap().stat.size, 0);
+
+        // O(1) COW reflink with O_RDONLY src_fh and O_WRONLY dst_fh succeeds and shares Arc.
+        let logical_before = fs.logical_file_bytes;
+        fs.clone_file_handle(src.ino, Some(src_ro), dst.ino, Some(dst_wo), &root)
+            .unwrap();
+        assert_eq!(fs.logical_file_bytes, logical_before + payload.len() as u64);
+        assert!(Arc::ptr_eq(
+            &fs.inode(src.ino).unwrap().chunks,
+            &fs.inode(dst.ino).unwrap().chunks
+        ));
+        assert_eq!(
+            fs.read(dst.ino, 0, payload.len(), &root, false).unwrap(),
+            payload
+        );
+
+        // Mutating dst triggers COW without altering src.
+        fs.write(dst.ino, 0, b"mutated!", &root, None).unwrap();
+        assert!(!Arc::ptr_eq(
+            &fs.inode(src.ino).unwrap().chunks,
+            &fs.inode(dst.ino).unwrap().chunks
+        ));
+        assert_eq!(fs.read(src.ino, 0, 8, &root, false).unwrap(), vec![0x77u8; 8]);
+        assert_eq!(fs.read(dst.ino, 0, 8, &root, false).unwrap(), b"mutated!");
+    }
+
+    #[test]
+    fn direct_multi_bucket_backend_unlocks_sharded_checkpoint_upload_lanes() {
+        let dir = TestDir::new("mb-lanes");
+        let mb = MultiBucketBackend::new(vec![
+            BucketEntry {
+                role: BucketRole::Metadata,
+                prefix: "dtfs/m".into(),
+                backend: Arc::new(FileBackend::new(dir.0.join("b0")).unwrap()),
+            },
+            BucketEntry {
+                role: BucketRole::Data,
+                prefix: "dtfs/d1".into(),
+                backend: Arc::new(FileBackend::new(dir.0.join("b1")).unwrap()),
+            },
+            BucketEntry {
+                role: BucketRole::Data,
+                prefix: "dtfs/d2".into(),
+                backend: Arc::new(FileBackend::new(dir.0.join("b2")).unwrap()),
+            },
+        ])
+        .unwrap();
+        let mut limits = Limits::default();
+        limits.memory_bytes = 512 << 20;
+        limits.hot_bytes = 64 << 20;
+        limits.inflight_bytes = 32 << 20;
+        limits.metadata_bytes = 64 << 20;
+        let chunks = Arc::new(
+            Chunks::new(
+                dir.0.join("cache"),
+                Arc::new(mb),
+                limits.hot_bytes,
+                limits.disk_bytes,
+            )
+            .unwrap(),
+        );
+        let mut fs = Fs::new(chunks, limits).unwrap();
+        fs.create("/x", Kind::File, 0o644, &Identity::root(), None)
+            .unwrap();
+        let prepared = fs.prepare_checkpoint().unwrap().unwrap();
+        assert_eq!(prepared.upload_lanes, SHARDED_CHECKPOINT_UPLOAD_LANES);
+        fs.finish_checkpoint(prepared.generation(), false);
+    }
+
+    #[test]
+    fn direct_commit_rejects_non_durable_or_gced_digest_with_estale() {
+        let dir = TestDir::new("direct-estale");
+        let (mut fs, _backend) = test_fs(&dir.0, Limits::default());
+        let root = Identity::root();
+        let f = fs.create("/f", Kind::File, 0o644, &root, None).unwrap();
+
+        let unknown_digest = digest(b"never-uploaded-or-gced-by-data-gc");
+        let reply = fs
+            .commit_data_batch(
+                &DirectCommitBatchRequest {
+                    mount_id: 1,
+                    claim_epoch: 0,
+                    lease_id: None,
+                    packs: vec![],
+                    standalone_digests: vec![],
+                    writes: vec![DirectWriteCommit {
+                        ino: f.ino,
+                        chunk_index: 0,
+                        chunk_len: 32,
+                        file_size: 32,
+                        exact_size: false,
+                        digest: unknown_digest.clone(),
+                        mtime_mode: DirectMtimeMode::Now,
+                        mtime_ns: 0,
+                    }],
+                },
+                &root,
+            )
+            .unwrap();
+        assert_eq!(reply.committed, 0);
+        assert_eq!(reply.failed, 1);
+        assert_eq!(reply.results[0].errno, libc::ESTALE);
+        assert_eq!(fs.inode(f.ino).unwrap().stat.size, 0);
+        assert!(!fs.durable_chunks.contains(&unknown_digest));
+    }
+
+    #[test]
+    fn g3_and_p1_1_metadata_invariants() {
+        let dir = TestDir::new("g3-p1-1");
+        let (mut fs, _backend) = test_fs(&dir.0, Limits::default());
+        let root = Identity::root();
+        let d1 = fs.create("/d1", Kind::Dir, 0o755, &root, None).unwrap();
+        let d2 = fs.create("/d2", Kind::Dir, 0o755, &root, None).unwrap();
+
+        // 1. publish_stage sets parent and name
+        let (st_ino, st_fh) = fs.create_stage("/d1/staged.txt", &root).unwrap();
+        let st = fs.publish_stage(st_ino, "/d1/staged.txt", &root).unwrap();
+        fs.close(st_fh, &root).unwrap();
+        let node = fs.inode(st.ino).unwrap();
+        assert_eq!(node.parent, d1.ino);
+        assert_eq!(node.name, "staged.txt");
+        assert_eq!(node.stat.nlink, 1);
+
+        // 2. touched_with_mtime clears user.s3-checksum-* on Kind::File but preserves other s3 xattrs
+        fs.set_xattr(st.ino, "user.s3-checksum-crc32", Some(b"AAAA".to_vec()), 0, &root)
+            .unwrap();
+        fs.set_xattr(
+            st.ino,
+            "user.s3-checksum-sha256",
+            Some(b"BBBB".to_vec()),
+            0,
+            &root,
+        )
+        .unwrap();
+        fs.set_xattr(
+            st.ino,
+            "user.s3-content-type",
+            Some(b"text/plain".to_vec()),
+            0,
+            &root,
+        )
+        .unwrap();
+        fs.write(st.ino, 0, b"hello", &root, None).unwrap();
+        let node = fs.inode(st.ino).unwrap();
+        assert!(!node.xattrs.contains_key("user.s3-checksum-crc32"));
+        assert!(!node.xattrs.contains_key("user.s3-checksum-sha256"));
+        assert_eq!(
+            node.xattrs.get("user.s3-content-type").map(Vec::as_slice),
+            Some(b"text/plain".as_slice())
+        );
+
+        // 3. rename updates parent/name for regular files AND both swapped files on RENAME_EXCHANGE
+        fs.rename("/d1/staged.txt", "/d2/moved.txt", 0, &root)
+            .unwrap();
+        let moved = fs.inode(st.ino).unwrap();
+        assert_eq!(moved.parent, d2.ino);
+        assert_eq!(moved.name, "moved.txt");
+
+        let other = fs
+            .create("/d1/other.txt", Kind::File, 0o644, &root, None)
+            .unwrap();
+        fs.rename("/d1/other.txt", "/d2/moved.txt", 2 /* RENAME_EXCHANGE */, &root)
+            .unwrap();
+        assert_eq!(fs.inode(other.ino).unwrap().parent, d2.ino);
+        assert_eq!(fs.inode(other.ino).unwrap().name, "moved.txt");
+        assert_eq!(fs.inode(st.ino).unwrap().parent, d1.ino);
+        assert_eq!(fs.inode(st.ino).unwrap().name, "other.txt");
+
+        // Also test journal_rename_at with RENAME_EXCHANGE on regular files
+        fs.journal_rename_at(
+            d1.ino,
+            d2.ino,
+            st.ino,
+            other.ino,
+            2,
+            "other.txt",
+            "moved.txt",
+            true,
+        )
+        .unwrap();
+        assert_eq!(fs.inode(st.ino).unwrap().parent, d2.ino);
+        assert_eq!(fs.inode(st.ino).unwrap().name, "moved.txt");
+        assert_eq!(fs.inode(other.ino).unwrap().parent, d1.ino);
+        assert_eq!(fs.inode(other.ino).unwrap().name, "other.txt");
+
+        // 4. setattr bumps generation on mode/uid/gid/mtime, NOT on atime-only
+        let g0 = fs.inode(st.ino).unwrap().generation;
+        fs.setattr(st.ino, None, None, None, Some(123_456_789), None, &root)
+            .unwrap();
+        assert_eq!(
+            fs.inode(st.ino).unwrap().generation,
+            g0,
+            "atime-only setattr must not bump generation"
+        );
+        fs.setattr(st.ino, Some(0o600), None, None, None, None, &root)
+            .unwrap();
+        let g1 = fs.inode(st.ino).unwrap().generation;
+        assert_eq!(g1, g0 + 1);
+        fs.setattr(st.ino, None, None, None, None, Some(987_654_321), &root)
+            .unwrap();
+        assert_eq!(fs.inode(st.ino).unwrap().generation, g1 + 1);
+    }
+
+    #[test]
+    fn direct_s3_publish_cas_estale_single_quota_debit_and_stage() {
+        use crate::direct::{
+            DirectPackCommit, DirectPackMember, DirectS3ChunkRef, DirectS3Conditions,
+            DirectS3PublishObjectRequest, DirectS3StageAppendRequest, DirectS3StagePublishRequest,
+        };
+        let dir = TestDir::new("direct-s3-pub");
+        let (mut fs, _backend) = test_fs(&dir.0, Limits::default());
+        let root = Identity::root();
+        let b = fs.create("/bucket", Kind::Dir, 0o755, &root, None).unwrap();
+        // Set subtree quota to 100 bytes on /bucket
+        fs.quota_set("/bucket", 100, &root).unwrap();
+
+        let d1 = digest(b"chunk-1");
+        let pack_sha = digest(b"pack-1");
+
+        // ESTALE when digest not durable — must leave ZERO partial dirs/inodes!
+        let inodes_before = fs.tree().inodes.len();
+        let err = fs
+            .publish_direct_object(
+                &DirectS3PublishObjectRequest {
+                    path: "/bucket/sub/a.bin".into(),
+                    total_size: 60,
+                    chunks: vec![DirectS3ChunkRef {
+                        chunk_index: 0,
+                        chunk_len: 60,
+                        digest: d1.clone(),
+                    }],
+                    packs: vec![],
+                    standalone_digests: vec![],
+                    lease_ids: vec![],
+                    xattrs: BTreeMap::new(),
+                    conditions: DirectS3Conditions::default(),
+                    mount_id: 0,
+                    act_as: None,
+                },
+                &root,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, libc::ESTALE);
+        assert_eq!(fs.tree().inodes.len(), inodes_before);
+        assert!(fs.resolve("/bucket/sub", &root).is_err());
+
+        // Publish 60 bytes with pack + If-None-Match: *
+        let out = fs
+            .publish_direct_object(
+                &DirectS3PublishObjectRequest {
+                    path: "/bucket/sub/a.bin".into(),
+                    total_size: 60,
+                    chunks: vec![DirectS3ChunkRef {
+                        chunk_index: 0,
+                        chunk_len: 60,
+                        digest: d1.clone(),
+                    }],
+                    packs: vec![DirectPackCommit {
+                        pack: pack_sha.clone(),
+                        members: vec![DirectPackMember {
+                            id: d1.clone(),
+                            offset: 0,
+                            len: 60,
+                        }],
+                    }],
+                    standalone_digests: vec![],
+                    lease_ids: vec![],
+                    xattrs: BTreeMap::from([(
+                        "user.s3-content-type".into(),
+                        "application/octet-stream".into(),
+                    )]),
+                    conditions: DirectS3Conditions {
+                        if_none_match: Some("*".into()),
+                        ..Default::default()
+                    },
+                    mount_id: 0,
+                    act_as: None,
+                },
+                &root,
+            )
+            .unwrap();
+        assert_eq!(out.precondition_status, 0);
+        let stat1 = out.stat.unwrap();
+        let etag1 = out.etag.unwrap();
+        assert_eq!(stat1.size, 60);
+        assert_eq!(fs.inode(stat1.ino).unwrap().name, "a.bin");
+        // Verify single quota debit: headroom must be 40, NOT 0!
+        assert_eq!(fs.known_subtree_quota_headroom(), Some(40));
+
+        // Second publish with If-None-Match: * must return 412 without mutating
+        let cas_fail = fs
+            .publish_direct_object(
+                &DirectS3PublishObjectRequest {
+                    path: "/bucket/sub/a.bin".into(),
+                    total_size: 10,
+                    chunks: vec![DirectS3ChunkRef {
+                        chunk_index: 0,
+                        chunk_len: 10,
+                        digest: d1.clone(),
+                    }],
+                    packs: vec![],
+                    standalone_digests: vec![],
+                    lease_ids: vec![],
+                    xattrs: BTreeMap::new(),
+                    conditions: DirectS3Conditions {
+                        if_none_match: Some("*".into()),
+                        ..Default::default()
+                    },
+                    mount_id: 0,
+                    act_as: None,
+                },
+                &root,
+            )
+            .unwrap();
+        assert_eq!(cas_fail.precondition_status, 412);
+        assert_eq!(fs.resolve("/bucket/sub/a.bin", &root).unwrap(), stat1.ino);
+
+        // Publish 40 bytes to b.bin (uses exact remaining 40 bytes of quota!)
+        // Reuses durable digest `d1` from previous commit!
+        let out2 = fs
+            .publish_direct_object(
+                &DirectS3PublishObjectRequest {
+                    path: "/bucket/sub/b.bin".into(),
+                    total_size: 40,
+                    chunks: vec![DirectS3ChunkRef {
+                        chunk_index: 0,
+                        chunk_len: 40,
+                        digest: d1.clone(),
+                    }],
+                    packs: vec![],
+                    standalone_digests: vec![],
+                    lease_ids: vec![],
+                    xattrs: BTreeMap::new(),
+                    conditions: DirectS3Conditions::default(),
+                    mount_id: 0,
+                    act_as: None,
+                },
+                &root,
+            )
+            .unwrap();
+        assert_eq!(out2.precondition_status, 0);
+        assert_eq!(fs.known_subtree_quota_headroom(), Some(0));
+
+        // Over-quota 1-byte publish must fail EDQUOT
+        let d2 = digest(b"chunk-2");
+        let qerr = fs
+            .publish_direct_object(
+                &DirectS3PublishObjectRequest {
+                    path: "/bucket/sub/c.bin".into(),
+                    total_size: 1,
+                    chunks: vec![DirectS3ChunkRef {
+                        chunk_index: 0,
+                        chunk_len: 1,
+                        digest: d2.clone(),
+                    }],
+                    packs: vec![],
+                    standalone_digests: vec![d2.clone()],
+                    lease_ids: vec![],
+                    xattrs: BTreeMap::new(),
+                    conditions: DirectS3Conditions::default(),
+                    mount_id: 0,
+                    act_as: None,
+                },
+                &root,
+            )
+            .unwrap_err();
+        assert_eq!(qerr.code, libc::EDQUOT);
+
+        // Increase quota and verify multi-batch stage_begin/append/publish + If-Match (unquoted!)
+        fs.quota_set("/bucket", 1024 * 1024 * 10, &root).unwrap();
+        let (s_ino, s_fh) = fs.stage_begin_direct("/bucket/sub/a.bin", &root).unwrap();
+        let (appended, packs_reg) = fs
+            .stage_append_direct(
+                &DirectS3StageAppendRequest {
+                    ino: s_ino,
+                    fh: s_fh,
+                    chunks: vec![DirectS3ChunkRef {
+                        chunk_index: 0,
+                        chunk_len: 32,
+                        digest: d2.clone(),
+                    }],
+                    packs: vec![],
+                    standalone_digests: vec![d2],
+                    mount_id: 0,
+                    act_as: None,
+                },
+                &root,
+            )
+            .unwrap();
+        assert_eq!((appended, packs_reg), (1, 0));
+        let unquoted_etag1 = etag1.trim_matches('"').to_owned();
+        let staged_out = fs
+            .stage_publish_direct(
+                &DirectS3StagePublishRequest {
+                    ino: s_ino,
+                    fh: s_fh,
+                    path: "/bucket/sub/a.bin".into(),
+                    total_size: 32,
+                    lease_ids: vec![],
+                    xattrs: BTreeMap::from([("user.s3-meta.k".into(), "v".into())]),
+                    conditions: DirectS3Conditions {
+                        if_match: Some(unquoted_etag1),
+                        ..Default::default()
+                    },
+                    mount_id: 0,
+                    act_as: None,
+                },
+                &root,
+            )
+            .unwrap();
+        assert_eq!(staged_out.precondition_status, 0);
+        assert_eq!(staged_out.replaced_ino, Some(stat1.ino));
+        let stat_after = fs.resolve_s3_stat("/bucket/sub/a.bin", true, &root).unwrap();
+        assert!(stat_after.exists);
+        assert_eq!(stat_after.xattrs.get("user.s3-meta.k").map(String::as_str), Some("v"));
+        assert_eq!(fs.inode(b.ino).unwrap().stat.kind, Kind::Dir);
+    }
+
+    #[test]
+    fn direct_s3_copy_o1_cow_and_self_copy() {
+        use crate::direct::{
+            DirectS3ChunkRef, DirectS3Conditions, DirectS3CopyObjectRequest,
+            DirectS3PublishObjectRequest,
+        };
+        let dir = TestDir::new("direct-s3-copy");
+        let (mut fs, _backend) = test_fs(&dir.0, Limits::default());
+        let root = Identity::root();
+        fs.create("/b", Kind::Dir, 0o755, &root, None).unwrap();
+        let d0 = digest(b"cow-chunk-0");
+        let pub_out = fs
+            .publish_direct_object(
+                &DirectS3PublishObjectRequest {
+                    path: "/b/src.bin".into(),
+                    total_size: 128,
+                    chunks: vec![DirectS3ChunkRef {
+                        chunk_index: 0,
+                        chunk_len: 128,
+                        digest: d0.clone(),
+                    }],
+                    packs: vec![],
+                    standalone_digests: vec![d0],
+                    lease_ids: vec![],
+                    xattrs: BTreeMap::from([
+                        ("user.s3-content-type".into(), "text/plain".into()),
+                        ("user.s3-meta.ver".into(), "1".into()),
+                    ]),
+                    conditions: DirectS3Conditions::default(),
+                    mount_id: 0,
+                    act_as: None,
+                },
+                &root,
+            )
+            .unwrap();
+        let src_ino = pub_out.stat.unwrap().ino;
+
+        // Self-copy with COPY directive must fail with EINVAL (400 InvalidRequest)
+        let err = fs
+            .copy_direct_object(
+                &DirectS3CopyObjectRequest {
+                    source_path: "/b/src.bin".into(),
+                    target_path: "/b/src.bin".into(),
+                    metadata_directive: "COPY".into(),
+                    xattrs: BTreeMap::new(),
+                    source_conditions: DirectS3Conditions::default(),
+                    target_conditions: DirectS3Conditions::default(),
+                    mount_id: 0,
+                    act_as: None,
+                },
+                &root,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, libc::EINVAL);
+
+        // O(1) COW copy to /b/dst.bin shares exact Arc<chunks> pointer!
+        let copy_out = fs
+            .copy_direct_object(
+                &DirectS3CopyObjectRequest {
+                    source_path: "/b/src.bin".into(),
+                    target_path: "/b/dst.bin".into(),
+                    metadata_directive: "COPY".into(),
+                    xattrs: BTreeMap::new(),
+                    source_conditions: DirectS3Conditions::default(),
+                    target_conditions: DirectS3Conditions::default(),
+                    mount_id: 0,
+                    act_as: None,
+                },
+                &root,
+            )
+            .unwrap();
+        let dst_ino = copy_out.stat.unwrap().ino;
+        assert!(Arc::ptr_eq(
+            &fs.inode(src_ino).unwrap().chunks,
+            &fs.inode(dst_ino).unwrap().chunks
+        ));
+        let dst_stat = fs.resolve_s3_stat("/b/dst.bin", true, &root).unwrap();
+        assert_eq!(
+            dst_stat.xattrs.get("user.s3-meta.ver").map(String::as_str),
+            Some("1")
+        );
+
+        // Self-copy with REPLACE atomically replaces inode and updates metadata
+        let self_out = fs
+            .copy_direct_object(
+                &DirectS3CopyObjectRequest {
+                    source_path: "/b/src.bin".into(),
+                    target_path: "/b/src.bin".into(),
+                    metadata_directive: "REPLACE".into(),
+                    xattrs: BTreeMap::from([("user.s3-meta.ver".into(), "2".into())]),
+                    source_conditions: DirectS3Conditions::default(),
+                    target_conditions: DirectS3Conditions::default(),
+                    mount_id: 0,
+                    act_as: None,
+                },
+                &root,
+            )
+            .unwrap();
+        let new_src_ino = self_out.stat.unwrap().ino;
+        assert_ne!(new_src_ino, src_ino);
+        assert_eq!(self_out.replaced_ino, Some(src_ino));
+        assert!(Arc::ptr_eq(
+            &fs.inode(new_src_ino).unwrap().chunks,
+            &fs.inode(dst_ino).unwrap().chunks
+        ));
+        let replaced_stat = fs.resolve_s3_stat("/b/src.bin", true, &root).unwrap();
+        assert_eq!(
+            replaced_stat
+                .xattrs
+                .get("user.s3-meta.ver")
+                .map(String::as_str),
+            Some("2")
+        );
+        assert!(!replaced_stat.xattrs.contains_key("user.s3-content-type"));
+    }
+
+    #[test]
+    fn direct_s3_list_utf8_order_and_pagination_p0_5() {
+        use crate::direct::{DirectS3ListObjectsRequest, DirectS3MakeDirRequest};
+        let dir = TestDir::new("direct-s3-list");
+        let (mut fs, _backend) = test_fs(&dir.0, Limits::default());
+        let root = Identity::root();
+        fs.create("/b", Kind::Dir, 0o755, &root, None).unwrap();
+        // Create keys whose POSIX name order ("foo" < "foo-1" < "foo.txt") DIFFERS from
+        // S3 effective key order ("foo-1" < "foo.txt" < "foo/")!
+        fs.create("/b/foo", Kind::Dir, 0o755, &root, None).unwrap();
+        fs.create("/b/foo/inside.txt", Kind::File, 0o644, &root, None)
+            .unwrap();
+        fs.create("/b/foo-1", Kind::File, 0o644, &root, None)
+            .unwrap();
+        fs.create("/b/foo.txt", Kind::File, 0o644, &root, None)
+            .unwrap();
+        // Empty dir without marker must be omitted; empty dir WITH marker must be included;
+        // non-regular symlink must be skipped.
+        fs.create("/b/empty_plain", Kind::Dir, 0o755, &root, None)
+            .unwrap();
+        fs.make_dir_s3(
+            &DirectS3MakeDirRequest {
+                path: "/b/empty_marker".into(),
+                dir_marker: true,
+                xattrs: BTreeMap::new(),
+                mount_id: 0,
+                act_as: None,
+            },
+            &root,
+        )
+        .unwrap();
+        fs.create("/b/foo-link", Kind::Symlink, 0o777, &root, Some("foo-1"))
+            .unwrap();
+
+        // Delimiter "/" with prefix "foo" must yield exact UTF-8 byte order:
+        // "foo-1" (0x2d) < "foo.txt" (0x2e) < "foo/" (0x2f)
+        let (items, trunc, next) = fs
+            .list_s3_prefix(
+                &DirectS3ListObjectsRequest {
+                    root_path: "/b".into(),
+                    prefix: "foo".into(),
+                    delimiter: "/".into(),
+                    after: String::new(),
+                    max_keys: 10,
+                    fetch_owner: false,
+                    mount_id: 0,
+                    act_as: None,
+                },
+                &root,
+            )
+            .unwrap();
+        assert!(!trunc);
+        assert!(next.is_none());
+        let keys: Vec<(String, bool)> = items.into_iter().map(|i| (i.key, i.is_prefix)).collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("foo-1".to_owned(), false),
+                ("foo.txt".to_owned(), false),
+                ("foo/".to_owned(), true),
+            ]
+        );
+
+        // Paginate with max_keys=1 across ALL keys under /b with delimiter "/" — zero skips!
+        let mut collected = Vec::new();
+        let mut cursor = String::new();
+        loop {
+            let (page, is_trunc, next_after) = fs
+                .list_s3_prefix(
+                    &DirectS3ListObjectsRequest {
+                        root_path: "/b".into(),
+                        prefix: String::new(),
+                        delimiter: "/".into(),
+                        after: cursor.clone(),
+                        max_keys: 1,
+                        fetch_owner: false,
+                        mount_id: 0,
+                        act_as: None,
+                    },
+                    &root,
+                )
+                .unwrap();
+            collected.extend(page.into_iter().map(|i| (i.key, i.is_prefix)));
+            if !is_trunc {
+                break;
+            }
+            cursor = next_after.unwrap();
+        }
+        assert_eq!(
+            collected,
+            vec![
+                ("empty_marker/".to_owned(), true),
+                ("foo-1".to_owned(), false),
+                ("foo.txt".to_owned(), false),
+                ("foo/".to_owned(), true),
+            ]
+        );
+
+        // Listing inside prefix="empty_marker/" with delimiter="/" emits dir marker itself as object
+        let (marker_items, _, _) = fs
+            .list_s3_prefix(
+                &DirectS3ListObjectsRequest {
+                    root_path: "/b".into(),
+                    prefix: "empty_marker/".into(),
+                    delimiter: "/".into(),
+                    after: String::new(),
+                    max_keys: 10,
+                    fetch_owner: false,
+                    mount_id: 0,
+                    act_as: None,
+                },
+                &root,
+            )
+            .unwrap();
+        assert_eq!(marker_items.len(), 1);
+        assert_eq!(marker_items[0].key, "empty_marker/");
+        assert!(!marker_items[0].is_prefix);
+        assert_eq!(marker_items[0].size, 0);
+
+        // Recursive (delimiter="") lists empty_marker/, foo-1, foo.txt, foo/inside.txt in exact UTF-8 order
+        let (all_items, _, _) = fs
+            .list_s3_prefix(
+                &DirectS3ListObjectsRequest {
+                    root_path: "/b".into(),
+                    prefix: String::new(),
+                    delimiter: String::new(),
+                    after: String::new(),
+                    max_keys: 100,
+                    fetch_owner: false,
+                    mount_id: 0,
+                    act_as: None,
+                },
+                &root,
+            )
+            .unwrap();
+        let all_keys: Vec<String> = all_items.into_iter().map(|i| i.key).collect();
+        assert_eq!(
+            all_keys,
+            vec!["empty_marker/", "foo-1", "foo.txt", "foo/inside.txt"]
+        );
+    }
+
+    #[test]
+    fn pure_metadata_truncate_shrink_and_extend_zero_fills_and_prunes_implicit_s3_dirs() {
+        use crate::direct::{
+            DirectObjectLoc, DirectReadPlanItem, DirectS3ChunkRef, DirectS3Conditions,
+            DirectS3PublishObjectRequest,
+        };
+        let root = Identity::root();
+        let dir = TestDir::new("pure-meta-truncate");
+        let (mut fs, backend) = test_fs(&dir.0, Limits::default());
+
+        // 1. Seed a durable 200 KiB chunk directly in backend (zero server write path).
+        let payload = vec![0xABu8; 200_000];
+        let digest = crate::storage::digest(&payload);
+        backend.put(&format!("chunks/{digest}"), &payload).unwrap();
+        let dir_req = DirectS3PublishObjectRequest {
+            path: "/bkt/implicit_a/implicit_b/file.bin".into(),
+            total_size: payload.len() as u64,
+            chunks: vec![DirectS3ChunkRef {
+                chunk_index: 0,
+                chunk_len: payload.len() as u32,
+                digest: digest.clone(),
+            }],
+            packs: Vec::new(),
+            standalone_digests: vec![digest.clone()],
+            lease_ids: Vec::new(),
+            xattrs: BTreeMap::new(),
+            conditions: DirectS3Conditions::default(),
+            mount_id: 0,
+            act_as: None,
+        };
+        fs.create("/bkt", Kind::Dir, 0o755, &root, None).unwrap();
+        let pub_out = fs.publish_direct_object(&dir_req, &root).unwrap();
+        let ino = pub_out.stat.unwrap().ino;
+
+        // 2. Non-1MiB-aligned shrink (200,000 -> 4,096): must keep durable chunk digest
+        // without touching backend or staging an unpublished local tail chunk.
+        let hot_before = fs.chunks.hot_used();
+        fs.truncate(ino, 4096, &root).unwrap();
+        assert_eq!(
+            fs.chunks.hot_used(),
+            hot_before,
+            "pure-metadata shrink must stage 0 chunk bytes in server RAM"
+        );
+        let plan = &fs
+            .get_direct_read_plan_batch(
+                &[DirectReadPlanItem {
+                    ino,
+                    offset: 0,
+                    size: 64 * CHUNK,
+                }],
+                &root,
+            )
+            .unwrap()[0];
+        assert_eq!(plan.errno, 0);
+        assert_eq!(plan.file_size, 4096);
+        assert_eq!(plan.extents[0].extent_size, 4096);
+        assert_eq!(
+            plan.extents[0].base,
+            Some(DirectObjectLoc::Chunk {
+                digest: digest.clone()
+            })
+        );
+
+        // 3. Subsequent extend (4,096 -> 16,384) must zero-fill [4096..16384)!
+        fs.truncate(ino, 16_384, &root).unwrap();
+        let ext_plan = &fs
+            .get_direct_read_plan_batch(
+                &[DirectReadPlanItem {
+                    ino,
+                    offset: 0,
+                    size: 16_384,
+                }],
+                &root,
+            )
+            .unwrap()[0];
+        assert_eq!(ext_plan.file_size, 16_384);
+        assert_eq!(ext_plan.extents[0].extent_size, 4096);
+        let read_back = fs.read(ino, 0, 16_384, &root, false).unwrap();
+        assert_eq!(&read_back[..4096], &vec![0xABu8; 4096][..]);
+        assert_eq!(&read_back[4096..], &vec![0u8; 16_384 - 4096][..]);
+
+        // 4. Deleting the S3 object auto-prunes empty implicit S3 parent dirs so
+        // DeleteBucket succeeds, while never pruning explicit POSIX directories.
+        fs.create("/bkt/posix_dir", Kind::Dir, 0o755, &root, None)
+            .unwrap();
+        let (deleted, ..) = fs
+            .delete_s3_object("/bkt/implicit_a/implicit_b/file.bin", false, &root)
+            .unwrap();
+        assert!(deleted);
+        assert!(fs.resolve("/bkt/implicit_a", &root).is_err());
+        assert!(fs.resolve("/bkt/posix_dir", &root).is_ok());
+        fs.unlink("/bkt/posix_dir", true, &root).unwrap();
+        fs.unlink("/bkt", true, &root).unwrap();
+    }
+
+    #[test]
+    fn s_p0_2_chunk_valid_lens_peer_read_and_fallocate_hardening() {
+        use crate::direct::{DirectS3ChunkRef, DirectS3Conditions, DirectS3PublishObjectRequest};
+        let root = Identity::root();
+        let user = Identity {
+            uid: 1000,
+            gid: 1000,
+            groups: vec![],
+        };
+        let dir = TestDir::new("s-p0-2-hardening");
+        let limits = Limits {
+            packed_overwrites: true,
+            grouped_overwrites: true,
+            page_overwrites: true,
+            ..Limits::default()
+        };
+        let (mut fs, backend) = test_fs(&dir.0, limits);
+
+        // Seed a durable 1 MiB chunk filled with 0xCC in BOS.
+        let payload = vec![0xCCu8; CHUNK];
+        let hash = crate::storage::digest(&payload);
+        backend.put(&format!("chunks/{hash}"), &payload).unwrap();
+        fs.create("/bkt", Kind::Dir, 0o777, &root, None).unwrap();
+        let ino = fs
+            .publish_direct_object(
+                &DirectS3PublishObjectRequest {
+                    path: "/bkt/f.bin".into(),
+                    total_size: CHUNK as u64,
+                    chunks: vec![DirectS3ChunkRef {
+                        chunk_index: 0,
+                        chunk_len: CHUNK as u32,
+                        digest: hash.clone(),
+                    }],
+                    packs: vec![],
+                    standalone_digests: vec![hash.clone()],
+                    lease_ids: vec![],
+                    xattrs: BTreeMap::new(),
+                    conditions: DirectS3Conditions::default(),
+                    mount_id: 0,
+                    act_as: None,
+                },
+                &root,
+            )
+            .unwrap()
+            .stat
+            .unwrap()
+            .ino;
+
+        // 1. Pure-metadata shrink to 4096 sets chunk_valid_lens[0]=4096, then extend to 16 KiB.
+        fs.truncate(ino, 4096, &root).unwrap();
+        fs.truncate(ino, 16_384, &root).unwrap();
+        assert_eq!(fs.inode(ino).unwrap().chunk_valid_lens.get(&0), Some(&4096));
+
+        // 2. plan_peer_read_with_pages must split at base_valid_len (4096):
+        // extent 0 is the 4096-byte base prefix, extent 1 is a 12288-byte zero hole.
+        let plan = fs
+            .plan_peer_read_with_pages(ino, 0, 16_384, &root, None, true)
+            .unwrap()
+            .expect("pure base peer plan");
+        assert_eq!(plan.extents.len(), 2);
+        assert_eq!(plan.extents[0].extent_size, 4096);
+        assert_eq!(plan.extents[0].size, 4096);
+        assert!(plan.extents[1].base.is_none());
+        assert_eq!(plan.extents[1].size, 12_288);
+        let peer_bytes = read_peer_extent_body(&fs.chunks, &plan.extents[0]).unwrap();
+        let peer_slice: &[u8] = match &peer_bytes {
+            PeerReadBody::Shared(s) => &s.bytes[s.offset..s.offset + s.size],
+            PeerReadBody::Owned(v) => v.as_slice(),
+        };
+        assert_eq!(peer_slice.len(), 4096);
+        assert!(peer_slice.iter().all(|&b| b == 0xCC));
+
+        // 3. Packed/page overwrite on chunk 0 must NOT leak stale pre-truncate bytes [4096..16384)!
+        fs.write(ino, 0, b"HEAD", &root, None).unwrap();
+        let after_ovl = fs.read(ino, 0, 16_384, &root, false).unwrap();
+        assert_eq!(&after_ovl[..4], b"HEAD");
+        assert!(after_ovl[4..4096].iter().all(|&b| b == 0xCC));
+        assert!(
+            after_ovl[4096..16_384].iter().all(|&b| b == 0),
+            "copy_legacy_extent must zero beyond chunk_valid_lens"
+        );
+
+        // 4. Full-extent overwrite via publish_full_extent clears chunk_valid_lens.
+        let full_new = vec![0x77u8; CHUNK];
+        let full_hash = crate::storage::digest(&full_new);
+        fs.chunks.put(&full_new).unwrap();
+        let next_logical = fs.logical_used_after_resize(ino, CHUNK as u64).unwrap();
+        let written = fs
+            .publish_full_extent(ino, 0, CHUNK as u64, next_logical, full_hash)
+            .unwrap();
+        assert_eq!(written, CHUNK);
+        assert!(
+            !fs.inode(ino).unwrap().chunk_valid_lens.contains_key(&0),
+            "publish_full_extent must clear stale chunk_valid_lens"
+        );
+
+        // 5. fallocate hardening: rejects Dir (EISDIR) & Symlink (EINVAL), clears chunk_valid_lens,
+        // allows writable handle on mode 0444 file, and rejects sub-chunk in metadata_only (EOPNOTSUPP).
+        let dir_ino = fs.resolve("/bkt", &root).unwrap();
+        assert_eq!(
+            fs.fallocate(
+                dir_ino,
+                0,
+                4096,
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                &root
+            )
+            .unwrap_err()
+            .code,
+            libc::EISDIR
+        );
+        let sym_ino = fs
+            .create("/bkt/sym", Kind::Symlink, 0o777, &root, Some("/bkt/f.bin"))
+            .unwrap()
+            .ino;
+        assert_eq!(
+            fs.fallocate(
+                sym_ino,
+                0,
+                4096,
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                &root
+            )
+            .unwrap_err()
+            .code,
+            libc::EINVAL
+        );
+
+        // Writable open handle on mode 0444 file bypasses path ACL check (matching write/truncate).
+        let f_user = fs
+            .create("/bkt/ufile", Kind::File, 0o644, &user, None)
+            .unwrap()
+            .ino;
+        fs.write(f_user, 0, &vec![0x55u8; 8192], &user, None)
+            .unwrap();
+        let wr_fh = fs.open(f_user, libc::O_RDWR, &user).unwrap();
+        fs.setattr(f_user, Some(0o444), None, None, None, None, &user)
+            .unwrap();
+        assert_eq!(
+            fs.fallocate(
+                f_user,
+                0,
+                4096,
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                &user
+            )
+            .unwrap_err()
+            .code,
+            libc::EACCES
+        );
+        fs.fallocate_with_handle(
+            f_user,
+            0,
+            4096,
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            &user,
+            Some(wr_fh),
+        )
+        .unwrap();
+        fs.close(wr_fh, &user).unwrap();
+
+        // metadata_only rejects sub-chunk punch/zero with EOPNOTSUPP while allowing chunk-aligned punch.
+        fs.truncate(ino, 4096, &root).unwrap();
+        fs.truncate(ino, CHUNK as u64, &root).unwrap();
+        fs.set_metadata_only(true);
+        assert_eq!(
+            fs.fallocate(
+                ino,
+                0,
+                4096,
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                &root
+            )
+            .unwrap_err()
+            .code,
+            libc::EOPNOTSUPP
+        );
+        fs.fallocate(
+            ino,
+            0,
+            CHUNK as u64,
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            &root,
+        )
+        .unwrap();
+        assert!(!fs.inode(ino).unwrap().chunks.contains_key(&0));
+        assert!(!fs.inode(ino).unwrap().chunk_valid_lens.contains_key(&0));
+    }
+
+    #[test]
+    fn s_p0_3_o_tmpfile_link_binds_canonical_parent_and_name() {
+        let root = Identity::root();
+        let dir = TestDir::new("s-p0-3-tmpfile-link");
+        let (mut fs, _backend) = test_fs(&dir.0, Limits::default());
+        let parent_ino = fs.create("/work", Kind::Dir, 0o755, &root, None).unwrap().ino;
+        let (tmp_ino, fh) = fs.create_stage("/work/.tmp", &root).unwrap();
+        assert_eq!(fs.inode(tmp_ino).unwrap().parent, 0);
+        assert!(fs.inode(tmp_ino).unwrap().name.is_empty());
+
+        fs.link(tmp_ino, "/work/linked.dat", &root).unwrap();
+        let node = fs.inode(tmp_ino).unwrap();
+        assert_eq!(node.parent, parent_ino);
+        assert_eq!(node.name, "linked.dat");
+        assert_eq!(node.stat.nlink, 1);
+
+        // Second hard link keeps canonical parent/name unchanged.
+        fs.link(tmp_ino, "/work/alias.dat", &root).unwrap();
+        let node = fs.inode(tmp_ino).unwrap();
+        assert_eq!(node.parent, parent_ino);
+        assert_eq!(node.name, "linked.dat");
+        assert_eq!(node.stat.nlink, 2);
+        fs.close(fh, &root).unwrap();
+    }
+
+    #[test]
+    fn s_p0_5_recover_handles_dense_direct_packs_within_budget() {
+        use crate::direct::{DirectPackCommit, DirectPackMember};
+        let root = Identity::root();
+        let dir = TestDir::new("s-p0-5-dense-packs");
+        let limits = Limits {
+            memory_bytes: 64 << 20,
+            hot_bytes: 8 << 20,
+            inflight_bytes: 8 << 20,
+            metadata_bytes: 256 * 1024,
+            ..Limits::default()
+        };
+        let backend = Arc::new(FileBackend::new(dir.0.join("objects")).unwrap());
+        let chunks = Arc::new(
+            Chunks::new(
+                dir.0.join("cache"),
+                backend.clone(),
+                limits.hot_bytes,
+                limits.disk_bytes,
+            )
+            .unwrap(),
+        );
+        let mut fs = Fs::new(chunks, limits.clone()).unwrap();
+        let ino = fs.create("/packed", Kind::File, 0o644, &root, None).unwrap().ino;
+
+        // Register 400 direct pack members (< 256 KiB / 512 = 512 budget) and commit them.
+        let mut members = Vec::new();
+        let mut pack_bytes = Vec::new();
+        let mut writes = Vec::new();
+        for i in 0..400u64 {
+            let mut b = vec![0u8; 64];
+            b[..8].copy_from_slice(&i.to_le_bytes());
+            let d = crate::storage::digest(&b);
+            members.push(DirectPackMember {
+                id: d.clone(),
+                offset: pack_bytes.len() as u32,
+                len: b.len() as u32,
+            });
+            pack_bytes.extend_from_slice(&b);
+            writes.push(crate::direct::DirectWriteCommit {
+                ino,
+                chunk_index: i,
+                chunk_len: b.len() as u32,
+                file_size: (i + 1) * CHUNK as u64,
+                exact_size: false,
+                digest: d,
+                mtime_mode: crate::direct::DirectMtimeMode::Now,
+                mtime_ns: 0,
+            });
+        }
+        let pack_id = crate::storage::digest(&pack_bytes);
+        backend
+            .put(&format!("group-packs/{pack_id}"), &pack_bytes)
+            .unwrap();
+        fs.commit_data_batch(
+            &crate::direct::DirectCommitBatchRequest {
+                mount_id: 0,
+                claim_epoch: 0,
+                lease_id: None,
+                packs: vec![DirectPackCommit {
+                    pack: pack_id,
+                    members,
+                }],
+                standalone_digests: vec![],
+                writes,
+            },
+            &root,
+        )
+        .unwrap();
+        fs.sync().unwrap();
+
+        // Fresh recovery with identical limits must succeed without OOM boot loop.
+        let chunks2 = Arc::new(
+            Chunks::new(
+                dir.0.join("cache2"),
+                backend,
+                limits.hot_bytes,
+                limits.disk_bytes,
+            )
+            .unwrap(),
+        );
+        let mut fs2 = Fs::new(chunks2, limits).unwrap();
+        assert!(fs2.recover().unwrap());
+        assert_eq!(fs2.inode(ino).unwrap().chunks.len(), 400);
+    }
+
+    #[test]
+    fn s_p0_6_ino_lease_bounds_min_base_and_sparse_range_gen_avoids_oom() {
+        let dir = TestDir::new("s-p0-6-ino-lease");
+        let (mut fs, _backend) = test_fs(&dir.0, Limits::default());
+        // Abusive remote min_base jump (> MAX_INO_LEASE_MIN_BASE_JUMP) is rejected with EINVAL.
+        assert_eq!(
+            fs.lease_inodes_from(4096, u64::MAX - 10).unwrap_err().code,
+            libc::EINVAL
+        );
+        assert_eq!(
+            fs.lease_inodes_from(4096, MAX_INO_LEASE_MIN_BASE_JUMP + 10_000)
+                .unwrap_err()
+                .code,
+            libc::EINVAL
+        );
+        // Valid high min_base succeeds and sparse `range_gen` does not allocate millions of entries.
+        let (base, count) = fs.lease_inodes_from(4096, 100_000_000).unwrap();
+        assert_eq!(base, 100_000_000);
+        assert_eq!(count, 4096);
+        fs.mark_range(base);
+        assert!(
+            fs.range_gen.len() <= 4,
+            "sparse range_gen should stay tiny, got {}",
+            fs.range_gen.len()
+        );
+    }
+
+    #[test]
+    fn s_p1_3_s3_core_overwrite_quota_implicit_dir_self_copy_and_stage_ttl() {
+        use crate::direct::{
+            DirectS3ChunkRef, DirectS3Conditions, DirectS3CopyObjectRequest,
+            DirectS3PublishObjectRequest,
+        };
+        let root = Identity::root();
+        let dir = TestDir::new("s-p1-3-s3-core");
+        let limits = Limits {
+            logical_bytes: 1024,
+            ..Limits::default()
+        };
+        let (mut fs, backend) = test_fs(&dir.0, limits);
+        fs.create("/b", Kind::Dir, 0o755, &root, None).unwrap();
+        fs.quota_set("/b", 1024, &root).unwrap();
+
+        let data1 = vec![0x11u8; 900];
+        let d1 = crate::storage::digest(&data1);
+        backend.put(&format!("chunks/{d1}"), &data1).unwrap();
+        let data2 = vec![0x22u8; 950];
+        let d2 = crate::storage::digest(&data2);
+        backend.put(&format!("chunks/{d2}"), &data2).unwrap();
+
+        // 1. Initial publish uses 900 / 1024 bytes under implicit dir `/b/pre`.
+        fs.publish_direct_object(
+            &DirectS3PublishObjectRequest {
+                path: "/b/pre/obj.bin".into(),
+                total_size: 900,
+                chunks: vec![DirectS3ChunkRef {
+                    chunk_index: 0,
+                    chunk_len: 900,
+                    digest: d1.clone(),
+                }],
+                packs: vec![],
+                standalone_digests: vec![d1.clone()],
+                lease_ids: vec![],
+                xattrs: BTreeMap::from([
+                    ("user.s3-content-type".into(), "application/octet-stream".into()),
+                    ("user.s3-checksum-sha256".into(), "abc123==".into()),
+                    ("user.s3-part-sizes".into(), "900".into()),
+                ]),
+                conditions: DirectS3Conditions::default(),
+                mount_id: 0,
+                act_as: None,
+            },
+            &root,
+        )
+        .unwrap();
+
+        // 2. Overwrite at 950 / 1024 bytes must NOT double-charge quota (900 + 950 > 1024).
+        fs.publish_direct_object(
+            &DirectS3PublishObjectRequest {
+                path: "/b/pre/obj.bin".into(),
+                total_size: 950,
+                chunks: vec![DirectS3ChunkRef {
+                    chunk_index: 0,
+                    chunk_len: 950,
+                    digest: d2.clone(),
+                }],
+                packs: vec![],
+                standalone_digests: vec![d2],
+                lease_ids: vec![],
+                xattrs: BTreeMap::from([
+                    ("user.s3-content-type".into(), "application/octet-stream".into()),
+                    ("user.s3-checksum-sha256".into(), "def456==".into()),
+                    ("user.s3-part-sizes".into(), "450,500".into()),
+                ]),
+                conditions: DirectS3Conditions::default(),
+                mount_id: 0,
+                act_as: None,
+            },
+            &root,
+        )
+        .unwrap();
+        assert_eq!(fs.logical_used(), 950);
+
+        // 3. Self-copy with COPY + user.s3-storage-class succeeds without quota double-charge.
+        fs.copy_direct_object(
+            &DirectS3CopyObjectRequest {
+                source_path: "/b/pre/obj.bin".into(),
+                target_path: "/b/pre/obj.bin".into(),
+                metadata_directive: "COPY".into(),
+                xattrs: BTreeMap::from([("user.s3-storage-class".into(), "STANDARD_IA".into())]),
+                source_conditions: DirectS3Conditions::default(),
+                target_conditions: DirectS3Conditions::default(),
+                mount_id: 0,
+                act_as: None,
+            },
+            &root,
+        )
+        .unwrap();
+        let st_sc = fs.resolve_s3_stat("/b/pre/obj.bin", true, &root).unwrap();
+        assert_eq!(
+            st_sc.xattrs.get("user.s3-storage-class").map(String::as_str),
+            Some("STANDARD_IA")
+        );
+
+        // 4. Self-copy with REPLACE preserves user.s3-checksum-* and user.s3-part-sizes!
+        fs.copy_direct_object(
+            &DirectS3CopyObjectRequest {
+                source_path: "/b/pre/obj.bin".into(),
+                target_path: "/b/pre/obj.bin".into(),
+                metadata_directive: "REPLACE".into(),
+                xattrs: BTreeMap::from([("user.s3-content-type".into(), "text/plain".into())]),
+                source_conditions: DirectS3Conditions::default(),
+                target_conditions: DirectS3Conditions::default(),
+                mount_id: 0,
+                act_as: None,
+            },
+            &root,
+        )
+        .unwrap();
+        let st_rep = fs.resolve_s3_stat("/b/pre/obj.bin", true, &root).unwrap();
+        assert_eq!(
+            st_rep.xattrs.get("user.s3-content-type").map(String::as_str),
+            Some("text/plain")
+        );
+        assert_eq!(
+            st_rep.xattrs.get("user.s3-checksum-sha256").map(String::as_str),
+            Some("def456==")
+        );
+        assert_eq!(
+            st_rep.xattrs.get("user.s3-part-sizes").map(String::as_str),
+            Some("450,500")
+        );
+
+        // 5. Deleting bare implicit S3 dir key `/b/pre` returns idempotent (false, ...) instead of EISDIR.
+        let (deleted, ..) = fs.delete_s3_object("/b/pre", false, &root).unwrap();
+        assert!(!deleted);
+        assert!(fs.resolve("/b/pre/obj.bin", &root).is_ok());
+
+        // 6. Staging TTL GC reaps abandoned direct staging handles after TTL expires.
+        let (stage_ino, stage_fh) = fs.stage_begin_direct("/b/pre/abandoned.bin", &root).unwrap();
+        assert!(fs.has_staging_handles());
+        assert_eq!(fs.reap_expired_stages_at(now_ns(), S3_STAGE_TTL_NS), 0);
+        let reaped = fs.reap_expired_stages_at(
+            now_ns().saturating_add(S3_STAGE_TTL_NS).saturating_add(1),
+            S3_STAGE_TTL_NS,
+        );
+        assert_eq!(reaped, 1);
+        assert!(!fs.has_staging_handles());
+        assert!(fs.inode(stage_ino).is_err());
+        assert!(fs.close(stage_fh, &root).is_err());
+    }
+
+    #[test]
+    fn capture_full_checkpoint_defers_live_and_pack_prune_off_lock_and_preserves_concurrent_packs()
+    {
+        for volatile_flags in [false, true] {
+            let dir = TestDir::new(&format!("defer-pack-prune-{volatile_flags}"));
+            let mut limits = Limits::default();
+            if volatile_flags {
+                limits.packed_overwrites = true;
+                limits.volatile_packed_writes = true;
+                limits.volatile_raw_extents = true;
+            }
+            let (mut fs, backend) = test_fs(&dir.0, limits);
+            let root = Identity::root();
+
+            let f_keep = fs.create("/keep", Kind::File, 0o644, &root, None).unwrap();
+            let f_pinned = fs
+                .create("/pinned", Kind::File, 0o644, &root, None)
+                .unwrap();
+            let f_concurrent = fs
+                .create("/concurrent", Kind::File, 0o644, &root, None)
+                .unwrap();
+
+            // 1. Register a live packed chunk for `/keep` and a pinned packed chunk for `/pinned`.
+            let b_keep = vec![0x11u8; 4096];
+            let b_pinned = vec![0x22u8; 4096];
+            let d_keep = digest(&b_keep);
+            let d_pinned = digest(&b_pinned);
+            let mut pack_bytes = Vec::new();
+            pack_bytes.extend_from_slice(&b_keep);
+            pack_bytes.extend_from_slice(&b_pinned);
+            let pack_id = digest(&pack_bytes);
+            backend
+                .put(&format!("group-packs/{pack_id}"), &pack_bytes)
+                .unwrap();
+
+            fs.commit_data_batch(
+                &DirectCommitBatchRequest {
+                    mount_id: 1,
+                    claim_epoch: 0,
+                    lease_id: None,
+                    packs: vec![DirectPackCommit {
+                        pack: pack_id.clone(),
+                        members: vec![
+                            DirectPackMember {
+                                id: d_keep.clone(),
+                                offset: 0,
+                                len: 4096,
+                            },
+                            DirectPackMember {
+                                id: d_pinned.clone(),
+                                offset: 4096,
+                                len: 4096,
+                            },
+                        ],
+                    }],
+                    standalone_digests: vec![],
+                    writes: vec![
+                        DirectWriteCommit {
+                            ino: f_keep.ino,
+                            chunk_index: 0,
+                            chunk_len: 4096,
+                            file_size: 4096,
+                            exact_size: true,
+                            digest: d_keep.clone(),
+                            mtime_mode: DirectMtimeMode::Now,
+                            mtime_ns: 0,
+                        },
+                        DirectWriteCommit {
+                            ino: f_pinned.ino,
+                            chunk_index: 0,
+                            chunk_len: 4096,
+                            file_size: 4096,
+                            exact_size: true,
+                            digest: d_pinned.clone(),
+                            mtime_mode: DirectMtimeMode::Now,
+                            mtime_ns: 0,
+                        },
+                    ],
+                },
+                &root,
+            )
+            .unwrap();
+
+            // Pin a volatile snapshot tree referencing `/pinned`, then unlink `/pinned`.
+            let pinned_tree = Arc::new(fs.tree.clone());
+            fs.pin_volatile_snapshot("ksnap-pin", pinned_tree);
+            fs.unlink("/pinned", false, &root).unwrap();
+
+            // Register a stale orphan pack entry directly in `pack_index` (not in live tree,
+            // not in durable_chunks, not in any pin) — simulates a dead pre-cutoff entry.
+            let b_dead = vec![0x33u8; 4096];
+            let d_dead = digest(&b_dead);
+            let dead_pack_id = digest(b"dead-orphan-pack");
+            fs.chunks
+                .register_direct_pack(&DirectPackCommit {
+                    pack: dead_pack_id,
+                    members: vec![DirectPackMember {
+                        id: d_dead.clone(),
+                        offset: 0,
+                        len: 4096,
+                    }],
+                })
+                .unwrap();
+
+            assert_eq!(fs.chunks.volatile_used().unwrap(), 0);
+            assert!(fs.chunks.has_pack_location(&d_dead).unwrap());
+
+            // 2. `prepare_checkpoint()` MUST defer BOTH `live` derivation AND pack pruning!
+            let mut ckpt = fs.prepare_checkpoint().unwrap().unwrap();
+            {
+                let full = ckpt.full.as_ref().expect("full checkpoint");
+                assert!(
+                    full.live.is_none(),
+                    "live set derivation must be deferred out of fs.lock() when volatile_used == 0"
+                );
+                assert!(
+                    full.deferred_pack_prune.is_some(),
+                    "pack pruning must be deferred off-lock with cutoff_seq"
+                );
+            }
+            assert!(
+                fs.chunks.has_pack_location(&d_dead).unwrap(),
+                "dead pack entry must not be synchronously pruned under fs.lock()"
+            );
+
+            // 3. Concurrently register a new pack AFTER `prepare_checkpoint()` released `fs.lock()`
+            //    and BEFORE `ckpt.persist()` runs the deferred prune!
+            let b_conc = vec![0x44u8; 4096];
+            let d_conc = digest(&b_conc);
+            let conc_pack_id = digest(&b_conc);
+            backend
+                .put(&format!("group-packs/{conc_pack_id}"), &b_conc)
+                .unwrap();
+            fs.commit_data_batch(
+                &DirectCommitBatchRequest {
+                    mount_id: 1,
+                    claim_epoch: 0,
+                    lease_id: None,
+                    packs: vec![DirectPackCommit {
+                        pack: conc_pack_id,
+                        members: vec![DirectPackMember {
+                            id: d_conc.clone(),
+                            offset: 0,
+                            len: 4096,
+                        }],
+                    }],
+                    standalone_digests: vec![],
+                    writes: vec![DirectWriteCommit {
+                        ino: f_concurrent.ino,
+                        chunk_index: 0,
+                        chunk_len: 4096,
+                        file_size: 4096,
+                        exact_size: true,
+                        digest: d_conc.clone(),
+                        mtime_mode: DirectMtimeMode::Now,
+                        mtime_ns: 0,
+                    }],
+                },
+                &root,
+            )
+            .unwrap();
+
+            // 4. Run `persist()` off-lock and finish checkpoint.
+            ckpt.persist().unwrap();
+            fs.finish_checkpoint(ckpt.generation(), true);
+
+            assert!(
+                !fs.chunks.has_pack_location(&d_dead).unwrap(),
+                "stale pre-cutoff dead pack entry must be pruned off-lock during persist_phases"
+            );
+            assert!(
+                fs.chunks.has_pack_location(&d_keep).unwrap(),
+                "live chunk pack location must be preserved"
+            );
+            assert!(
+                fs.chunks.has_pack_location(&d_pinned).unwrap(),
+                "volatile-snapshot-pinned pack location must be preserved"
+            );
+            assert!(
+                fs.chunks.has_pack_location(&d_conc).unwrap(),
+                "post-cutoff concurrently registered pack location must NEVER be evicted"
+            );
+            assert!(fs.durable_chunks.contains(&d_conc));
+        }
+    }
+
+    #[test]
+    fn direct_by_inode_create_node_at_and_create_open_at_ino_parity_and_semantics() {
+        let dir = TestDir::new("wave3-create-at");
+        let (mut fs, _backend) = test_fs(&dir.0, Limits::default());
+        let root = Identity::root();
+        let alice = Identity {
+            uid: 1000,
+            gid: 1000,
+            groups: vec![1000],
+        };
+        let bob = Identity {
+            uid: 2000,
+            gid: 2000,
+            groups: vec![2000],
+        };
+
+        // 1. create_node_at creates dir, file, symlink, fifo, socket, char with owner_override atomically.
+        let gen0 = fs.tree_generation();
+        let d_stat = fs
+            .create_node_at(
+                1,
+                "work",
+                Kind::Dir,
+                0o755,
+                0,
+                None,
+                &root,
+                Some((1000, 1000)),
+            )
+            .unwrap();
+        assert_eq!(fs.tree_generation(), gen0 + 1, "single atomic mutation");
+        assert_eq!((d_stat.uid, d_stat.gid, d_stat.mode), (1000, 1000, 0o755));
+        assert_eq!(fs.inode(d_stat.ino).unwrap().generation, 1);
+
+        let sym = fs
+            .create_node_at(
+                d_stat.ino,
+                "lnk",
+                Kind::Symlink,
+                0o777,
+                0,
+                Some("/target/path"),
+                &root,
+                Some((1001, 2001)),
+            )
+            .unwrap();
+        assert_eq!((sym.uid, sym.gid, sym.size), (1001, 2001, 12));
+        assert_eq!(fs.inode(sym.ino).unwrap().target, "/target/path");
+
+        let fifo = fs
+            .create_node_at(d_stat.ino, "p", Kind::Fifo, 0o640, 0, None, &alice, None)
+            .unwrap();
+        assert_eq!((fifo.kind, fifo.uid, fifo.gid), (Kind::Fifo, 1000, 1000));
+
+        let dev = fs
+            .create_node_at(
+                d_stat.ino,
+                "chr",
+                Kind::Char,
+                0o600,
+                0x0103,
+                None,
+                &root,
+                None,
+            )
+            .unwrap();
+        assert_eq!((dev.kind, dev.rdev), (Kind::Char, 0x0103));
+        assert_eq!(
+            fs.create_node_at(
+                d_stat.ino,
+                "bad-dev",
+                Kind::Char,
+                0o600,
+                u64::from(u32::MAX) + 1,
+                None,
+                &root,
+                None,
+            )
+            .unwrap_err()
+            .code,
+            libc::EOVERFLOW
+        );
+        assert_eq!(
+            fs.create_node_at(d_stat.ino, "bad-rdev", Kind::File, 0o644, 1, None, &root, None)
+                .unwrap_err()
+                .code,
+            libc::EINVAL
+        );
+        assert_eq!(
+            fs.create_node_at(d_stat.ino, "a/b", Kind::File, 0o644, 0, None, &root, None)
+                .unwrap_err()
+                .code,
+            libc::EINVAL
+        );
+        // Non-owner without write permission gets EACCES.
+        assert_eq!(
+            fs.create_node_at(d_stat.ino, "denied", Kind::File, 0o644, 0, None, &bob, None)
+                .unwrap_err()
+                .code,
+            libc::EACCES
+        );
+
+        // 2. SGID + Default ACL inheritance combined with owner_override.
+        let sgid_dir = fs
+            .create_node_at(1, "sgid", Kind::Dir, 0o2775, 0, None, &root, Some((0, 3333)))
+            .unwrap();
+        let default_acl = crate::acl::encode(&Acl {
+            group_permissions: Some(7),
+            owner: 0,
+            group: 3333,
+            mode: 0o770,
+            users: BTreeMap::from([(2000, 5)]),
+            groups: BTreeMap::new(),
+        });
+        fs.set_xattr(
+            sgid_dir.ino,
+            crate::acl::DEFAULT,
+            Some(default_acl),
+            0,
+            &root,
+        )
+        .unwrap();
+        let sub_dir = fs
+            .create_node_at(
+                sgid_dir.ino,
+                "sub",
+                Kind::Dir,
+                0o777,
+                0,
+                None,
+                &root,
+                Some((1005, 9999)),
+            )
+            .unwrap();
+        assert_eq!(sub_dir.uid, 1005);
+        assert_eq!(sub_dir.gid, 3333, "SGID must override requested gid");
+        assert_ne!(sub_dir.mode & 0o2000, 0, "SGID bit propagates to child dir");
+        assert!(fs.inode(sub_dir.ino).unwrap().xattrs.contains_key(crate::acl::ACCESS));
+        assert!(fs.inode(sub_dir.ino).unwrap().xattrs.contains_key(crate::acl::DEFAULT));
+        assert_eq!(fs.inode(sub_dir.ino).unwrap().acl.owner, 1005);
+        assert_eq!(fs.inode(sub_dir.ino).unwrap().acl.group, 3333);
+
+        // 3. create_open_at_ino: fresh create with owner_override, O_EXCL, O_TRUNC, O_APPEND, 0o444 POSIX create-open.
+        let (f_stat, fh1, created1) = fs
+            .create_open_at_ino(
+                sgid_dir.ino,
+                "data.bin",
+                0o666,
+                (libc::O_CREAT | libc::O_RDWR) as u32,
+                &root,
+                Some((1000, 9999)),
+            )
+            .unwrap();
+        assert!(created1);
+        assert_eq!((f_stat.uid, f_stat.gid), (1000, 3333));
+        assert!(fs.inode(f_stat.ino).unwrap().xattrs.contains_key(crate::acl::ACCESS));
+        fs.write(f_stat.ino, 0, b"hello", &root, Some(fh1)).unwrap();
+        fs.close(fh1, &root).unwrap();
+
+        // O_CREAT | O_EXCL must fail with EEXIST on existing entry.
+        assert_eq!(
+            fs.create_open_at_ino(
+                sgid_dir.ino,
+                "data.bin",
+                0o644,
+                (libc::O_CREAT | libc::O_EXCL | libc::O_RDWR) as u32,
+                &root,
+                None,
+            )
+            .unwrap_err()
+            .code,
+            libc::EEXIST
+        );
+
+        // Re-open existing without O_TRUNC keeps data; O_APPEND appends to EOF.
+        let (f_stat2, fh2, created2) = fs
+            .create_open_at_ino(
+                sgid_dir.ino,
+                "data.bin",
+                0o644,
+                (libc::O_CREAT | libc::O_WRONLY | libc::O_APPEND) as u32,
+                &root,
+                None,
+            )
+            .unwrap();
+        assert!(!created2);
+        assert_eq!(f_stat2.ino, f_stat.ino);
+        assert_eq!(f_stat2.size, 5);
+        fs.write(f_stat2.ino, 0, b"-world", &root, Some(fh2)).unwrap();
+        fs.close(fh2, &root).unwrap();
+        assert_eq!(
+            fs.read(f_stat.ino, 0, 64, &root, false).unwrap(),
+            b"hello-world"
+        );
+
+        // O_RDONLY | O_TRUNC must NOT truncate.
+        let (f_stat_ro, fh_ro, created_ro) = fs
+            .create_open_at_ino(
+                sgid_dir.ino,
+                "data.bin",
+                0o644,
+                (libc::O_CREAT | libc::O_RDONLY | libc::O_TRUNC) as u32,
+                &root,
+                None,
+            )
+            .unwrap();
+        assert!(!created_ro);
+        assert_eq!(f_stat_ro.size, 11);
+        fs.close(fh_ro, &root).unwrap();
+
+        // O_RDWR | O_TRUNC MUST truncate to 0.
+        let (f_stat_tr, fh_tr, created_tr) = fs
+            .create_open_at_ino(
+                sgid_dir.ino,
+                "data.bin",
+                0o644,
+                (libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC) as u32,
+                &root,
+                None,
+            )
+            .unwrap();
+        assert!(!created_tr);
+        assert_eq!(f_stat_tr.size, 0);
+        fs.close(fh_tr, &root).unwrap();
+
+        // Opening an existing directory returns EISDIR.
+        assert_eq!(
+            fs.create_open_at_ino(
+                sgid_dir.ino,
+                "sub",
+                0o644,
+                (libc::O_CREAT | libc::O_RDWR) as u32,
+                &root,
+                None,
+            )
+            .unwrap_err()
+            .code,
+            libc::EISDIR
+        );
+
+        // Non-root creating mode 0o444 file with O_CREAT|O_RDWR succeeds & can write through fh.
+        let (ro_new, ro_fh, created_ro_new) = fs
+            .create_open_at_ino(
+                d_stat.ino,
+                "ro-created",
+                0o444,
+                (libc::O_CREAT | libc::O_RDWR) as u32,
+                &alice,
+                Some((0, 0)), // non-root owner_override must NOT escalate to root
+            )
+            .unwrap();
+        assert!(created_ro_new);
+        assert_eq!((ro_new.uid, ro_new.gid, ro_new.mode), (1000, 1000, 0o444));
+        fs.write(ro_new.ino, 0, b"ok", &alice, Some(ro_fh)).unwrap();
+        fs.close(ro_fh, &alice).unwrap();
+
+        // Opening existing file inside a 0o555 read-only dir with O_CREAT|O_RDONLY succeeds.
+        fs.setattr(d_stat.ino, Some(0o555), None, None, None, None, &root)
+            .unwrap();
+        let (opened_ro, fh_in_ro_dir, created_in_ro_dir) = fs
+            .create_open_at_ino(
+                d_stat.ino,
+                "ro-created",
+                0o644,
+                (libc::O_CREAT | libc::O_RDONLY) as u32,
+                &alice,
+                None,
+            )
+            .unwrap();
+        assert!(!created_in_ro_dir);
+        assert_eq!(opened_ro.ino, ro_new.ino);
+        fs.close(fh_in_ro_dir, &alice).unwrap();
+        // Creating a brand-new file inside 0o555 dir fails with EACCES.
+        assert_eq!(
+            fs.create_open_at_ino(
+                d_stat.ino,
+                "new-in-ro-dir",
+                0o644,
+                (libc::O_CREAT | libc::O_RDWR) as u32,
+                &alice,
+                None,
+            )
+            .unwrap_err()
+            .code,
+            libc::EACCES
+        );
+    }
+
+    #[test]
+    fn direct_by_inode_unlink_rename_link_parity_sticky_cycles_and_exchange() {
+        let dir = TestDir::new("wave3-mut-at");
+        let (mut fs, _backend) = test_fs(&dir.0, Limits::default());
+        let root = Identity::root();
+        let alice = Identity {
+            uid: 1000,
+            gid: 1000,
+            groups: vec![1000],
+        };
+        let bob = Identity {
+            uid: 2000,
+            gid: 2000,
+            groups: vec![2000],
+        };
+
+        // Sticky directory /tmp (mode 0o1777).
+        let tmp = fs
+            .create_node_at(1, "tmp", Kind::Dir, 0o1777, 0, None, &root, None)
+            .unwrap();
+        let a_file = fs
+            .create_node_at(tmp.ino, "a", Kind::File, 0o644, 0, None, &alice, None)
+            .unwrap();
+        let b_file = fs
+            .create_node_at(tmp.ino, "b", Kind::File, 0o644, 0, None, &bob, None)
+            .unwrap();
+
+        // Bob cannot unlink or rename Alice's file in sticky dir.
+        assert_eq!(
+            fs.unlink_at(tmp.ino, "a", false, &bob).unwrap_err().code,
+            libc::EPERM
+        );
+        assert_eq!(
+            fs.rename_at(tmp.ino, "a", tmp.ino, "a2", 0, &bob)
+                .unwrap_err()
+                .code,
+            libc::EPERM
+        );
+        // Bob cannot rename-over Alice's file in sticky dir.
+        assert_eq!(
+            fs.rename_at(tmp.ino, "b", tmp.ino, "a", 0, &bob)
+                .unwrap_err()
+                .code,
+            libc::EPERM
+        );
+
+        // Hardlink via link_at.
+        let linked = fs.link_at(a_file.ino, tmp.ino, "a_link", &alice).unwrap();
+        assert_eq!(linked.ino, a_file.ino);
+        assert_eq!(linked.nlink, 2);
+        assert_eq!(
+            fs.link_at(tmp.ino, 1, "tmp_link", &root).unwrap_err().code,
+            libc::EPERM
+        );
+        assert_eq!(
+            fs.link_at(a_file.ino, tmp.ino, "a_link", &alice)
+                .unwrap_err()
+                .code,
+            libc::EEXIST
+        );
+
+        // Unlink original link keeps inode alive with nlink == 1.
+        fs.unlink_at(tmp.ino, "a", false, &alice).unwrap();
+        assert_eq!(fs.stat(a_file.ino).unwrap().nlink, 1);
+
+        // RENAME_NOREPLACE fails with EEXIST when target exists.
+        assert_eq!(
+            fs.rename_at(tmp.ino, "a_link", tmp.ino, "b", 1, &root)
+                .unwrap_err()
+                .code,
+            libc::EEXIST
+        );
+
+        // RENAME_EXCHANGE swaps a_link and b atomically.
+        fs.rename_at(tmp.ino, "a_link", tmp.ino, "b", 2, &root)
+            .unwrap();
+        assert_eq!(fs.lookup_child(tmp.ino, "a_link", &root).unwrap().ino, b_file.ino);
+        assert_eq!(fs.lookup_child(tmp.ino, "b", &root).unwrap().ino, a_file.ino);
+        assert_eq!(fs.inode(a_file.ino).unwrap().name, "b");
+        assert_eq!(fs.inode(b_file.ino).unwrap().name, "a_link");
+
+        // RENAME_WHITEOUT leaves a Char 0:0 whiteout at old_name.
+        fs.rename_at(tmp.ino, "b", tmp.ino, "b_moved", 4, &root)
+            .unwrap();
+        let wh = fs.lookup_child(tmp.ino, "b", &root).unwrap();
+        assert_eq!((wh.kind, wh.rdev), (Kind::Char, 0));
+        assert_eq!(
+            fs.lookup_child(tmp.ino, "b_moved", &root).unwrap().ino,
+            a_file.ino
+        );
+
+        // Directory cycle check on rename_at and RENAME_EXCHANGE, plus rmdir non-empty / empty.
+        let d1 = fs
+            .create_node_at(1, "d1", Kind::Dir, 0o755, 0, None, &root, None)
+            .unwrap();
+        let d2 = fs
+            .create_node_at(d1.ino, "d2", Kind::Dir, 0o755, 0, None, &root, None)
+            .unwrap();
+        assert_eq!(
+            fs.rename_at(1, "d1", d2.ino, "loop", 0, &root)
+                .unwrap_err()
+                .code,
+            libc::EINVAL
+        );
+        assert_eq!(
+            fs.unlink_at(1, "d1", true, &root).unwrap_err().code,
+            libc::ENOTEMPTY
+        );
+        assert_eq!(
+            fs.unlink_at(d1.ino, "d2", false, &root).unwrap_err().code,
+            libc::EISDIR
+        );
+        fs.unlink_at(d1.ino, "d2", true, &root).unwrap();
+        // Operations inside unlinked (detached) directory fail with ENOENT/ESTALE.
+        assert!(fs
+            .create_node_at(d2.ino, "ghost", Kind::File, 0o644, 0, None, &root, None)
+            .is_err());
+        fs.unlink_at(1, "d1", true, &root).unwrap();
+        assert!(fs.inode(d1.ino).is_err());
+    }
+
+    #[test]
+    fn direct_by_inode_ops_survive_v1_and_v2_segmented_checkpoint_recovery() {
+        for segmented in [false, true] {
+            let dir = TestDir::new(&format!("wave3-recover-seg-{segmented}"));
+            let mut limits = Limits::default();
+            limits.checkpoint_segmented = segmented;
+            limits.checkpoint_segment_inodes = 16;
+            let (mut fs, backend) = test_fs(&dir.0, limits.clone());
+            let root = Identity::root();
+
+            let d_a = fs
+                .create_node_at(1, "a", Kind::Dir, 0o755, 0, None, &root, Some((1000, 1000)))
+                .unwrap();
+            let d_b = fs
+                .create_node_at(1, "b", Kind::Dir, 0o755, 0, None, &root, None)
+                .unwrap();
+            let (f1, fh1, created) = fs
+                .create_open_at_ino(
+                    d_a.ino,
+                    "f1",
+                    0o640,
+                    (libc::O_CREAT | libc::O_RDWR) as u32,
+                    &root,
+                    Some((1001, 2002)),
+                )
+                .unwrap();
+            assert!(created);
+            fs.write(f1.ino, 0, b"wave3-payload", &root, Some(fh1))
+                .unwrap();
+            fs.close(fh1, &root).unwrap();
+            fs.link_at(f1.ino, d_b.ino, "f1_hard", &root).unwrap();
+            let f2 = fs
+                .create_node_at(d_a.ino, "f2", Kind::File, 0o644, 0, None, &root, None)
+                .unwrap();
+            fs.rename_at(d_a.ino, "f2", d_b.ino, "f2_moved", 4, &root)
+                .unwrap();
+            let f_tmp = fs
+                .create_node_at(d_a.ino, "gone", Kind::File, 0o644, 0, None, &root, None)
+                .unwrap();
+            fs.unlink_at(d_a.ino, "gone", false, &root).unwrap();
+
+            // Persist initial checkpoint, then apply a second batch of direct-by-inode ops
+            // to exercise incremental D11-A range stamps on v2 segmented publish.
+            let mut ckpt1 = fs.prepare_checkpoint().unwrap().unwrap();
+            ckpt1.persist().unwrap();
+            fs.finish_checkpoint(ckpt1.generation(), true);
+
+            fs.rename_at(d_b.ino, "f2_moved", d_a.ino, "f2_back", 0, &root)
+                .unwrap();
+            let sym = fs
+                .create_node_at(
+                    d_b.ino,
+                    "sym",
+                    Kind::Symlink,
+                    0o777,
+                    0,
+                    Some("../a/f1"),
+                    &root,
+                    Some((1002, 1002)),
+                )
+                .unwrap();
+
+            let mut ckpt2 = fs.prepare_checkpoint().unwrap().unwrap();
+            ckpt2.persist().unwrap();
+            fs.finish_checkpoint(ckpt2.generation(), true);
+
+            // Recover into a fresh Fs instance backed by the same object store.
+            let chunks2 = Arc::new(
+                Chunks::new(
+                    dir.0.join("cache-recover"),
+                    backend,
+                    limits.hot_bytes,
+                    limits.disk_bytes,
+                )
+                .unwrap(),
+            );
+            let mut recovered = Fs::new(chunks2, limits).unwrap();
+            assert!(recovered.recover().unwrap());
+
+            let rf1 = recovered.resolve("/a/f1", &root).unwrap();
+            assert_eq!(rf1, f1.ino);
+            assert_eq!(recovered.resolve("/b/f1_hard", &root).unwrap(), f1.ino);
+            let st1 = recovered.stat(rf1).unwrap();
+            assert_eq!((st1.uid, st1.gid, st1.mode, st1.nlink), (1001, 2002, 0o640, 2));
+            assert_eq!(
+                recovered.read(rf1, 0, 64, &root, false).unwrap(),
+                b"wave3-payload"
+            );
+            assert_eq!(recovered.resolve("/a/f2_back", &root).unwrap(), f2.ino);
+            assert_eq!(recovered.lookup_child(d_a.ino, "f2", &root).unwrap().kind, Kind::Char);
+            assert!(recovered.inode(f_tmp.ino).is_err());
+            let rsym = recovered.resolve("/b/sym", &root).unwrap();
+            assert_eq!(rsym, sym.ino);
+            assert_eq!(recovered.inode(rsym).unwrap().target, "../a/f1");
+            assert_eq!(recovered.stat(rsym).unwrap().uid, 1002);
+        }
+    }
+
+    #[test]
+    fn list_cookie_page_with_meta_empty_dir_fast_path_and_xattr_hint() {
+        let dir = TestDir::new("wave3-cookie-meta");
+        let (mut fs, backend) = test_fs(&dir.0, Limits::default());
+        let root = Identity::root();
+        let other = Identity {
+            uid: 1000,
+            gid: 1000,
+            groups: vec![1000],
+        };
+
+        // 1. Empty dir: returns Ok(Some([])) under &self, no dir_cookies allocated, no generation bump!
+        let empty_dir = fs
+            .create_node_at(1, "empty", Kind::Dir, 0o700, 0, None, &root, None)
+            .unwrap();
+        let gen_before = fs.tree_generation();
+        let page = fs
+            .list_cookie_page_with_meta(empty_dir.ino, 0, 64, &root)
+            .unwrap();
+        assert_eq!(page, Some(Vec::new()));
+        assert!(fs.inode(empty_dir.ino).unwrap().dir_cookies.is_none());
+        assert_eq!(
+            fs.tree_generation(),
+            gen_before,
+            "empty dir fast path must not mutate or dirty tree"
+        );
+        // Permission denied for non-owner on 0o700 dir.
+        assert_eq!(
+            fs.list_cookie_page_with_meta(empty_dir.ino, 0, 64, &other)
+                .unwrap_err()
+                .code,
+            libc::EACCES
+        );
+
+        // 2. xattr_hint_for_ino: 0 missing, 1 empty, 2 non-empty.
+        assert_eq!(fs.xattr_hint_for_ino(999_999), 0);
+        let f_plain = fs
+            .create_node_at(empty_dir.ino, "plain", Kind::File, 0o644, 0, None, &root, None)
+            .unwrap();
+        let f_xattr = fs
+            .create_node_at(empty_dir.ino, "tagged", Kind::File, 0o644, 0, None, &root, None)
+            .unwrap();
+        assert_eq!(fs.xattr_hint_for_ino(f_plain.ino), 1);
+        assert_eq!(fs.xattr_hint_for_ino(f_xattr.ino), 1);
+        fs.set_xattr(f_xattr.ino, "user.k", Some(b"v".to_vec()), 0, &root)
+            .unwrap();
+        assert_eq!(fs.xattr_hint_for_ino(f_xattr.ino), 2);
+        // Non-dir returns ENOTDIR.
+        assert_eq!(
+            fs.list_cookie_page_with_meta(f_plain.ino, 0, 64, &root)
+                .unwrap_err()
+                .code,
+            libc::ENOTDIR
+        );
+
+        // 3. Wave 4 single-page fast path: non-empty dir without dir_cookies
+        //    serves `cookie == 0 && children.len() < max_entries` directly under `&self`
+        //    without allocating `dir_cookies` or bumping `tree_generation`, while
+        //    multi-page (`max_entries <= children.len()`) and `cookie > 0` return `Ok(None)`.
+        let gen_before_single = fs.tree_generation();
+        let single_page = fs
+            .list_cookie_page_with_meta(empty_dir.ino, 0, 64, &root)
+            .unwrap()
+            .expect("single-page unindexed dir must serve directly under &self");
+        assert_eq!(single_page.len(), 2);
+        assert_eq!(single_page[0].0, "plain");
+        assert_eq!(single_page[0].3, 1);
+        assert_eq!(single_page[0].4, 1);
+        assert_eq!(single_page[1].0, "tagged");
+        assert_eq!(single_page[1].3, 2);
+        assert_eq!(single_page[1].4, 2);
+        assert!(fs.inode(empty_dir.ino).unwrap().dir_cookies.is_none());
+        assert_eq!(fs.tree_generation(), gen_before_single);
+        assert!(
+            fs.list_cookie_page_with_meta(empty_dir.ino, 0, 2, &root)
+                .unwrap()
+                .is_none(),
+            "multi-page unindexed dir (children.len() >= max_entries) must return Ok(None)"
+        );
+        assert!(
+            fs.list_cookie_page_with_meta(empty_dir.ino, 1, 64, &root)
+                .unwrap()
+                .is_none(),
+            "cookie > 0 on unindexed dir must return Ok(None)"
+        );
+        fs.ensure_cookie_index(empty_dir.ino).unwrap();
+
+        let p1 = fs
+            .list_cookie_page_with_meta(empty_dir.ino, 0, 1, &root)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p1.len(), 1);
+        let p2 = fs
+            .list_cookie_page_with_meta(empty_dir.ino, p1[0].4, 10, &root)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p2.len(), 1);
+        let all: Vec<_> = p1.into_iter().chain(p2).collect();
+        assert_eq!(all.len(), 2);
+        for (name, st, gen, hint, cookie) in &all {
+            assert!(*cookie > 0);
+            assert_eq!(*gen, fs.inode(st.ino).unwrap().generation);
+            if name == "plain" {
+                assert_eq!(*hint, 1);
+            } else if name == "tagged" {
+                assert_eq!(*hint, 2);
+            } else {
+                panic!("unexpected entry {name}");
+            }
+        }
+
+        // 4. After checkpoint restore, dir_cookies is Some with ordered == false -> must return Ok(None) until rebuilt!
+        let mut ckpt = fs.prepare_checkpoint().unwrap().unwrap();
+        ckpt.persist().unwrap();
+        fs.finish_checkpoint(ckpt.generation(), true);
+        let chunks2 = Arc::new(
+            Chunks::new(
+                dir.0.join("cache-recover"),
+                backend,
+                Limits::default().hot_bytes,
+                Limits::default().disk_bytes,
+            )
+            .unwrap(),
+        );
+        let mut recovered = Fs::new(chunks2, Limits::default()).unwrap();
+        assert!(recovered.recover().unwrap());
+        assert!(recovered
+            .list_cookie_page_with_meta(empty_dir.ino, 0, 64, &root)
+            .unwrap()
+            .is_none());
+        let gen_before_rebuild = recovered.tree_generation();
+        recovered.ensure_cookie_index(empty_dir.ino).unwrap();
+        assert_eq!(
+            recovered.tree_generation(),
+            gen_before_rebuild,
+            "rebuilding derived by_cookie after restart must not dirty tree_generation"
+        );
+        let after_recover = recovered
+            .list_cookie_page_with_meta(empty_dir.ino, 0, 64, &root)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_recover.len(), 2);
+        // Removing xattr flips hint back to 1.
+        recovered
+            .set_xattr(f_xattr.ino, "user.k", None, 0, &root)
+            .unwrap();
+        assert_eq!(recovered.xattr_hint_for_ino(f_xattr.ino), 1);
+    }
+
+    #[test]
+    fn off_lock_live_data_snapshot_matches_live_backend_data_keys_across_pages_and_pins() {
+        let dir = TestDir::new("wave3-offlock-gc");
+        let mut limits = Limits::default();
+        limits.max_inodes = 64_000;
+        let (mut fs, backend) = test_fs(&dir.0, limits);
+        let root = Identity::root();
+
+        // Populate files across 6 distinct COW 4096-inode pages so parallel page sharding runs.
+        let mut live_files = Vec::new();
+        for page in 0..6u64 {
+            let ino = (page * 4096) + 10;
+            fs.tree.next_ino = fs.tree.next_ino.max(ino);
+            let f = fs
+                .create_node_at(
+                    1,
+                    &format!("p{page}.bin"),
+                    Kind::File,
+                    0o644,
+                    0,
+                    None,
+                    &root,
+                    None,
+                )
+                .unwrap();
+            let payload = vec![(page as u8).wrapping_add(1); 4096];
+            fs.write(f.ino, 0, &payload, &root, None).unwrap();
+            live_files.push(f.ino);
+        }
+        assert!(fs.tree.inodes.page_count() >= 6);
+
+        // Take a durable snapshot, then overwrite p0 and unlink p1 so snapshot pins distinct chunks.
+        fs.snapshot("/", "snap1", &root).unwrap();
+        fs.write(live_files[0], 0, &vec![0xAAu8; 4096], &root, None)
+            .unwrap();
+        fs.unlink_at(1, "p1.bin", false, &root).unwrap();
+
+        // Register a Direct-BOS packed chunk on p2 so group-packs/<pack> is also covered.
+        let pack_payload = vec![0x55u8; 4096];
+        let pack_digest = digest(&pack_payload);
+        let pack_id = digest(b"offlock-gc-pack");
+        backend
+            .put(&format!("group-packs/{pack_id}"), &pack_payload)
+            .unwrap();
+        fs.commit_data_batch(
+            &DirectCommitBatchRequest {
+                mount_id: 1,
+                claim_epoch: 0,
+                lease_id: None,
+                packs: vec![DirectPackCommit {
+                    pack: pack_id.clone(),
+                    members: vec![DirectPackMember {
+                        id: pack_digest.clone(),
+                        offset: 0,
+                        len: 4096,
+                    }],
+                }],
+                standalone_digests: vec![],
+                writes: vec![DirectWriteCommit {
+                    ino: live_files[2],
+                    chunk_index: 0,
+                    chunk_len: 4096,
+                    file_size: 4096,
+                    exact_size: true,
+                    digest: pack_digest.clone(),
+                    mtime_mode: DirectMtimeMode::Now,
+                    mtime_ns: 0,
+                }],
+            },
+            &root,
+        )
+        .unwrap();
+
+        // Pin a volatile snapshot tree and a read lease + pin_read view.
+        let vol_tree = Arc::new(fs.tree.clone());
+        fs.pin_volatile_snapshot("vsnap", vol_tree);
+        let (pin_fh, _view) = fs.pin_read(live_files[3], &root).unwrap();
+        let lease = fs.prepare_read(live_files[4], 0, 4096, &root, None).unwrap();
+
+        // Stage a deferred checkpoint (`pending_frozen` populated, `pending_live` unset).
+        let ckpt = fs.prepare_checkpoint().unwrap().unwrap();
+        // Mutate live tree after checkpoint capture so frozen & live differ!
+        fs.write(live_files[5], 0, &vec![0xEEu8; 4096], &root, None)
+            .unwrap();
+
+        // Snapshot inputs under `&self`, then compare off-lock derivation against `live_backend_data_keys()`.
+        let snap = fs.snapshot_live_data_inputs();
+        assert_eq!(snap.tree_generation, fs.tree_generation());
+        let off_lock_keys = derive_live_backend_data_keys_off_lock(&snap);
+        let on_lock_keys = fs.live_backend_data_keys().unwrap();
+        assert_eq!(off_lock_keys, on_lock_keys);
+        assert!(off_lock_keys.contains(&format!("group-packs/{pack_id}")));
+        assert!(off_lock_keys.contains(&format!("chunks/{pack_digest}")));
+
+        // Mutating Fs AFTER taking `snap` bumps `tree_generation()` and does NOT mutate `snap`.
+        let gen_at_snap = snap.tree_generation;
+        fs.unlink_at(1, "p5.bin", false, &root).unwrap();
+        assert_ne!(fs.tree_generation(), gen_at_snap);
+        assert_eq!(derive_live_backend_data_keys_off_lock(&snap), on_lock_keys);
+
+        // Extra staged_chunks on `snap` are included in off-lock keys.
+        let mut snap_with_staged = snap;
+        let extra = digest(b"extra-staged-chunk");
+        snap_with_staged.staged_chunks.push(extra.clone());
+        let with_staged = derive_live_backend_data_keys_off_lock(&snap_with_staged);
+        assert!(with_staged.contains(&format!("chunks/{extra}")));
+
+        drop(lease);
+        fs.close(pin_fh, &root).unwrap();
+        fs.finish_checkpoint(ckpt.generation(), false);
+    }
+
+    #[test]
+    fn gc_local_from_snapshot_and_has_local_or_volatile_data_fast_path() {
+        let dir = TestDir::new("wave3-gc-local-snap");
+        let (mut fs, _backend) = test_fs(&dir.0, Limits::default());
+        let root = Identity::root();
+        fs.set_metadata_only(true);
+        assert!(fs.chunks.is_metadata_only());
+        assert!(
+            !fs.chunks.has_local_or_volatile_data(),
+            "fresh metadata_only Chunks has no local or volatile data"
+        );
+
+        let snap_empty = fs.snapshot_live_data_inputs();
+        assert_eq!(
+            gc_local_from_snapshot(&fs.chunks, &snap_empty).unwrap(),
+            0
+        );
+
+        // Write two local chunks, then unlink one so it becomes an orphan.
+        let f_keep = fs
+            .create_node_at(1, "keep", Kind::File, 0o644, 0, None, &root, None)
+            .unwrap();
+        let f_drop = fs
+            .create_node_at(1, "drop", Kind::File, 0o644, 0, None, &root, None)
+            .unwrap();
+        let keep_bytes = vec![0x11u8; 8192];
+        let drop_bytes = vec![0x22u8; 16_384];
+        fs.write(f_keep.ino, 0, &keep_bytes, &root, None).unwrap();
+        fs.write(f_drop.ino, 0, &drop_bytes, &root, None).unwrap();
+        assert!(fs.chunks.has_local_or_volatile_data());
+
+        let drop_digest = digest(&drop_bytes);
+        fs.unlink_at(1, "drop", false, &root).unwrap();
+
+        // Pinning via `staged_chunks` preserves the orphan during gc_local_from_snapshot.
+        let mut snap_pinned = fs.snapshot_live_data_inputs();
+        snap_pinned.staged_chunks.push(drop_digest.clone());
+        assert_eq!(
+            gc_local_from_snapshot(&fs.chunks, &snap_pinned).unwrap(),
+            0
+        );
+
+        // Without the staged pin, gc_local_from_snapshot reclaims the exact 16 KiB orphan off-lock.
+        let snap_gc = fs.snapshot_live_data_inputs();
+        let reclaimed = gc_local_from_snapshot(&fs.chunks, &snap_gc).unwrap();
+        assert_eq!(reclaimed, 16_384);
+        assert_eq!(
+            fs.read(f_keep.ino, 0, 16_384, &root, false).unwrap(),
+            keep_bytes
+        );
+
+        // Unlink the remaining file and GC again -> disk_used drops to 0 and has_local_or_volatile_data() becomes false.
+        fs.unlink_at(1, "keep", false, &root).unwrap();
+        let snap_final = fs.snapshot_live_data_inputs();
+        assert_eq!(
+            gc_local_from_snapshot(&fs.chunks, &snap_final).unwrap(),
+            8192
+        );
+        assert_eq!(fs.chunks.disk_used(), 0);
+        assert!(!fs.chunks.has_local_or_volatile_data());
+    }
+
+    #[test]
+    fn wave4_prepare_checkpoint_offloads_breadcrumb_staging_and_recovers() {
+        struct S3NamedBackend(FileBackend);
+        impl crate::storage::Backend for S3NamedBackend {
+            fn get(&self, key: &str, max: usize) -> Result<Vec<u8>> {
+                self.0.get(key, max)
+            }
+            fn get_range(&self, key: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+                self.0.get_range(key, offset, len)
+            }
+            fn put(&self, key: &str, value: &[u8]) -> Result<()> {
+                self.0.put(key, value)
+            }
+            fn name(&self) -> &str {
+                "s3"
+            }
+            fn exists(&self, key: &str) -> Result<bool> {
+                self.0.exists(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+                self.0.list_prefix(prefix)
+            }
+        }
+
+        let dir = TestDir::new("wave4-breadcrumb-offlock");
+        let cache_dir = dir.0.join("cache");
+        let backend: Arc<dyn crate::storage::Backend> =
+            Arc::new(S3NamedBackend(FileBackend::new(dir.0.join("backend")).unwrap()));
+        let limits = Limits::default();
+        let chunks = Arc::new(
+            Chunks::new(
+                cache_dir.clone(),
+                Arc::clone(&backend),
+                limits.hot_bytes,
+                limits.disk_bytes,
+            )
+            .unwrap(),
+        );
+        let mut fs = Fs::new(Arc::clone(&chunks), limits.clone()).unwrap();
+        let root = Identity::root();
+        let f = fs
+            .create_node_at(1, "hello.txt", Kind::File, 0o644, 0, None, &root, None)
+            .unwrap();
+        fs.write(f.ino, 0, b"breadcrumb-recovery-payload", &root, None)
+            .unwrap();
+
+        // 1. `prepare_checkpoint()` returns the breadcrumb in `PreparedCheckpoint`
+        //    WITHOUT calling `stage_metadata_blob()` under `fs.lock()`.
+        let mut task = fs.prepare_checkpoint().unwrap().unwrap();
+        let (inc_digest, inc_bytes) = task
+            .incremental_breadcrumb()
+            .expect("prepare_checkpoint must capture incremental breadcrumb");
+        let inc_digest = inc_digest.to_owned();
+        let inc_bytes = inc_bytes.to_vec();
+        assert_eq!(inc_digest, digest(&inc_bytes));
+        let parsed: serde_json::Value = serde_json::from_slice(&inc_bytes).unwrap();
+        assert_eq!(parsed["generation"].as_u64(), Some(task.generation()));
+        assert_eq!(parsed["durable_generation"].as_u64(), Some(0));
+        let staged_path = cache_dir.join("metadata").join(&inc_digest);
+        assert!(
+            !staged_path.exists(),
+            "prepare_checkpoint must NOT stage breadcrumb synchronously under fs.lock()"
+        );
+
+        // 2. `encode_timed()` runs off-lock and stages the breadcrumb BEFORE
+        //    manifest publication, then `publish()` + `finish_checkpoint_defer_drop`
+        //    produces a 100% recoverable checkpoint.
+        let mut timings = CheckpointTimings::default();
+        let pending = task.encode_timed(&mut timings).unwrap().unwrap();
+        assert!(
+            task.incremental_breadcrumb().is_none(),
+            "encode_timed must consume the incremental breadcrumb"
+        );
+        assert_eq!(
+            std::fs::read(&staged_path).unwrap(),
+            inc_bytes,
+            "encode_timed must stage the exact incremental breadcrumb on local disk"
+        );
+        task.publish(pending, &mut timings).unwrap();
+        let _deferred = fs.finish_checkpoint_defer_drop(task.generation(), true);
+        drop(_deferred);
+
+        let chunks2 = Arc::new(
+            Chunks::new(
+                dir.0.join("cache-recover"),
+                backend,
+                limits.hot_bytes,
+                limits.disk_bytes,
+            )
+            .unwrap(),
+        );
+        let mut recovered = Fs::new(chunks2, limits).unwrap();
+        assert!(recovered.recover().unwrap());
+        let r_ino = recovered.resolve("/hello.txt", &root).unwrap();
+        assert_eq!(
+            recovered.read(r_ino, 0, 64, &root, false).unwrap(),
+            b"breadcrumb-recovery-payload"
+        );
+    }
+
+    #[test]
+    fn wave4_finish_checkpoint_defer_drop_holds_published_segments_and_pending_frozen() {
+        let dir = TestDir::new("wave4-defer-drop");
+        let mut limits = Limits::default();
+        limits.checkpoint_segmented = true;
+        limits.checkpoint_segment_inodes = 16;
+        let (mut fs, _backend) = test_fs(&dir.0, limits);
+        let root = Identity::root();
+
+        // Checkpoint 1 establishes `published_segments`.
+        for i in 0..32 {
+            let f = fs
+                .create_node_at(1, &format!("a{i:03}"), Kind::File, 0o644, 0, None, &root, None)
+                .unwrap();
+            fs.write(f.ino, 0, format!("v1-{i}").as_bytes(), &root, None)
+                .unwrap();
+        }
+        let mut ckpt1 = fs.prepare_checkpoint().unwrap().unwrap();
+        ckpt1.persist().unwrap();
+        let d1 = fs.finish_checkpoint_defer_drop(ckpt1.generation(), true);
+        drop(d1);
+        drop(ckpt1);
+
+        let old_seg_weak = Arc::downgrade(
+            fs.published_segments
+                .as_ref()
+                .expect("segmented publish must install published_segments"),
+        );
+
+        // Checkpoint 2 replaces `published_segments` and drops `pending_frozen`.
+        let f2 = fs
+            .create_node_at(1, "b001", Kind::File, 0o644, 0, None, &root, None)
+            .unwrap();
+        fs.write(f2.ino, 0, b"v2-payload", &root, None).unwrap();
+        let mut ckpt2 = fs.prepare_checkpoint().unwrap().unwrap();
+        let frozen_weak = Arc::downgrade(
+            fs.pending_frozen
+                .as_ref()
+                .expect("deferred full checkpoint must populate pending_frozen"),
+        );
+        let mut timings = CheckpointTimings::default();
+        let pending2 = ckpt2.encode_timed(&mut timings).unwrap().unwrap();
+        ckpt2.publish(pending2, &mut timings).unwrap();
+        let gen2 = ckpt2.generation();
+        // Drop `ckpt2` before finishing so `fs.pending_frozen` and
+        // `fs.published_segments` hold the sole remaining `Arc` references.
+        drop(ckpt2);
+        assert_eq!(old_seg_weak.strong_count(), 1);
+        assert_eq!(frozen_weak.strong_count(), 1);
+
+        let deferred = fs
+            .finish_checkpoint_defer_drop(gen2, true)
+            .expect("finish_checkpoint_defer_drop must return deferred drops");
+        assert!(
+            old_seg_weak.strong_count() >= 1,
+            "replaced published_segments must stay alive inside deferred_drop until dropped off-lock"
+        );
+        assert!(
+            frozen_weak.strong_count() >= 1,
+            "pending_frozen must stay alive inside deferred_drop until dropped off-lock"
+        );
+        drop(deferred);
+        assert_eq!(
+            old_seg_weak.strong_count(),
+            0,
+            "old published_segments must drop once deferred_drop is dropped"
+        );
+        assert_eq!(
+            frozen_weak.strong_count(),
+            0,
+            "pending_frozen must drop once deferred_drop is dropped"
+        );
+
+        // Failure path must ALSO defer dropping `pending_frozen` outside `fs.lock()`.
+        let _f3 = fs
+            .create_node_at(1, "c001", Kind::File, 0o644, 0, None, &root, None)
+            .unwrap();
+        let ckpt3 = fs.prepare_checkpoint().unwrap().unwrap();
+        let gen3 = ckpt3.generation();
+        let frozen3_weak = Arc::downgrade(fs.pending_frozen.as_ref().unwrap());
+        drop(ckpt3);
+        assert_eq!(frozen3_weak.strong_count(), 1);
+        let deferred_fail = fs
+            .finish_checkpoint_defer_drop(gen3, false)
+            .expect("failed finish_checkpoint_defer_drop must defer pending_frozen drop");
+        assert_eq!(frozen3_weak.strong_count(), 1);
+        drop(deferred_fail);
+        assert_eq!(frozen3_weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn wave4_remove_tree_chunk_2000_files_nested_posix_parity() {
+        let dir = TestDir::new("wave4-remove-tree-chunk");
+        let mut limits = Limits::default();
+        limits.max_inodes = 16_000;
+        let (mut fs, _backend) = test_fs(&dir.0, limits);
+        let root = Identity::root();
+
+        let tree_root = fs
+            .create_node_at(1, "bigtree", Kind::Dir, 0o755, 0, None, &root, None)
+            .unwrap();
+        let ext_file = fs
+            .create_node_at(1, "external.txt", Kind::File, 0o644, 0, None, &root, None)
+            .unwrap();
+        fs.write(ext_file.ino, 0, b"survive-unlink", &root, None)
+            .unwrap();
+        // Hardlink inside tree pointing to external file (nlink=2 -> 1 after remove_tree).
+        fs.link_at(ext_file.ino, tree_root.ino, "hardlink_ext", &root)
+            .unwrap();
+        // Symlink inside tree (must unlink the symlink, never follow target).
+        fs.create_node_at(
+            tree_root.ino,
+            "sym_ext",
+            Kind::Symlink,
+            0o777,
+            0,
+            Some("/external.txt"),
+            &root,
+            None,
+        )
+        .unwrap();
+        // 40 subdirs x 50 files = 2,000 regular files + nested empty dir.
+        let mut expected_entries = 1 /* tree_root */ + 1 /* hardlink */ + 1 /* symlink */;
+        for d in 0..40 {
+            let sub = fs
+                .create_node_at(
+                    tree_root.ino,
+                    &format!("sub_{d:02}"),
+                    Kind::Dir,
+                    0o755,
+                    0,
+                    None,
+                    &root,
+                    None,
+                )
+                .unwrap();
+            expected_entries += 1;
+            if d == 0 {
+                let _empty = fs
+                    .create_node_at(sub.ino, "empty_nested", Kind::Dir, 0o755, 0, None, &root, None)
+                    .unwrap();
+                expected_entries += 1;
+            }
+            for f in 0..50 {
+                let _file = fs
+                    .create_node_at(
+                        sub.ino,
+                        &format!("f_{f:03}"),
+                        Kind::File,
+                        0o644,
+                        0,
+                        None,
+                        &root,
+                        None,
+                    )
+                    .unwrap();
+                expected_entries += 1;
+            }
+        }
+
+        let (root_ino, parent_ino, name) = fs.resolve_remove_tree("/bigtree", &root).unwrap();
+        assert_eq!(root_ino, tree_root.ino);
+        assert_eq!(parent_ino, 1);
+        assert_eq!(name, "bigtree");
+
+        let mut chunks = 0usize;
+        let mut total_removed = 0usize;
+        loop {
+            chunks += 1;
+            match fs
+                .remove_tree_chunk(root_ino, parent_ino, &name, 256, &root)
+                .unwrap()
+            {
+                RemoveTreeProgress::InProgress { removed } => {
+                    assert!(removed > 0 && removed <= 256);
+                    total_removed += removed;
+                }
+                RemoveTreeProgress::Done { removed } => {
+                    assert!(removed > 0 && removed <= 256);
+                    total_removed += removed;
+                    break;
+                }
+            }
+        }
+        assert!(
+            chunks >= 8,
+            "2,044 entries at max_ops=256 must span >= 8 chunks (got {chunks})"
+        );
+        assert_eq!(total_removed, expected_entries);
+        assert_eq!(
+            fs.resolve("/bigtree", &root).unwrap_err().code,
+            libc::ENOENT
+        );
+        // External file survived with nlink decremented back to 1.
+        let ext_stat = fs.stat(ext_file.ino).unwrap();
+        assert_eq!(ext_stat.nlink, 1);
+        assert_eq!(
+            fs.read(ext_file.ino, 0, 64, &root, false).unwrap(),
+            b"survive-unlink"
+        );
+        // Root removal stays rejected with EBUSY.
+        assert_eq!(fs.remove_tree("/", &root).unwrap_err().code, libc::EBUSY);
+        // Non-root cannot remove a subtree containing an unwritable subdir.
+        let user = Identity {
+            uid: 1000,
+            gid: 1000,
+            groups: vec![1000],
+        };
+        let udir = fs
+            .create_node_at(1, "u", Kind::Dir, 0o777, 0, None, &root, None)
+            .unwrap();
+        let locked_sub = fs
+            .create_node_at(udir.ino, "locked", Kind::Dir, 0o700, 0, None, &root, None)
+            .unwrap();
+        fs.create_node_at(locked_sub.ino, "secret", Kind::File, 0o600, 0, None, &root, None)
+            .unwrap();
+        assert_eq!(
+            fs.remove_tree("/u/locked", &user).unwrap_err().code,
+            libc::EACCES
+        );
+        fs.remove_tree("/u", &root).unwrap();
+        assert_eq!(fs.resolve("/u", &root).unwrap_err().code, libc::ENOENT);
+    }
+
+    #[test]
+    fn wave4_writable_handles_by_ino_balanced_and_commit_data_batch_prevalidated() {
+        use crate::direct::{DirectCommitBatchRequest, DirectMtimeMode, DirectWriteCommit};
+
+        let dir = TestDir::new("wave4-writable-handles");
+        let (mut fs, _backend) = test_fs(&dir.0, Limits::default());
+        let root = Identity::root();
+        let u1 = Identity {
+            uid: 1000,
+            gid: 1000,
+            groups: vec![1000],
+        };
+        let u2 = Identity {
+            uid: 2000,
+            gid: 2000,
+            groups: vec![2000],
+        };
+        let pub_dir = fs
+            .create_node_at(1, "pub", Kind::Dir, 0o777, 0, None, &root, None)
+            .unwrap();
+
+        // 1. create_open_at_ino (O_RDWR on 0o444 file) increments counter to 1.
+        let (st, fh_rw, created) = fs
+            .create_open_at_ino(
+                pub_dir.ino,
+                "ro_file",
+                0o444,
+                (libc::O_CREAT | libc::O_RDWR) as u32,
+                &u1,
+                None,
+            )
+            .unwrap();
+        assert!(created);
+        assert_eq!(fs.writable_handle_count(st.ino, u1.uid), 1);
+        assert_eq!(fs.writable_handle_count(st.ino, u2.uid), 0);
+
+        // 2. O_RDONLY open does NOT increment writable counter; dup_handle(O_WRONLY) DOES.
+        let fh_ro = fs.open(st.ino, libc::O_RDONLY, &u1).unwrap();
+        assert_eq!(fs.writable_handle_count(st.ino, u1.uid), 1);
+        let fh_dup_w = fs.dup_handle(fh_rw, libc::O_WRONLY, &u1).unwrap();
+        assert_eq!(fs.writable_handle_count(st.ino, u1.uid), 2);
+        let fh_dup_r = fs.dup_handle(fh_rw, libc::O_RDONLY, &u1).unwrap();
+        assert_eq!(fs.writable_handle_count(st.ino, u1.uid), 2);
+
+        // 3. `commit_data_batch_prevalidated` honors O(1) per-UID writable handle on 0o444 file
+        //    (with mount_id=0 so owner shortcut is inactive).
+        let payload_digest = digest(b"direct-payload-u1");
+        let req = DirectCommitBatchRequest {
+            mount_id: 0,
+            claim_epoch: 0,
+            lease_id: None,
+            packs: Vec::new(),
+            standalone_digests: vec![payload_digest.clone()],
+            writes: vec![DirectWriteCommit {
+                ino: st.ino,
+                chunk_index: 0,
+                chunk_len: 17,
+                file_size: 17,
+                exact_size: true,
+                digest: payload_digest.clone(),
+                mtime_mode: DirectMtimeMode::Now,
+                mtime_ns: 0,
+            }],
+        };
+        Fs::validate_direct_commit_batch(&req).unwrap();
+        // u2 has NO writable handle -> must fail with EACCES!
+        let rep_u2 = fs.commit_data_batch_prevalidated(&req, &u2).unwrap();
+        assert_eq!(rep_u2.committed, 0);
+        assert_eq!(rep_u2.results[0].errno, libc::EACCES);
+        // u1 HAS writable handles -> must succeed!
+        let rep_u1 = fs.commit_data_batch_prevalidated(&req, &u1).unwrap();
+        assert_eq!(rep_u1.committed, 1);
+        assert_eq!(rep_u1.results[0].errno, 0);
+
+        // 4. Closing handles decrements counter cleanly back to 0 and removes entry.
+        fs.close_native(fh_dup_r, &u1).unwrap();
+        assert_eq!(fs.writable_handle_count(st.ino, u1.uid), 2);
+        fs.close(fh_dup_w, &u1).unwrap();
+        assert_eq!(fs.writable_handle_count(st.ino, u1.uid), 1);
+        fs.close(fh_ro, &u1).unwrap();
+        assert_eq!(fs.writable_handle_count(st.ino, u1.uid), 1);
+        fs.close(fh_rw, &u1).unwrap();
+        assert_eq!(fs.writable_handle_count(st.ino, u1.uid), 0);
+        assert!(!fs.writable_handles_by_ino.contains_key(&(st.ino, u1.uid)));
+
+        // After closing all writable handles, u1 with mount_id=0 can no longer write to 0o444.
+        let rep_u1_after = fs.commit_data_batch_prevalidated(&req, &u1).unwrap();
+        assert_eq!(rep_u1_after.committed, 0);
+        assert_eq!(rep_u1_after.results[0].errno, libc::EACCES);
+
+        // 5. `restrict_creation_handle` (O_RDWR -> O_RDONLY) and `reap_expired_stages_at`
+        //    keep `writable_handles_by_ino` balanced.
+        let (stage_ino, stage_fh) = fs.create_stage("/pub/staged_a", &u1).unwrap();
+        assert_eq!(fs.writable_handle_count(stage_ino, u1.uid), 1);
+        fs.restrict_creation_handle(stage_fh, libc::O_RDONLY, &u1)
+            .unwrap();
+        assert_eq!(fs.writable_handle_count(stage_ino, u1.uid), 0);
+        fs.close(stage_fh, &u1).unwrap();
+        assert_eq!(fs.writable_handle_count(stage_ino, u1.uid), 0);
+
+        let (stage2_ino, _stage2_fh) = fs.stage_begin_direct("/pub/staged_b", &u1).unwrap();
+        assert_eq!(fs.writable_handle_count(stage2_ino, u1.uid), 1);
+        assert_eq!(fs.reap_expired_stages_at(u64::MAX, 1), 1);
+        assert_eq!(fs.writable_handle_count(stage2_ino, u1.uid), 0);
+        assert!(fs.writable_handles_by_ino.is_empty());
     }
 }

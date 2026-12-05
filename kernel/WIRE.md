@@ -123,6 +123,7 @@ READ(9)/READ_BATCH(31) 的 `NOHEAT` 标记（2026-11-18，QA-001 B13-C5）：请
 | 39 READDIR_COOKIE | ino=目录，offset=续读cookie（0=从头），size=响应上限 | be32 count + 逐项 `{be32 name_len, stat64, be64 cookie, name}` |
 | 43 USAGE | ino=目录；flags bit0=REFRESH、bit1=WAIT；size=WAIT 上限 ms（≤30000） | 32B `{be64 used_bytes, be64 files, be64 age_ms, be32 state, be32 reserved}` |
 | 45 SNAPSHOT | 动作在 flags（1=CREATE、2=LIST、3=DELETE、4=CLONE），见下节 | 见下节 |
+| 46 DATA_BARRIER | 仅分离数据通道（CAPS bit19）：ino=目标 inode（0=全挂载）、fh=0、offset=新尺寸（TRUNCATE 时有效，其余为 0）、size=0、flags=动作（1=FLUSH、2=TRUNCATE、3=DISCARD、4=INVALIDATE）、payload 空 | 空（数据面排序屏障已完成） |
 
 SETATTR request.flags bit0=1仅用于自动atime（valid必须16，按读授权且不改ctime）；
 bit1=2仅用于VFS已批准的ATTR_OPEN截断（必须含SIZE），普通只读fh的ftruncate仍拒绝。
@@ -866,6 +867,68 @@ bit12 时发送该形态（服务端忽略 `req->flags/fh/offset` 的旧实现�
   `EOPNOTSUPP` 且**不发帧**。CLI（Rust `dtfs snapshot`）不走本 op。
 - 老服务端对 opcode 45 返回 `ENOSYS`（既有未知-opcode 契约），连接保持可用。
 
+## 追加能力：v0.2 分离数据通道与 DATA_BARRIER(46)（2026-12-02）
+
+沿用「新 opcode + CAPS 能力位」的追加规则，控制通道 version 仍为 1。完整架构见
+[doc/design/v0.2-client-direct-bos-bypass.md](../doc/design/v0.2-client-direct-bos-bypass.md)。
+
+- **分离数据通道挂载选项**：`data_addr=<ipv4>,data_port=<u16>`（缺省不启用，保持既有单通道
+  行为 100% 不变）。启用后，内核客户端为数据面建立独立的 TCP slot pool（连接到本机
+  `dtfs-clientd`，仅发送 `AUTH(1)` + `CAPS(34)`，不发送 `CLAIM(33)`），将全部 4 类数据负载
+  RPC（`READ(9)`、`READ_BATCH(31)`、`WRITE(10)`、`WRITE_BATCH(32)`）以及 `DATA_BARRIER(46)`
+  路由至数据通道；控制通道（`dtfs-server`）不再承载任何文件内容字节。
+- **CAPS bit18 `DTFS_CAP_STATELESS_DATA`**：数据通道支持无状态数据读写（`fh=0`），客户端在
+  `READ(9)`/`READ_BATCH(31)`/`WRITE(10)`/`WRITE_BATCH(32)` 上直接携带 `fh=0`，跳过向元数据
+  服务端申请/重开 `OPEN(7)` 句柄；数据通道断连重连后可立即恢复读写。写路径仍携带
+  `DTFS_WRITE_FLAG_KEEP_MTIME`/`DTFS_WRITE_FLAG_SET_MTIME`（由数据通道 `CAPS` bit17 协商）
+  以及最高 4 MiB 写帧（由数据通道 `CAPS` bit16 `DTFS_CAP_WRITE_FRAME_4M` 协商）。
+- **CAPS bit19 `DTFS_CAP_DATA_BARRIER` 与 `DATA_BARRIER(46)`**：元数据与数据通道解耦后的
+  显式顺序屏障。请求头 `ino`=目标 inode（`0` 表示全挂载）、`fh=0`、`offset`=截断目标尺寸
+  （仅 `TRUNCATE` 使用，其余置 0）、`size=0`、`flags`=屏障动作、`payload_len=0`；成功回包
+  payload 为空。动作定义：
+  - `DTFS_BARRIER_FLUSH (1)`：把 `ino`（或全挂载 `ino=0`）的本地脏块打包上传 BOS 并提交
+    `CommitDataBatch` 到 `dtfs-server`，用于 `sync_fs`、`fsync`（durable 模式）、`FICLONE`
+    源 inode、`SNAPSHOT(CREATE)` 与 `umount` 屏障（须在元数据 journal flush 之后发送）。
+  - `DTFS_BARRIER_TRUNCATE (2)`：把 `ino` 在数据通道缓冲中截断至 `offset`（丢弃 `>= offset`
+    的未提交字节并清理对应读缓存），在 `SETATTR`/`J_SETATTR(ATTR_SIZE)` 之前发送。
+  - `DTFS_BARRIER_DISCARD (3)`：尽力丢弃已 `unlink`（且无打开引用）文件的未上传本地缓冲
+    字节，避免临时文件无谓上传 BOS。
+  - `DTFS_BARRIER_INVALIDATE (4)`：使 `ino` 在数据通道的读计划/缓冲失效（用于 `CLONE` 目标
+    inode、`FALLOCATE` 后以及 v0.3 共享模式远端内容变更失效）。
+  - `DTFS_BARRIER_PENDING_SIZE (5)`（需协商 **CAPS bit20 `DTFS_CAP_DATA_BARRIER_SIZE`**）：
+    无阻塞查询 `ino` 在数据通道尚未提交到 `dtfs-server` 的最大写入尺寸（遍历 `dirty`、未丢弃的
+    `inflight` 与未丢弃的 `pending_enoent`），成功回包 16B `{be64 pending_size, be64 flags}`
+    （`flags` bit0 `DTFS_PENDING_FLAG_RECENT_COMMIT` 表示近 30s 内刚完成一次提交），供内核在冷
+    inode 实例化（`dtfs_lookup_local`/`dtfs_fh_to_dentry`/`dtfs_lookup` 等）时与服务端
+    `GETATTR` 对账，避免 icache 驱逐后永久缓存未提交前的 `size=0`。
+- **生命周期与断连恢复**：数据通道 slot pool 支持与控制通道一致的按需扩缩容与自动指数退避重连
+  （`dtfs-clientd` 重启后自动重连并重新 `AUTH` + `CAPS`）；`lease_work` 同步发送 `HEARTBEAT(27)`
+  维持数据通道租约；`umount` 时先刷脏页 → 刷元数据 journal → 发 `DATA_BARRIER(0, FLUSH)` →
+  发 `ENDMOUNT(28)` 到数据通道再关闭连接并释放缓冲。
+
+## v0.3 跨客户端一致性与 `/proc/dtfs-<mount_id>/coherence`（2026-12-03）
+
+不改变任何 DTF1 wire opcode 或帧格式（`HEARTBEAT(27)` 保持空回包 100% 兼容）；完整设计见
+[doc/design/v0.3-unified-s3-coherence.md](../doc/design/v0.3-unified-s3-coherence.md)（§5.2/§5.3/§8.2 P0-2）。
+
+- **单写者快路径 vs. 共享一致性模式**：`dtfs_is_single_writer = claim_done && claim_exclusive && !coherence_shared`。
+  - `single_writer` 模式下保持原有全速快路径（本地 dcache/stat/dir 快照、异步 writeback、`release()` 不发 `DTFS_BARRIER_FLUSH`）。
+  - `shared` 模式（非独占挂载或独占挂载收到 recall 切入 `coherence_shared=true`）：
+    - `d_revalidate` 按 `meta_ttl=0` 立即回源 `LOOKUP`，消除 S3 `publish_stage` 原子换 inode 后的陈旧窗口；
+    - `getattr` 与 `open` 在服务端授予 `DTFS_CAP_DIGEST_VER`（CAPS bit15）时优先发 `GETATTR(flags=DTFS_GETATTR_FLAG_GEN=2)` 取 72B `stat + be64 generation`（无该能力时回退 64B `flags=0`）；
+    - `dtfs_apply_stat_ext` 严格无锁、无 RPC、无页缓存操作，仅在 `!I_NEW && S_ISREG && !dirty && !writeback` 且远端 `size`/`mtime_ns`/`server_gen` 变更（绝不因单独 `ctime_ns` 触发）时置位 `content_changed`；安全外层可睡眠 VFS 路径（`d_revalidate`、`open`、`getattr`、`iget`）调用 `dtfs_invalidate_remote_content()` 执行下层缓存失效（`write_gen++`、`dedup/disk`、`ext_reset`、`digest_valid`、`DTFS_BARRIER_INVALIDATE`）并在 `invalidate_lock` 下执行 `unmap_mapping_range` + `invalidate_inode_pages2`；
+    - `getattr` 仅在映射含 `DIRTY`/`WRITEBACK` 页时保留较大本地 `i_size`，干净 inode 立即观察远端截断/缩容；
+    - `release` 仅在共享模式且写打开（`FMODE_WRITE`）时，在 `dtfs_writeback_sync` 完成后发 `DTFS_BARRIER_FLUSH(ino)` 实现 close-to-open 可见性（保持 `dpkg` 兼容，不在 `release` 返回写回错误；`single_writer` 模式零额外屏障 RPC）。
+- **亚秒级召回与失效控制面 `/proc/dtfs-<mount_id>/coherence`（0600，卸载时随 `proc_dir` 清理）**：
+  - 读输出固定 4 行：
+    `mode=<single_writer|shared>`、`coherence_epoch=<u64>`、`flushed_epoch=<u64>`、`exclusive=<0|1>`。
+  - 写命令（逐行）：
+    - `recall <epoch>`：立即置 `coherence_shared=true`，按序刷出 `attr_sync` / `journal` / 脏页与 staging / `DTFS_BARRIER_FLUSH(0)`，收缩 dcache 并推进 `coherence_epoch` 与 `flushed_epoch`；
+    - `mode shared`：切入共享模式并收缩 dcache；
+    - `mode single_writer <epoch>`：仅限 `claim_done && claim_exclusive` 挂载且 `epoch >= coherence_epoch`，恢复单写者快路径；
+    - `inval_ino <ino>`：尽力按 `ilookup` 失效该 inode 页缓存/目录快照与数据通道读计划；
+    - `inval_all`：递增 `coherence_epoch`，发挂载级 `DTFS_BARRIER_INVALIDATE(0)`，收缩 dcache 并调度有界干净缓存失效清扫。
+
 ## 冻结记录
 
 - 2026-11-11：UC-031 P0/T1 冻结控制通道 wire version=1、opcode 表（31 READ_BATCH、
@@ -879,3 +942,9 @@ bit12 时发送该形态（服务端忽略 `req->flags/fh/offset` 的旧实现�
   clone；语义见 `prd/kernel-snapshot.md`，wire 正文见上节）；控制通道 version
   仍为 1。Rust durable snapshot 面不实现本 op，对 45 仍答 `ENOSYS`（靠 CAPS
   bit11 区分）。
+- 2026-12-02：追加 `46 DATA_BARRIER`（CAPS bit18 `DTFS_CAP_STATELESS_DATA`、bit19
+  `DTFS_CAP_DATA_BARRIER`；v0.2 客户端直连 BOS 旁路与分离数据通道）；控制通道
+  version 仍为 1。
+- 2026-12-03：v0.3 跨客户端一致性（P0-2）复用既有 `DTFS_GETATTR_FLAG_GEN(2)` 与
+  `DTFS_DATA_BARRIER(46)`，新增节点内控制面 `/proc/dtfs-<mount_id>/coherence`；
+  不新增 opcode，控制通道 version 仍为 1，`HEARTBEAT(27)` 保持空回包兼容。

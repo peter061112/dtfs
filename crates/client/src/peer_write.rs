@@ -213,7 +213,11 @@ impl Client {
                 .0
                 .http
                 .post(format!("{}{path}", endpoint.trim_end_matches('/')))
-                .timeout((remaining / 2).min(Duration::from_secs(1)))
+                .timeout(
+                    (remaining / 2)
+                        .min(Duration::from_secs(1))
+                        .min(self.0.config.timeout),
+                )
                 .bearer_auth(&self.0.config.token)
                 .header("content-type", "application/octet-stream")
                 .header("content-length", len)

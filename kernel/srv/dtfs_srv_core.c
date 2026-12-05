@@ -320,7 +320,8 @@ static struct delayed_work dts_lease_work;
 static void dts_lease_fn(struct work_struct *work)
 {
 	dts_mounts_expire();
-	schedule_delayed_work(&dts_lease_work, msecs_to_jiffies(10000));
+	queue_delayed_work(system_unbound_wq, &dts_lease_work,
+			   msecs_to_jiffies(10000));
 }
 
 /* ---------------- budget ---------------- */
@@ -480,8 +481,69 @@ static void dts_reap_locked(struct dts_inode *inode)
 
 void dts_inode_put_locked(struct dts_inode *inode)
 {
-	dts_inode_put(inode);
+	if (!inode)
+		return;
+	if (refcount_dec_and_test(&inode->refs)) {
+		kfree(inode);
+		return;
+	}
 	dts_reap_locked(inode);
+}
+
+void dts_put(struct dts_inode *inode)
+{
+	if (!inode || IS_ERR(inode))
+		return;
+	down_read(&dtfs_srv.ns_lock);
+	if (inode->nlink != 0 && refcount_dec_not_one(&inode->refs)) {
+		up_read(&dtfs_srv.ns_lock);
+		atomic64_inc(&dtfs_srv.stats.inode_put_fast);
+		return;
+	}
+	up_read(&dtfs_srv.ns_lock);
+	atomic64_inc(&dtfs_srv.stats.inode_put_slow);
+	down_write(&dtfs_srv.ns_lock);
+	dts_inode_put_locked(inode);
+	up_write(&dtfs_srv.ns_lock);
+}
+
+void dts_put2(struct dts_inode *a, struct dts_inode *b)
+{
+	bool need_a = false, need_b = false;
+	u64 fast = 0;
+
+	if (a && IS_ERR(a))
+		a = NULL;
+	if (b && IS_ERR(b))
+		b = NULL;
+	if (!a && !b)
+		return;
+	down_read(&dtfs_srv.ns_lock);
+	if (a) {
+		if (a->nlink != 0 && refcount_dec_not_one(&a->refs))
+			fast++;
+		else
+			need_a = true;
+	}
+	if (b) {
+		if (b->nlink != 0 && refcount_dec_not_one(&b->refs))
+			fast++;
+		else
+			need_b = true;
+	}
+	up_read(&dtfs_srv.ns_lock);
+	if (fast)
+		atomic64_add(fast, &dtfs_srv.stats.inode_put_fast);
+	if (!need_a && !need_b)
+		return;
+	atomic64_add((need_a ? 1 : 0) + (need_b ? 1 : 0),
+		     &dtfs_srv.stats.inode_put_slow);
+	down_write(&dtfs_srv.ns_lock);
+	if (need_a)
+		dts_inode_put_locked(a);
+	if (need_b)
+		dts_inode_put_locked(b);
+	up_write(&dtfs_srv.ns_lock);
 }
 
 struct dts_inode *dts_inode_get_locked(u64 ino)
@@ -554,7 +616,7 @@ int dts_xattr_set(struct dts_inode *inode, const char *name, u32 nlen,
 	u64 charge;
 	int ret;
 
-	if (!nlen || nlen > XATTR_NAME_MAX || vlen > XATTR_SIZE_MAX)
+	if (!nlen || nlen > XATTR_NAME_MAX || vlen > U16_MAX)
 		return -E2BIG;
 	if ((flags & XATTR_CREATE) && (flags & XATTR_REPLACE))
 		return -EINVAL;
@@ -750,6 +812,8 @@ struct dts_dirent *dts_dirent_find(struct dts_inode *dir, const char *name, u32 
 {
 	struct dts_dirent *de;
 
+	if (!dir || dir->kind != DTS_KIND_DIR)
+		return NULL;
 	if (dir->u.dir.name_hash) {
 		hlist_for_each_entry(de,
 				     &dir->u.dir.name_hash[dts_dir_hash_of(dir, name, len)],
@@ -843,6 +907,7 @@ static void dts_dir_touch(struct dts_inode *dir)
 	mutex_lock(&dir->lock);
 	dir->ctime_ns = timespec64_to_ns(&now);
 	dir->mtime_ns = dir->ctime_ns;
+	dir->generation++;
 	mutex_unlock(&dir->lock);
 	dts_export_mark(dir);
 }
@@ -1002,7 +1067,7 @@ static struct dts_inode *dts_create_inode_impl(struct dts_inode *dir,
 	if (!ino)
 		ino = dtfs_srv.next_ino++;
 	inode->ino = ino;
-	if (xa_store(&dtfs_srv.inodes, ino, inode, GFP_KERNEL)) {
+	if (xa_err(xa_store(&dtfs_srv.inodes, ino, inode, GFP_KERNEL))) {
 		inode->ino = 0;
 		dts_inode_free_all(inode);
 		dts_dirent_free(de);
@@ -1537,6 +1602,8 @@ int dts_unlink_inode(struct dts_inode *dir, const char *name, u32 len, bool rmdi
 	mutex_lock(&inode->lock);
 	dts_digest_xattr_drop(inode);
 	mutex_unlock(&inode->lock);
+	if (inode->nlink > 0)
+		dts_export_mark(inode);
 	dts_reap_locked(inode);
 	return 0;
 }
@@ -1610,6 +1677,8 @@ int dts_rename_inode(struct dts_inode *old_dir, const char *old_name, u32 old_le
 			new_dir->nlink--;
 			old_dir->nlink++;
 		}
+		dts_export_mark(src);
+		dts_export_mark(tgt);
 		dts_dir_touch(old_dir);
 		dts_dir_touch(new_dir);
 		return 0;
@@ -1657,6 +1726,8 @@ int dts_rename_inode(struct dts_inode *old_dir, const char *old_name, u32 old_le
 		mutex_lock(&tgt->lock);
 		dts_digest_xattr_drop(tgt);
 		mutex_unlock(&tgt->lock);
+		if (tgt->nlink > 0)
+			dts_export_mark(tgt);
 		dts_reap_locked(tgt);
 	}
 	if (old_dir->u.dir.name_hash)
@@ -1667,6 +1738,7 @@ int dts_rename_inode(struct dts_inode *old_dir, const char *old_name, u32 old_le
 	dts_dirent_free(ode);
 	dts_dirent_insert(new_dir, newde);
 	src->parent = new_dir->ino;
+	dts_export_mark(src);
 	if (src->kind == DTS_KIND_DIR) {
 		old_dir->nlink--;
 		new_dir->nlink++;
@@ -1693,6 +1765,7 @@ int dts_rename_inode(struct dts_inode *old_dir, const char *old_name, u32 old_le
 		}
 		dts_dirent_insert(old_dir, wde);
 		wh->nlink = 1;
+		dts_export_mark(wh);
 		dts_inode_put_locked(wh);
 	}
 	dts_dir_touch(old_dir);
@@ -1722,6 +1795,7 @@ int dts_link_inode(struct dts_inode *inode, struct dts_inode *dir,
 		return PTR_ERR(de);
 	dts_dirent_insert(dir, de);
 	inode->nlink++;
+	dts_export_mark(inode);
 	dts_dir_touch(dir);
 	return 0;
 }
@@ -1953,6 +2027,13 @@ struct dts_mount *dts_mount_get(u64 mount_id, u32 uid)
 			mutex_unlock(&dtfs_srv.mount_lock);
 			return ERR_PTR(-ESTALE);
 		}
+	}
+	mount = kzalloc(sizeof(*mount), GFP_KERNEL);
+	if (!mount) {
+		mutex_unlock(&dtfs_srv.mount_lock);
+		return ERR_PTR(-ENOMEM);
+	}
+	if (tomb && !tomb->expired) {
 		list_del(&tomb->node);
 		kfree(tomb);
 		tomb = NULL;
@@ -1978,11 +2059,6 @@ struct dts_mount *dts_mount_get(u64 mount_id, u32 uid)
 		kfree(tomb);
 		pr_info("dtfs_srv: mount %llu resurrected after lease expiry (epoch %llu)\n",
 			mount_id, rb_epoch);
-	}
-	mount = kzalloc(sizeof(*mount), GFP_KERNEL);
-	if (!mount) {
-		mutex_unlock(&dtfs_srv.mount_lock);
-		return ERR_PTR(-ENOMEM);
 	}
 	mount->mount_id = mount_id;
 	mount->uid = uid;
@@ -2055,7 +2131,7 @@ static bool dts_ino_under(u64 target, u64 root)
 		mutex_lock(&inode->lock);
 		parent = inode->parent;
 		mutex_unlock(&inode->lock);
-		dts_inode_put(inode);
+		dts_put(inode);
 		if (!parent)
 			return false;
 		ino = parent;
@@ -2214,16 +2290,16 @@ bool dts_mount_set_owner(u64 mount_id, u32 owner_pid, u64 owner_pidns,
 	return preserved;
 }
 
-int dts_claim(struct dts_mount *mount, u64 root_ino, u32 flags,
+int dts_claim(u64 mount_id, u64 root_ino, u32 flags,
 	      struct dtfs_claim_reply *reply)
 {
-	struct dts_mount *other;
+	struct dts_mount *mount = NULL, *other;
 	struct dts_claim_snap *snap = NULL;
 	unsigned int n, i;
 	int sret;
-	bool live = false, was_excl, now_excl;
+	bool was_excl, now_excl;
 
-	if (!mount)
+	if (!mount_id)
 		return -EINVAL;
 	if (flags & ~DTFS_CLAIM_EXCLUSIVE)
 		return -EINVAL;
@@ -2232,14 +2308,15 @@ int dts_claim(struct dts_mount *mount, u64 root_ino, u32 flags,
 	 * mount_lock while still making admission atomic with the grant. */
 	mutex_lock(&dts_claim_serial);
 	mutex_lock(&dtfs_srv.mount_lock);
-	/* The caller's pointer may have raced with lease expiry/ENDMOUNT. */
+	/* Look up by mount_id under mount_lock so lease expiry/ENDMOUNT cannot
+	 * leave a dangling pointer. */
 	list_for_each_entry(other, &dtfs_srv.mounts, node) {
-		if (other == mount) {
-			live = true;
+		if (other->mount_id == mount_id) {
+			mount = other;
 			break;
 		}
 	}
-	if (!live) {
+	if (!mount) {
 		mutex_unlock(&dtfs_srv.mount_lock);
 		mutex_unlock(&dts_claim_serial);
 		return -ESTALE;
@@ -2262,7 +2339,7 @@ int dts_claim(struct dts_mount *mount, u64 root_ino, u32 flags,
 	if (root_ino && dts_claim_enforce()) {
 		bool conflict = false;
 
-		sret = dts_claim_snapshot(mount->mount_id, &snap, &n);
+		sret = dts_claim_snapshot(mount_id, &snap, &n);
 		if (sret) {
 			mutex_unlock(&dts_claim_serial);
 			return sret;	/* fail-closed (H15b) */
@@ -2284,14 +2361,14 @@ int dts_claim(struct dts_mount *mount, u64 root_ino, u32 flags,
 	}
 
 	mutex_lock(&dtfs_srv.mount_lock);
-	live = false;
+	mount = NULL;
 	list_for_each_entry(other, &dtfs_srv.mounts, node) {
-		if (other == mount) {
-			live = true;
+		if (other->mount_id == mount_id) {
+			mount = other;
 			break;
 		}
 	}
-	if (!live) {
+	if (!mount) {
 		mutex_unlock(&dtfs_srv.mount_lock);
 		mutex_unlock(&dts_claim_serial);
 		return -ESTALE;
@@ -2331,11 +2408,32 @@ int dts_claim(struct dts_mount *mount, u64 root_ino, u32 flags,
  * a stale generation is the send-time version of H28 (the frame was built
  * under a claim epoch the server has already replaced -- its ino/dir names
  * belong to the previous generation and must not reach this namespace). */
+static void dts_journal_ring_stitch(const struct dts_mount *found,
+				    u64 base_seq, u64 end_seq, u32 *out_errno)
+{
+	u32 i;
+
+	for (i = 0; i < DTS_JOURNAL_RING; i++) {
+		const struct dts_journal_frame_rec *slot =
+			&found->journal_ring[i];
+		u64 slot_end = slot->base_seq + slot->count;
+		u64 lo, hi, s;
+
+		if (!slot->count || slot_end <= base_seq ||
+		    slot->base_seq >= end_seq)
+			continue;
+		lo = max(slot->base_seq, base_seq);
+		hi = min(slot_end, end_seq);
+		for (s = lo; s < hi; s++)
+			out_errno[s - base_seq] =
+				slot->errno[s - slot->base_seq];
+	}
+}
+
 int dts_journal_frame_begin(u64 mount_id, u64 frame_epoch, u64 base_seq,
 			    u32 count, u32 *out_errno, u32 *skip_out)
 {
 	struct dts_mount *mount, *found = NULL;
-	u32 i;
 	int ret = 0;
 
 	if (skip_out)
@@ -2355,23 +2453,13 @@ int dts_journal_frame_begin(u64 mount_id, u64 frame_epoch, u64 base_seq,
 	}
 	if (found->journal_next_seq) {
 		if (base_seq + count <= found->journal_next_seq) {
-			/* Full replay (our response was lost): answer with the
-			 * original errno vector; records are NOT re-applied.
-			 * An evicted ring entry degrades to all-zero success,
-			 * which is safe because the client only ever resends its
-			 * latest frame. */
+			/* Full replay (our response was lost): stitch the
+			 * original errno vector across ring entries; records
+			 * are NOT re-applied.  An evicted ring entry degrades
+			 * to zero success. */
 			memset(out_errno, 0, (size_t)count * sizeof(*out_errno));
-			for (i = 0; i < DTS_JOURNAL_RING; i++) {
-				struct dts_journal_frame_rec *slot =
-					&found->journal_ring[i];
-
-				if (slot->count == count &&
-				    slot->base_seq == base_seq) {
-					memcpy(out_errno, slot->errno,
-					       (size_t)count * sizeof(*out_errno));
-					break;
-				}
-			}
+			dts_journal_ring_stitch(found, base_seq,
+						base_seq + count, out_errno);
 			atomic64_inc(&dtfs_srv.stats.journal_replays);
 			ret = 1;
 			goto out;
@@ -2383,21 +2471,9 @@ int dts_journal_frame_begin(u64 mount_id, u64 frame_epoch, u64 base_seq,
 			u32 skip = (u32)(found->journal_next_seq - base_seq);
 
 			memset(out_errno, 0, (size_t)count * sizeof(*out_errno));
-			for (i = 0; i < DTS_JOURNAL_RING; i++) {
-				struct dts_journal_frame_rec *slot =
-					&found->journal_ring[i];
-				u64 end = slot->base_seq + slot->count;
-				u64 lo, hi, s;
-
-				if (!slot->count || end <= base_seq ||
-				    slot->base_seq >= found->journal_next_seq)
-					continue;
-				lo = max(slot->base_seq, base_seq);
-				hi = min(end, found->journal_next_seq);
-				for (s = lo; s < hi; s++)
-					out_errno[s - base_seq] =
-						slot->errno[s - slot->base_seq];
-			}
+			dts_journal_ring_stitch(found, base_seq,
+						found->journal_next_seq,
+						out_errno);
 			if (skip_out)
 				*skip_out = skip;
 			atomic64_inc(&dtfs_srv.stats.journal_replays);
@@ -3232,6 +3308,9 @@ static int dts_stats_show(struct seq_file *seq, void *v)
 		   atomic64_read(&s->wire_rx_bytes));
 	seq_printf(seq, "wire_tx_bytes %lld\n",
 		   atomic64_read(&s->wire_tx_bytes));
+	seq_printf(seq, "chunk_mag_bytes %llu\n", dts_chunk_stat_mag_bytes());
+	seq_printf(seq, "module_version %s\n",
+		   THIS_MODULE->version ? THIS_MODULE->version : "0.2.1");
 	return 0;
 }
 
@@ -3552,7 +3631,8 @@ int dts_ns_init(void)
 	}
 	atomic64_inc(&dtfs_srv.stats.inodes_live);
 	INIT_DELAYED_WORK(&dts_lease_work, dts_lease_fn);
-	schedule_delayed_work(&dts_lease_work, msecs_to_jiffies(10000));
+	queue_delayed_work(system_unbound_wq, &dts_lease_work,
+			   msecs_to_jiffies(10000));
 	return 0;
 }
 
@@ -3613,7 +3693,7 @@ int dts_start_listener(u32 port, const char *bind_addr, const char *token,
 		       u64 max_bytes)
 {
 	static char hot_bind[64];
-	static char hot_token[128];
+	static char hot_token[DTFS_SRV_TOKEN_MAX];
 	size_t len;
 
 	if (dtfs_srv.listener || dtfs_srv.accept_task)
@@ -3677,6 +3757,7 @@ static void dts_zombie_drain(struct list_head *dead)
 		if (inode && inode->nlink == 0 &&
 		    refcount_read(&inode->refs) == 1) {
 			inode->zombie_expires = 0;
+			dts_export_tombstone(inode->ino, inode->generation);
 			xa_erase(&dtfs_srv.inodes, inode->ino);
 			dts_inode_free_data(inode);
 			dts_budget_release(sizeof(*inode));
@@ -3751,7 +3832,7 @@ static int __init dtfs_srv_init(void)
 		pr_info("dtfs_srv: hot-upgrade arbiter present, managed slot mode\n");
 	} else if (dts_param_managed > 0) {
 		ret = -ENODEV;
-		goto fail_export;
+		goto fail_control;
 	}
 	if (!dts_slot.managed) {
 		ret = dts_control_init();
@@ -3877,6 +3958,10 @@ static void __exit dtfs_srv_exit(void)
 {
 	struct dts_zombie *z, *tmp;
 
+	if (dtfs_srv.proc_dir) {
+		proc_remove(dtfs_srv.proc_dir);
+		dtfs_srv.proc_dir = NULL;
+	}
 	dts_server_stop();
 	cancel_delayed_work_sync(&dtfs_srv.zombie_work);
 	spin_lock(&dtfs_srv.zombie_lock);
@@ -3886,10 +3971,6 @@ static void __exit dtfs_srv_exit(void)
 	}
 	atomic64_set(&dtfs_srv.zombies_live, 0);
 	spin_unlock(&dtfs_srv.zombie_lock);
-	if (dtfs_srv.proc_dir) {
-		proc_remove(dtfs_srv.proc_dir);
-		dtfs_srv.proc_dir = NULL;
-	}
 	if (!dts_slot.managed) {
 		dts_control_exit();
 	} else {
@@ -3915,4 +3996,4 @@ module_exit(dtfs_srv_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("DTFS kernel FS core and DTF1 data plane");
-MODULE_VERSION("0.1.5");
+MODULE_VERSION("0.2.1");

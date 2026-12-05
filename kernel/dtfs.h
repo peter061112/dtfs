@@ -28,6 +28,8 @@
 #define DTFS_VERSION 1
 #define DTFS_MAX_PAYLOAD (1024U * 1024U)
 #define DTFS_MAX_TOKEN 4096U
+#define DTFS_OPCODE_MIN 1U
+#define DTFS_OPCODE_MAX 46U /* 2026-12-02: v0.2 DATA_BARRIER(46) on split data-plane channel */
 #define DTFS_TIMEOUT (30 * HZ)
 #define DTFS_MAX_SLOTS 64U
 /* Defaults sized for the UC-031 performance profile (C12); all are mount
@@ -89,6 +91,9 @@
 /* Bounded queue of CLOSE requests produced by inode eviction; eviction must
  * never issue network I/O itself. */
 #define DTFS_CLOSE_QUEUE_MAX 4096U
+/* Bounded queue of asynchronous DTFS_BARRIER_DISCARD requests (K-P0-2);
+ * inode eviction must never block on TCP I/O. */
+#define DTFS_DISCARD_QUEUE_MAX 4096U
 /* Cap on queued (not yet running) background writeback frames per mount: the
  * workqueue's max_active bounds only execution, so without this a 1 s dirty
  * worker round on a large inode can convert the whole dirty set (hundreds of
@@ -162,6 +167,9 @@ enum dtfs_opcode {
  /* 2026-11-18 内核易失快照（prd/kernel-snapshot.md；copies of dtf1_proto.h，
   * 能力位 DTFS_CAP_SNAPSHOT）。动作在请求 header flags。 */
  DTFS_SNAPSHOT=45,
+ /* 2026-12-02 v0.2 Client-Direct BOS Bypass（copies of dtf1_proto.h，
+  * 能力位 DTFS_CAP_DATA_BARRIER）：数据通道元数据/数据顺序屏障。 */
+ DTFS_DATA_BARRIER=46,
 };
 /* DTFS_CLAIM request flags and reply granted_flags. */
 #define DTFS_CLAIM_EXCLUSIVE (1U << 0)
@@ -261,9 +269,22 @@ struct dtfs_caps_reply {
 #define DTFS_WRITE_FRAME_MAX (4U * 1024U * 1024U)
 /* Mirror of dtf1_proto.h (0.1.5): WRITE(10)/WRITE_BATCH(32) mtime policy. */
 #define DTFS_CAP_WRITE_MTIME (1U << 17)
+#define DTFS_WRITE_FLAG_FRESH_INODE (1U << 29)
 #define DTFS_WRITE_FLAG_KEEP_MTIME (1U << 30)
 #define DTFS_WRITE_FLAG_SET_MTIME (1U << 31)
 #define DTFS_WRITE_FLAG_MTIME_MASK (DTFS_WRITE_FLAG_KEEP_MTIME | DTFS_WRITE_FLAG_SET_MTIME)
+/* Mirror of dtf1_proto.h (2026-12-02 v0.2 Client-Direct BOS Bypass):
+ * split data-plane channel stateless I/O + ordering barriers. */
+#define DTFS_CAP_STATELESS_DATA (1U << 18)
+#define DTFS_CAP_DATA_BARRIER (1U << 19)
+#define DTFS_CAP_DATA_BARRIER_SIZE (1U << 20)
+#define DTFS_CAP_WRITE_FRESH (1U << 21)
+#define DTFS_BARRIER_FLUSH 1U
+#define DTFS_BARRIER_TRUNCATE 2U
+#define DTFS_BARRIER_DISCARD 3U
+#define DTFS_BARRIER_INVALIDATE 4U
+#define DTFS_BARRIER_PENDING_SIZE 5U
+#define DTFS_PENDING_FLAG_RECENT_COMMIT (1ULL << 0)
 /* Mount/module default for writeback_frame_bytes: the legacy 1 MiB frame.
  * 4 MiB frames cost slots x 4 MiB of transport buffers (32 x 4 MiB = 128 MiB
  * of a 512 MiB mount cache), so the larger geometry is opt-in where the
@@ -348,7 +369,9 @@ struct dtfs_slot_waiter {
  u8 prio;
  bool granted;
 };
+struct dtfs_slot_pool;
 struct dtfs_slot {
+ struct dtfs_slot_pool *pool;
  struct mutex lock;
  struct socket *socket;
  void *buffer;
@@ -369,6 +392,39 @@ struct dtfs_slot {
  bool cur_waited;
  u8 cur_prio;
 };
+/* Reusable DTF1 TCP slot pool (UC-036 adaptive 3-tier priority scaling).
+ * Used for both the control/metadata channel (ctrl_pool -> dtfs-server) and,
+ * when data_addr/data_port are mounted, the independent split data-plane
+ * channel (data_slots -> dtfs-clientd). */
+struct dtfs_slot_pool {
+ struct sockaddr_in address;
+ bool is_data;
+ unsigned int slots_count;
+ unsigned int min_slots;
+ unsigned int active_slots;
+ u32 buf_bytes;
+ spinlock_t queue_lock;
+ struct list_head waiters[DTFS_PRIO_COUNT];
+ atomic_t cursor;
+ unsigned int permits_inuse;
+ unsigned int bulk_permits_inuse;
+ unsigned int probe_prev_slots;
+ unsigned int ctrl_streak;
+ u64 completed_seq;
+ u8 scale_state;
+ unsigned int win_ops;
+ unsigned int win_contended;
+ u64 win_units;
+ u64 win_total_ns;
+ u64 win_rpc_ns;
+ u64 win_start_ns;
+ u64 base_rate;
+ u64 base_total_ns;
+ u64 base_rpc_ns;
+ unsigned long scale_backoff_until;
+ unsigned int scale_backoff_ms;
+ struct dtfs_slot *slots;
+};
 struct dtfs_budget {
  atomic64_t used;
  u64 limit;
@@ -388,6 +444,11 @@ struct dtfs_budget {
 struct dtfs_close_req {
  struct list_head node;
  u64 ino, fh;
+};
+/* Async DTFS_BARRIER_DISCARD requests queued by eviction/unlink/rename. */
+struct dtfs_discard_req {
+ struct list_head node;
+ u64 ino;
 };
 
 /* D5 (2026-11-18, 25.24 wire evidence): a queued CLOSE must never overtake a
@@ -860,6 +921,12 @@ struct dtfs_sb {
  spinlock_t close_lock;
  struct list_head close_queue;
  atomic_t close_queued;
+ /* K-P0-2: async BARRIER_DISCARD queue drained on system_unbound_wq. */
+ struct work_struct discard_work;
+ bool discard_work_initialized;
+ spinlock_t discard_lock;
+ struct list_head discard_queue;
+ atomic_t discard_queued;
  struct dtfs_read_worker read_workers[DTFS_READ_WORKERS_MAX];
  bool read_workers_initialized;
  spinlock_t read_lock;
@@ -885,9 +952,12 @@ struct dtfs_sb {
  u64 ino_lease_epoch;
  spinlock_t journal_lock;
  struct list_head journal_queue;
+ unsigned int journal_queued;
  atomic64_t journal_enq, journal_applied, journal_bytes;
+ atomic64_t journal_urgent_seq;
  wait_queue_head_t journal_progress;
  wait_queue_head_t journal_space;
+ struct workqueue_struct *journal_wq;
  struct delayed_work journal_work;
  bool journal_initialized;
  atomic_t journal_conn_fails;
@@ -964,7 +1034,6 @@ struct dtfs_sb {
  /* Set in dtfs_kill_sb: a cache-first mount must still flush on umount
   * (sync_filesystem inside generic_shutdown_super checks this latch). */
  bool flush_on_sync;
- atomic_t slot_cursor;
  bool claim_exclusive, claim_done, claim_unsupported;
  /* G11 W1: local_meta=on enables the local metadata journal on a shared
   * (non-exclusive) mount.  Requires the server to grant LOCAL_META and
@@ -1015,43 +1084,29 @@ struct dtfs_sb {
   * free counters, the pre-feature behaviour). */
  u8 statfs_usage;
  unsigned int slots_count;
+ unsigned int min_slots;
  /* W2 write-frame geometry: the mount's configured writeback frame ceiling
   * in bytes (mount option / module default writeback_frame_bytes, clamped
   * to [DTFS_MAX_PAYLOAD, DTFS_WRITE_FRAME_MAX]).  This is also the slot
   * buffer size and the transport memory charge.  What may actually go on
-  * the wire is min(this, DTFS_MAX_PAYLOAD) unless the server granted
-  * DTFS_CAP_WRITE_FRAME_4M (see dtfs_wb_frame_max()). */
+  * the wire is min(this, DTFS_MAX_PAYLOAD) unless the server (or data
+  * channel in v0.2 split mode) granted DTFS_CAP_WRITE_FRAME_4M (see
+  * dtfs_wb_frame_max()). */
  u32 wb_frame_bytes;
  /* UC-036: 3-tier priority slot queue + closed-loop single-connection-first
-  * adaptive scaling.  active_slots starts at 1; surplus slots [1..slots_count)
-  * allocate buffers and connect only when sustained queueing occurs AND a
-  * probe window verifies >= slot_gain_pct benefit, shrinking back to 1 when
-  * idle. */
- spinlock_t slot_queue_lock;
- struct list_head slot_waiters[DTFS_PRIO_COUNT];
- unsigned int min_slots;
- unsigned int active_slots;
- unsigned int slot_permits_inuse;
- unsigned int bulk_permits_inuse;
- unsigned int slot_probe_prev_slots;
- unsigned int slot_ctrl_streak;
- u64 slot_completed_seq;
- u8 slot_scale_state;
- unsigned int slot_win_ops;
- unsigned int slot_win_contended;
- u64 slot_win_units;
- u64 slot_win_total_ns;
- u64 slot_win_rpc_ns;
- u64 slot_win_start_ns;
- u64 slot_base_rate;
- u64 slot_base_total_ns;
- u64 slot_base_rpc_ns;
- unsigned long slot_scale_backoff_until;
- unsigned int slot_scale_backoff_ms;
+  * adaptive scaling.  ctrl_pool carries metadata/control RPCs to address;
+  * when data_addr/data_port are configured (v0.2 split data-plane channel),
+  * data_slots carries READ/READ_BATCH/WRITE/WRITE_BATCH/DATA_BARRIER to
+  * data_address (dtfs-clientd) independently of ctrl_pool. */
+ struct dtfs_slot_pool ctrl_pool;
+ struct sockaddr_in data_address;
+ bool has_data_channel;
+ bool data_caps_done;
+ u32 data_caps;
+ struct dtfs_slot_pool *data_slots;
  atomic64_t ev_slot_scale_ups, ev_slot_scale_rollbacks, ev_slot_scale_downs;
  atomic64_t ev_ctrl_preemptions;
  atomic64_t ev_ctrl_slot_reserves;
- struct dtfs_slot *slots;
  struct mutex read_rate_lock, write_rate_lock, reclaim_lock;
  /* A20 node pool membership and this mount's shares of it. */
  struct dtfs_pool *pool;
@@ -1222,6 +1277,7 @@ struct dtfs_sb {
  * close_dropped make that visible instead of silent. */
  atomic64_t ev_open_emfile, ev_emfile_backoff;
  atomic64_t ev_close_sync, ev_close_dropped, ev_close_err;
+ atomic64_t ev_discard_queued, ev_discard_sent, ev_discard_dropped;
  unsigned long wb_emfile_until;   /* jiffies; writeback OPEN backoff gate */
 /* Read-path attribution: where a 4 KiB random read spends its time.  The
  * probe/stats split it into cohort queue wait (enqueue -> dispatch), dispatch
@@ -1342,6 +1398,23 @@ struct dtfs_sb {
  atomic64_t ev_pressure_waits, ev_pressure_wait_ms_total, ev_pressure_wait_ms_max;
  struct dentry *dbg_dir;
  struct proc_dir_entry *proc_dir;
+ struct proc_dir_entry *proc_coherence;
+ /* v0.3 cross-client coherence state (P0-2): when an exclusive mount is
+  * recalled to SharedCoherent via /proc/dtfs-<mount_id>/coherence,
+  * coherence_shared flips true so dcache, getattr, open, and release drop
+  * single-writer assumptions without breaking the underlying server claim. */
+ bool coherence_shared;
+ u64 coherence_epoch;
+ u64 coherence_flushed_epoch;
+ struct mutex coherence_lock;
+ struct work_struct coherence_inval_work;
+ bool coherence_inval_initialized;
+ atomic64_t coherence_inval_seq;
+ atomic64_t ev_coherence_recalls;
+ atomic64_t ev_coherence_inval;
+ atomic64_t ev_coherence_inval_ino;
+ atomic64_t ev_coherence_inval_all;
+ atomic64_t ev_coherence_release_flush;
  /* Stats files find their mount through this list (never via inode-private
   * data), so an open stats fd cannot outlive the sbi.  The debugfs/procfs
   * directory is named after mount_id (random per mount), which also keeps
@@ -1423,6 +1496,11 @@ struct dtfs_inode {
   * "may serve the server's copy on an exclusive claim" rule (D01-C2
   * remount contract). */
  u64 write_gen_base;
+ bool clientd_written;
+ bool data_discarded;
+ /* Set to 1 on brand-new 0-byte regular file creation; consumed atomically on
+  * the first data-plane write so dtfs-clientd can safely skip RMW lookup. */
+ atomic_t fresh_write_pending;
  struct dtfs_budget *budget;
  /* Dirty-inode list entry; the list holds one inode reference while linked. */
  struct list_head dirty_node;
@@ -1546,8 +1624,20 @@ struct dtfs_inode {
   * pages of unlinked inodes: POSIX drops the data once the last name, the
   * last open file and every dentry alias are gone. */
  atomic_t open_refs;
+ /* v0.3 cross-client coherence (P0-2): last observed remote content generation
+  * from DTFS_GETATTR_FLAG_GEN (0 = unknown), and sweep marker for bounded
+  * inval_all clean-cache sweeps. */
+ u64 server_gen;
+ u64 inval_seq;
 };
 struct dtfs_file { u64 fh; bool borrowed; };
 static inline struct dtfs_sb *DTFS_SB(struct super_block *sb) { return sb->s_fs_info; }
 static inline struct dtfs_inode *DTFS_I(struct inode *inode) { return container_of(inode, struct dtfs_inode, vfs); }
+/* True iff this mount currently operates on the single-writer fast path
+ * (exclusive claim granted AND not recalled to shared coherence mode). */
+static inline bool dtfs_is_single_writer(const struct dtfs_sb *sbi)
+{
+ return sbi && READ_ONCE(sbi->claim_done) && READ_ONCE(sbi->claim_exclusive) &&
+        !READ_ONCE(sbi->coherence_shared);
+}
 #endif

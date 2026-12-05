@@ -16,9 +16,14 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
+
+static META_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// One stored directory listing. `complete` is false for listings that hit
 /// the server's entry cap: those are never stored (a truncated listing must
@@ -165,7 +170,10 @@ impl MetaDiskStore {
         if size > self.capacity {
             return;
         }
-        let tmp = self.root.join(format!("dir-{ino}.tmp"));
+        let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .root
+            .join(format!("dir-{ino}.tmp.{}.{seq}", std::process::id()));
         if fs::write(&tmp, &bytes).is_err() || fs::rename(&tmp, self.path_for(ino)).is_err() {
             let _ = fs::remove_file(&tmp);
             return;
@@ -233,5 +241,104 @@ impl MetaDiskStore {
             bytes: state.used,
             discarded_on_open: state.discarded_on_open,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dtfs_client::FileStat;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    fn dummy_entry(tag: usize, idx: u64) -> Entry {
+        Entry {
+            name: format!("w{tag}-f{idx:03}"),
+            stat: FileStat {
+                ino: 1000 + idx,
+                kind: "file".into(),
+                size: idx,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                nlink: 1,
+                atime_ns: 0,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                blocks: Some(1),
+                rdev: 0,
+                xattr_hint: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn concurrent_put_dir_same_inode_uses_unique_temp_files_without_corruption() {
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "dtfs-meta-store-race-{}-{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed),
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let store = Arc::new(MetaDiskStore::open(&root, 16 << 20).unwrap());
+        let expiry = unix_ns().saturating_add(60_000_000_000);
+        let done = Arc::new(AtomicBool::new(false));
+
+        let mut writers = Vec::new();
+        for tid in 0..8usize {
+            let store = store.clone();
+            writers.push(std::thread::spawn(move || {
+                let entries: Vec<Entry> = (0..16u64).map(|i| dummy_entry(tid, i)).collect();
+                let snap = DirSnapshot {
+                    entries,
+                    complete: true,
+                    expires_unix_ns: expiry,
+                };
+                for _ in 0..40 {
+                    store.put_dir(42, &snap);
+                }
+            }));
+        }
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let store = store.clone();
+            let done = done.clone();
+            readers.push(std::thread::spawn(move || {
+                let mut observed = 0usize;
+                while !done.load(Ordering::Acquire) {
+                    if let Some(snap) = store.get_dir(42, unix_ns()) {
+                        assert!(snap.complete);
+                        assert_eq!(snap.entries.len(), 16);
+                        observed += 1;
+                    }
+                }
+                observed
+            }));
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        for r in readers {
+            let _ = r.join().unwrap();
+        }
+        let final_snap = store
+            .get_dir(42, unix_ns())
+            .expect("final snapshot must remain readable after concurrent writes");
+        assert_eq!(final_snap.entries.len(), 16);
+        let leftovers: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no temp files may remain after concurrent put_dir: {leftovers:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

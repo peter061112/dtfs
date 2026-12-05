@@ -53,6 +53,8 @@ struct MockState {
     /// Per-call server hold for `unlink`, consumed front to back (A3-14
     /// permit-wait test: one long-held call saturates the concurrency gate).
     unlink_hold_ms: Mutex<Vec<u64>>,
+    /// Observed `x-dtfs-mount` header values on incoming RPCs.
+    observed_mounts: Mutex<Vec<Option<String>>>,
 }
 
 #[derive(Clone, Default)]
@@ -96,6 +98,7 @@ fn stat_reply(ino: u64) -> pb::Stat {
         mtime_ns: 2,
         ctime_ns: 3,
         generation: 1,
+        xattr_hint: 0,
     }
 }
 
@@ -139,6 +142,13 @@ impl pb::fuse_server::Fuse for Mock {
         request: Request<pb::StatRequest>,
     ) -> std::result::Result<Response<pb::StatReply>, Status> {
         self.bump("stat");
+        self.state.observed_mounts.lock().unwrap().push(
+            request
+                .metadata()
+                .get("x-dtfs-mount")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+        );
         if self
             .state
             .stat_busy
@@ -385,6 +395,7 @@ impl pb::fuse_server::Fuse for Mock {
                         message: "denied by mock".into(),
                         stat: None,
                         fh: 0,
+                        created: false,
                     }
                 }
                 Some(pb::metadata_op::Op::CreateOpen(_)) => pb::MetadataOpResult {
@@ -392,24 +403,28 @@ impl pb::fuse_server::Fuse for Mock {
                     message: String::new(),
                     stat: Some(stat_reply(4242)),
                     fh: 7000,
+                    created: true,
                 },
                 Some(pb::metadata_op::Op::Close(close)) => pb::MetadataOpResult {
                     errno: 0,
                     message: String::new(),
                     stat: None,
                     fh: close.fh,
+                    created: false,
                 },
                 Some(_) => pb::MetadataOpResult {
                     errno: 0,
                     message: String::new(),
                     stat: Some(stat_reply(4242)),
                     fh: 0,
+                    created: false,
                 },
                 None => pb::MetadataOpResult {
                     errno: 22, // EINVAL
                     message: "empty metadata op".into(),
                     stat: None,
                     fh: 0,
+                    created: false,
                 },
             });
         }
@@ -600,6 +615,54 @@ impl pb::fuse_server::Fuse for Mock {
         _: Request<pb::StatusRequest>,
     ) -> std::result::Result<Response<pb::StatusReply>, Status> {
         Err(Status::unimplemented("mock"))
+    }
+
+    async fn tmpfile(
+        &self,
+        request: Request<pb::TmpfileRequest>,
+    ) -> std::result::Result<Response<pb::CreateOpenReply>, Status> {
+        self.bump("tmpfile");
+        let req = request.into_inner();
+        Ok(ok(pb::CreateOpenReply {
+            errno: 0,
+            message: String::new(),
+            stat: Some(stat_reply(9000 + req.parent)),
+            fh: 9001,
+            created: true,
+        }))
+    }
+
+    async fn clone_file(
+        &self,
+        request: Request<pb::CloneFileRequest>,
+    ) -> std::result::Result<Response<pb::StatReply>, Status> {
+        self.bump("clone_file");
+        let req = request.into_inner();
+        Ok(ok(pb::StatReply {
+            errno: 0,
+            message: String::new(),
+            stat: Some(stat_reply(req.dst_ino)),
+        }))
+    }
+
+    async fn list_cookie(
+        &self,
+        request: Request<pb::ListCookieRequest>,
+    ) -> std::result::Result<Response<pb::ListCookieReply>, Status> {
+        self.bump("list_cookie");
+        let req = request.into_inner();
+        let entry = pb::ListCookieEntry {
+            cookie: req.cookie + 1,
+            name: format!("c-{}", req.cookie + 1),
+            stat: Some(stat_reply(800 + req.cookie + 1)),
+        };
+        Ok(ok(pb::ListCookieReply {
+            errno: 0,
+            message: String::new(),
+            entries: vec![entry],
+            next_cookie: req.cookie + 1,
+            eof: true,
+        }))
     }
 }
 
@@ -1184,4 +1247,115 @@ fn permit_wait_does_not_expire_the_rpc_deadline() {
         2,
         "the queued mutation must reach the server"
     );
+}
+
+#[test]
+fn connect_with_handle_scales_on_demand_and_attaches_mount_header() {
+    let fixture = Fixture::start();
+    *fixture.mock.state.claim_granted.lock().unwrap() = true;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let client = FuseClient::connect_with_handle(
+            &fixture.endpoint,
+            "secret".into(),
+            Duration::from_secs(5),
+            4,
+            64,
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        assert_eq!(client.active_connections(), 1);
+        assert_eq!(client.connections(), 4);
+
+        // Up to ON_DEMAND_INFLIGHT_PER_CONN (2) concurrent RPCs stay on 1 active HTTP/2 connection.
+        fixture.mock.state.stat_target.store(2, Ordering::SeqCst);
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let c = client.clone();
+            tasks.push(tokio::spawn(async move { c.async_stat(7, false).await }));
+        }
+        for task in tasks {
+            assert_eq!(task.await.unwrap().unwrap().ino, 7);
+        }
+        assert_eq!(
+            client.active_connections(),
+            1,
+            "<= 2 concurrent RPCs must not open a second connection"
+        );
+
+        // Exceeding 2 in-flight RPCs lazily scales up to >= 2 connections.
+        fixture.mock.state.stat_target.store(6, Ordering::SeqCst);
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let c = client.clone();
+            tasks.push(tokio::spawn(async move { c.async_stat(8, false).await }));
+        }
+        for task in tasks {
+            assert_eq!(task.await.unwrap().unwrap().ino, 8);
+        }
+        assert!(
+            client.active_connections() >= 2,
+            "6 concurrent RPCs must trigger on-demand scale-up, got {}",
+            client.active_connections()
+        );
+
+        // Setting claim_mount attaches x-dtfs-mount header on subsequent calls.
+        fixture.mock.state.observed_mounts.lock().unwrap().clear();
+        fixture.mock.state.stat_target.store(1, Ordering::SeqCst);
+        client.async_stat(1, false).await.unwrap();
+        assert_eq!(
+            fixture.mock.state.observed_mounts.lock().unwrap().last(),
+            Some(&None)
+        );
+        client.set_claim_mount(4242);
+        assert_eq!(client.claim_mount(), 4242);
+        client.async_stat(1, false).await.unwrap();
+        assert_eq!(
+            fixture.mock.state.observed_mounts.lock().unwrap().last().cloned(),
+            Some(Some("4242".to_owned()))
+        );
+
+        // Additive async RPCs and async_claim_renew epoch fencing check.
+        let (tmp_stat, tmp_fh) = client.async_tmpfile(1, 0o644, 0).await.unwrap();
+        assert_eq!(tmp_stat.ino, 9001);
+        assert_eq!(tmp_fh, 9001);
+        let cloned = client.async_clone_file(10, 1, 20, 2).await.unwrap();
+        assert_eq!(cloned.ino, 20);
+        let page = client.async_list_cookie(1, 5, 10).await.unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].cookie, 6);
+        assert_eq!(page.next_cookie, 6);
+        assert!(page.eof);
+
+        let grant = client.async_claim(3, true, 4242).await.unwrap();
+        assert_eq!(grant.epoch, 7);
+        assert_eq!(
+            client
+                .async_claim_renew(3, true, 4242, 7)
+                .await
+                .unwrap()
+                .epoch,
+            7
+        );
+        assert_eq!(
+            client
+                .async_claim_renew(3, true, 4242, 99)
+                .await
+                .unwrap_err()
+                .code,
+            libc::ESTALE
+        );
+        client.async_claim_release(3, 4242).await.unwrap();
+
+        // MetaBatcher default max_inflight raised to 8, configurable via with_max_inflight.
+        let default_batcher = MetaBatcher::new(Arc::new(client.clone()));
+        assert_eq!(default_batcher.max_inflight(), 8);
+        let custom_batcher = MetaBatcher::with_max_inflight(Arc::new(client), 12);
+        assert_eq!(custom_batcher.max_inflight(), 12);
+    });
 }

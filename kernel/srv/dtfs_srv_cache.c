@@ -146,6 +146,7 @@ struct dts_io_job {
 	struct list_head node;	/* H26: in-flight job registry (for cancel) */
 	struct list_head snapshot_node;	/* temporary list owned by cancel_pending */
 	atomic_t started;	/* set as the very first worker instruction */
+	struct file *file;	/* refcounted cache file pinned for this job */
 	bool write;
 	u64 off;
 	u32 len;
@@ -318,6 +319,8 @@ static void dts_io_release(struct kref *refs)
 	spin_unlock(&dts_io_jobs_lock);
 	if (job->owned)
 		free_pages_exact(job->owned, PAGE_ALIGN(job->len));
+	if (job->file)
+		fput(job->file);
 	dts_flight_put(job->off, job->len);
 	/* The module reference taken at submit keeps rmmod honest while any IO
 	 * is outstanding: unloading a truly hung disk fails with EBUSY instead
@@ -328,9 +331,12 @@ static void dts_io_release(struct kref *refs)
 
 static int dts_cache_do_io(struct dts_io_job *job)
 {
+	struct file *f = READ_ONCE(dts_cache_file) ? job->file : NULL;
 	loff_t pos = job->off;
 	ssize_t done;
 
+	if (!f)
+		return -ENODEV;
 	if (WARN_ON_ONCE(job->off % DTS_CACHE_BASE_OFFSET ||
 			 job->len == 0 || job->len > DTS_CACHE_MAX_IO ||
 			 job->len % DTS_CACHE_BASE_OFFSET ||
@@ -347,12 +353,12 @@ static int dts_cache_do_io(struct dts_io_job *job)
 			return -EIO;
 		}
 		dts_host_bw_pace_disk(job->len);
-		done = kernel_write(dts_cache_file, job->owned, job->len, &pos);
+		done = kernel_write(f, job->owned, job->len, &pos);
 		atomic64_inc(&dts_cache_writes);
 		atomic64_add(job->len, &dts_cache_write_bytes);
 	} else {
 		dts_host_bw_pace_disk(job->len);
-		done = kernel_read(dts_cache_file, job->owned, job->len, &pos);
+		done = kernel_read(f, job->owned, job->len, &pos);
 		atomic64_inc(&dts_cache_reads);
 		atomic64_add(done > 0 ? done : 0, &dts_cache_read_bytes);
 	}
@@ -391,11 +397,13 @@ static void dts_cache_io_work(struct work_struct *work)
 static int dts_cache_submit(bool write, u64 off, const void *wbuf, void *rbuf,
 			    u32 len)
 {
+	struct file *f;
 	struct dts_io_job *job;
 	unsigned long remaining;
 	int ret;
 
-	if (!READ_ONCE(dts_cache_file))
+	f = READ_ONCE(dts_cache_file);
+	if (!f)
 		return -ENODEV;
 	/* O_DIRECT requires block-aligned lengths; chunk store lengths are
 	 * extent-granular (4 KiB .. 1 MiB), so a caller passing anything else is
@@ -418,6 +426,7 @@ static int dts_cache_submit(bool write, u64 off, const void *wbuf, void *rbuf,
 		kfree(job);
 		return ret;
 	}
+	job->file = get_file(f);
 	INIT_WORK(&job->work, dts_cache_io_work);
 	init_completion(&job->done);
 	kref_init(&job->refs);

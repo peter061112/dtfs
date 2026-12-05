@@ -252,7 +252,8 @@ static int dts_state_export_inodes(struct dts_state_export *ex)
 		rec.gid = inode->gid;
 		rec.nlink = inode->nlink;
 		rec.rdev = inode->rdev;
-		rec.zombie_ttl_ms = inode->zombie_expires ?
+		rec.zombie_ttl_ms = (inode->zombie_expires &&
+				     time_after(inode->zombie_expires, jiffies)) ?
 			jiffies_to_msecs(inode->zombie_expires - jiffies) : 0;
 		rec.flags = inode->snap_owned ? 1U : 0U;
 		mutex_unlock(&inode->lock);
@@ -318,7 +319,13 @@ static int dts_state_export_xattrs(struct dts_state_export *ex)
 		list_for_each_entry(xa, &inode->xattrs, node) {
 			u8 *buf;
 			struct dts_state_xattr *x;
-			u32 total = sizeof(*x) + xa->nlen + xa->vlen;
+			u32 total;
+
+			if (xa->nlen > U16_MAX || xa->vlen > U16_MAX) {
+				mutex_unlock(&inode->lock);
+				return -E2BIG;
+			}
+			total = sizeof(*x) + xa->nlen + xa->vlen;
 
 			buf = kvzalloc(total, GFP_KERNEL);
 			if (!buf) {
@@ -390,7 +397,8 @@ static int dts_state_export_symlinks_zombies(struct dts_state_export *ex)
 		if (!inode->zombie_expires)
 			continue;
 		z.ino = inode->ino;
-		z.ttl_ms = jiffies_to_msecs(inode->zombie_expires - jiffies);
+		z.ttl_ms = time_after(inode->zombie_expires, jiffies) ?
+			jiffies_to_msecs(inode->zombie_expires - jiffies) : 0;
 		z.reserved = 0;
 		ret = dts_state_rec(&ex->out, DTFS_SRV_REC_ZOMBIE, 0, &z,
 				    sizeof(z));
@@ -587,14 +595,16 @@ static int dts_state_export_snapshots(struct dts_state_export *ex)
 {
 	struct dts_snap_export *snaps;
 	u64 cursor = 0;
+	u32 cap = dts_snap_state_count();
 	u32 n = 0, i;
 	int ret = 0;
 
-	/* the registry is bounded by max_snapshots (default 64) */
-	snaps = kvcalloc(64, sizeof(*snaps), GFP_KERNEL);
+	if (!cap)
+		return 0;
+	snaps = kvcalloc(cap, sizeof(*snaps), GFP_KERNEL);
 	if (!snaps)
 		return -ENOMEM;
-	while (n < 64 && dts_snap_export_next(&cursor, &snaps[n]) == 0)
+	while (n < cap && dts_snap_export_next(&cursor, &snaps[n]) == 0)
 		n++;
 	for (i = 0; i < n; i++) {
 		u8 buf[sizeof(struct dts_state_snapshot) +
@@ -1950,6 +1960,14 @@ static int dts_state_cb_symlink(struct dts_state_import *imp, u16 type,
 	inode = dts_inode_get_locked(s->ino);
 	if (!inode)
 		return -ENOENT;
+	if (inode->kind != DTS_KIND_SYMLINK) {
+		dts_inode_put(inode);
+		return -EPROTO;
+	}
+	if (inode->u.symlink.target) {
+		dts_inode_put(inode);
+		return -EEXIST;
+	}
 	if (dts_budget_reserve(s->len + 1)) {
 		dts_inode_put(inode);
 		return -EBUSY;

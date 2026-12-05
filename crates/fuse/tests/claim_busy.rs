@@ -44,6 +44,7 @@ fn dir_stat(ino: u64) -> pb::Stat {
         mtime_ns: 0,
         ctime_ns: 0,
         generation: 1,
+        xattr_hint: 0,
     }
 }
 
@@ -353,6 +354,27 @@ impl pb::fuse_server::Fuse for Mock {
         &self,
         _: Request<pb::ClaimReleaseRequest>,
     ) -> std::result::Result<Response<pb::ClaimReleaseReply>, Status> {
+        Err(Status::unimplemented("mock"))
+    }
+
+    async fn tmpfile(
+        &self,
+        _: Request<pb::TmpfileRequest>,
+    ) -> std::result::Result<Response<pb::CreateOpenReply>, Status> {
+        Err(Status::unimplemented("mock"))
+    }
+
+    async fn clone_file(
+        &self,
+        _: Request<pb::CloneFileRequest>,
+    ) -> std::result::Result<Response<pb::StatReply>, Status> {
+        Err(Status::unimplemented("mock"))
+    }
+
+    async fn list_cookie(
+        &self,
+        _: Request<pb::ListCookieRequest>,
+    ) -> std::result::Result<Response<pb::ListCookieReply>, Status> {
         Err(Status::unimplemented("mock"))
     }
 }

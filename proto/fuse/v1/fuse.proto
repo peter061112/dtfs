@@ -28,6 +28,10 @@ message Stat {
   uint64 mtime_ns = 10;
   uint64 ctime_ns = 11;
   uint64 generation = 12;
+  // Additive v1 (Wave 3): xattr presence hint so FUSE v2 can short-circuit
+  // ENODATA getxattr/listxattr without a first-probe RPC on existing inodes.
+  // 0 = unknown (legacy server), 1 = no xattrs present, 2 = has xattrs.
+  uint32 xattr_hint = 13;
 }
 
 message DirEntry {
@@ -106,6 +110,10 @@ message MknodRequest {
   bytes name = 2;
   uint32 mode = 3;
   uint64 rdev = 4;
+  // Additive v1 (Wave 3): optional caller ownership for batched mknod.
+  uint64 uid = 5;
+  uint64 gid = 6;
+  bool set_owner = 7;
 }
 message MknodReply {
   int32 errno = 1;
@@ -117,6 +125,10 @@ message SymlinkRequest {
   uint64 parent = 1;
   bytes name = 2;
   bytes target = 3;
+  // Additive v1 (Wave 3): optional caller ownership for batched symlink.
+  uint64 uid = 4;
+  uint64 gid = 5;
+  bool set_owner = 6;
 }
 message SymlinkReply {
   int32 errno = 1;
@@ -413,6 +425,8 @@ message MetadataOpResult {
   string message = 2;
   Stat stat = 3;
   uint64 fh = 4;
+  // Additive v1 (Wave 3): true when CreateOpen created a new regular file.
+  bool created = 5;
 }
 message MetadataBatchRequest {
   repeated MetadataOp ops = 1;
@@ -509,6 +523,40 @@ message MountPrefetchItem {
   }
 }
 
+// ---- Linux 6.x additive metadata RPCs (v0.3) ----
+
+message TmpfileRequest {
+  uint64 parent = 1;
+  uint32 mode = 2;
+  uint32 umask = 3;
+  uint64 mount = 4;
+}
+
+message CloneFileRequest {
+  uint64 src_ino = 1;
+  uint64 src_fh = 2;
+  uint64 dst_ino = 3;
+  uint64 dst_fh = 4;
+}
+
+message ListCookieRequest {
+  uint64 ino = 1;
+  uint64 cookie = 2;
+  uint32 limit = 3;
+}
+message ListCookieEntry {
+  uint64 cookie = 1;
+  string name = 2;
+  Stat stat = 3;
+}
+message ListCookieReply {
+  int32 errno = 1;
+  string message = 2;
+  repeated ListCookieEntry entries = 3;
+  uint64 next_cookie = 4;
+  bool eof = 5;
+}
+
 service Fuse {
   rpc Stat(StatRequest) returns (StatReply);
   rpc Lookup(LookupRequest) returns (LookupReply);
@@ -548,4 +596,7 @@ service Fuse {
   rpc Claim(ClaimRequest) returns (ClaimReply);
   rpc ClaimRelease(ClaimReleaseRequest) returns (ClaimReleaseReply);
   rpc MountPrefetch(MountPrefetchRequest) returns (stream MountPrefetchItem);
+  rpc Tmpfile(TmpfileRequest) returns (CreateOpenReply);
+  rpc CloneFile(CloneFileRequest) returns (StatReply);
+  rpc ListCookie(ListCookieRequest) returns (ListCookieReply);
 }

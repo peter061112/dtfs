@@ -29,12 +29,15 @@ pub struct PeerReadCacheStat {
     pub misses: u64,
     pub bytes_saved: u64,
 }
-pub use meta_batch::{MetaBatcher, MetaOp, MetaOutcome, MAX_BATCH_BYTES, MAX_BATCH_ITEMS};
+pub use meta_batch::{
+    AsyncMetaBatchStats, AsyncMetaBatcher, AsyncMetaExecutor, BoxMetaBatchFuture, MetaBatcher,
+    MetaOp, MetaOutcome, DEFAULT_ASYNC_MAX_INFLIGHT, MAX_BATCH_BYTES, MAX_BATCH_ITEMS,
+};
 use peer_write::RawWriteBody;
 pub use prefetch::{BlobMeta, PrefetchCache, Snapshot as PrefetchSnapshot};
 pub use proto::{
-    pb, FuseClient, ReplyErrno, DEFAULT_RPC_CONCURRENCY, DEFAULT_RPC_CONNECTIONS,
-    DEFAULT_RPC_ENDPOINT, LIST_MAX_ENTRIES,
+    pb, CookieEntry, FuseClient, ListCookiePage, ReplyErrno, DEFAULT_RPC_CONCURRENCY,
+    DEFAULT_RPC_CONNECTIONS, DEFAULT_RPC_ENDPOINT, LIST_MAX_ENTRIES,
 };
 use reqwest::blocking::Body;
 use reqwest::StatusCode;
@@ -97,6 +100,15 @@ impl From<std::io::Error> for Error {
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;
+/// Xattr presence hint carried in [`FileStat::xattr_hint`] (additive v1, Wave 3).
+pub const XATTR_HINT_UNKNOWN: u8 = 0;
+pub const XATTR_HINT_NONE: u8 = 1;
+pub const XATTR_HINT_PRESENT: u8 = 2;
+
+fn is_zero_u8(value: &u8) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileStat {
     pub ino: u64,
@@ -113,6 +125,10 @@ pub struct FileStat {
     pub blocks: Option<u64>,
     #[serde(default)]
     pub rdev: u32,
+    /// Additive v1 (Wave 3): xattr presence hint from `pb::Stat.xattr_hint`.
+    /// `0` = unknown (legacy server / JSON / synthetic), `1` = no xattrs, `2` = has xattrs.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub xattr_hint: u8,
 }
 
 #[derive(Deserialize)]
@@ -142,6 +158,8 @@ struct StatResult {
     blocks: Option<u64>,
     #[serde(default)]
     rdev: u32,
+    #[serde(default)]
+    xattr_hint: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -530,7 +548,6 @@ impl Gate {
             .map_err(|_| Error::new(libc::EIO, "inflight lock poisoned"))?;
         let mut waited = false;
         while *n >= self.max {
-            waited = true;
             let wait = deadline.saturating_duration_since(Instant::now());
             if wait.is_zero() {
                 let used = *n;
@@ -543,13 +560,22 @@ impl Gate {
                         self.max
                     )
                 });
-                return Err(Error::new(libc::EAGAIN, "inflight budget exhausted"));
+                let error = if timeout.is_zero() {
+                    Error::new(libc::EAGAIN, "inflight budget exhausted")
+                } else {
+                    Error::new(libc::ETIMEDOUT, "inflight deadline")
+                };
+                return Err(error);
             }
+            waited = true;
             let (next, result) = self
                 .changed
                 .wait_timeout(n, wait)
                 .map_err(|_| Error::new(libc::EIO, "inflight lock poisoned"))?;
             n = next;
+            if *n < self.max {
+                break;
+            }
             if result.timed_out() {
                 let used = *n;
                 drop(n);
@@ -766,6 +792,10 @@ impl Client {
         {
             return Err(Error::new(libc::EINVAL, "invalid client limits"));
         }
+        if !config.token.is_empty() {
+            reqwest::header::HeaderValue::from_str(&format!("Bearer {}", config.token))
+                .map_err(|_| Error::new(libc::EINVAL, "invalid bearer token"))?;
+        }
         // Effective cache budget: `--cache-bytes` is an absolute cap, the
         // percentage of node memory is the hard ceiling; zero means derive.
         let percent_cap =
@@ -877,7 +907,9 @@ impl Client {
             .timeout(config.timeout)
             .connect_timeout(config.timeout.min(Duration::from_secs(5)))
             .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(1)
+            .pool_max_idle_per_host(config.max_inflight.min(32))
+            .pool_idle_timeout(Some(Duration::from_secs(60)))
+            .tcp_keepalive(Some(Duration::from_secs(30)))
             .build()
             .map_err(|e| Error::new(libc::EIO, e.to_string()))?;
         let peer_executor = (config.raw_read_batch && config.peer_reads)
@@ -1035,7 +1067,9 @@ impl Client {
                             )
                         });
                         std::thread::sleep(delay);
-                        continue;
+                        if Instant::now() < budget_deadline {
+                            continue;
+                        }
                     }
                     if transport {
                         return Err(Error::new(
@@ -1113,7 +1147,7 @@ impl Client {
             .0
             .http
             .post(format!("{}{path}", endpoint.trim_end_matches('/')))
-            .timeout(remaining)
+            .timeout(remaining.min(self.0.config.timeout))
             .header("content-type", "application/json")
             .body(payload);
         if !self.0.config.token.is_empty() {
@@ -1188,6 +1222,7 @@ impl Client {
     fn status_error(status: StatusCode) -> Error {
         Error::new(
             match status.as_u16() {
+                400 => libc::EINVAL,
                 401 | 403 => libc::EACCES,
                 404 => libc::ENOENT,
                 408 => libc::ETIMEDOUT,
@@ -1198,6 +1233,7 @@ impl Client {
                 // stay retryable backpressure instead of becoming EIO.
                 429 | 503 => libc::EBUSY,
                 502 | 504 => libc::EHOSTUNREACH,
+                507 => libc::ENOSPC,
                 _ => libc::EIO,
             },
             format!("DTFS HTTP {}", status.as_u16()),
@@ -1245,7 +1281,7 @@ impl Client {
             .0
             .http
             .post(format!("{}/api/v1/data", endpoint.trim_end_matches('/')))
-            .timeout(remaining)
+            .timeout(remaining.min(self.0.config.timeout))
             .header("content-type", "application/octet-stream")
             .header("content-length", payload_len.to_string())
             .header("x-dtfs-io", if write { "write" } else { "read" })
@@ -2667,5 +2703,114 @@ mod rpc_retry_tests {
         );
         server.join().unwrap();
         assert_eq!(connections.load(Ordering::Acquire), 0);
+    }
+
+    // P1-9: rpc_with_gate and raw_io_body_until must cap per-request HTTP
+    // timeout to config.timeout instead of stretching to pressure_timeout().
+    #[test]
+    fn rpc_and_raw_io_cap_per_request_timeout_to_config_timeout() {
+        let (endpoint, _connections, server) =
+            stub(vec![Behavior::Silent], Duration::from_millis(900), None);
+        let client = Client::new(Config {
+            endpoints: vec![endpoint],
+            raw_http_io: true,
+            timeout: Duration::from_millis(200),
+            ..Config::default()
+        })
+        .unwrap();
+
+        let started = Instant::now();
+        let rpc_err = client.rpc("status", json!({})).unwrap_err();
+        assert_eq!(rpc_err.code, libc::ETIMEDOUT, "{}", rpc_err.message);
+        assert!(
+            started.elapsed() < Duration::from_millis(1200),
+            "rpc stretched past config.timeout: {:?}",
+            started.elapsed()
+        );
+
+        let started = Instant::now();
+        let read_err = client.read_at(7, None, 0, 4).unwrap_err();
+        assert_eq!(read_err.code, libc::ETIMEDOUT, "{}", read_err.message);
+        assert!(
+            started.elapsed() < Duration::from_millis(1200),
+            "raw read stretched past config.timeout: {:?}",
+            started.elapsed()
+        );
+        server.join().unwrap();
+    }
+
+    // P2-6: invalid bearer tokens are rejected upfront in Client::new.
+    #[test]
+    fn client_new_rejects_invalid_bearer_tokens() {
+        for bad in ["bad\ntoken", "bad\rtoken", "bad\x00token"] {
+            let err = Client::new(Config {
+                token: bad.into(),
+                ..Config::default()
+            })
+            .err()
+            .expect("invalid token must fail Client::new");
+            assert_eq!(err.code, libc::EINVAL, "{bad:?}");
+        }
+    }
+
+    // P2-8: Gate::acquire zero vs nonzero timeout errno + recheck on timeout,
+    // status_error 400/507 mapping, and idempotent_until budget preservation.
+    #[test]
+    fn gate_status_error_and_idempotent_budget_edge_cases() {
+        let gate = Gate::new(1);
+        let held = gate.acquire(Duration::from_millis(10)).unwrap();
+        assert_eq!(gate.acquire(Duration::ZERO).err().unwrap().code, libc::EAGAIN);
+        assert_eq!(
+            gate.acquire(Duration::from_millis(10)).err().unwrap().code,
+            libc::ETIMEDOUT
+        );
+        drop(held);
+
+        assert_eq!(
+            Client::status_error(StatusCode::BAD_REQUEST).code,
+            libc::EINVAL
+        );
+        assert_eq!(
+            Client::status_error(StatusCode::INSUFFICIENT_STORAGE).code,
+            libc::ENOSPC
+        );
+
+        // idempotent_until must preserve the transport error if sleeping
+        // consumes the remaining budget instead of overwriting it with
+        // ETIMEDOUT("request deadline expired").
+        let client = Client::new(Config {
+            timeout: Duration::from_secs(1),
+            rpc_retry: RpcRetry {
+                retries: 2,
+                budget: Duration::from_millis(10),
+            },
+            ..Config::default()
+        })
+        .unwrap();
+        let err = client
+            .idempotent_until::<()>("status", Duration::from_secs(1), |_| {
+                Err(Error::new(libc::ECONNRESET, "peer reset"))
+            })
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            libc::ECONNRESET,
+            "overslept retry must preserve original transport errno: {}",
+            err.message
+        );
+        assert!(err.message.contains("peer reset"), "{}", err.message);
+    }
+
+    #[test]
+    fn json_stat_xattr_hint_defaults_to_zero_and_decodes_when_present() {
+        let legacy = br#"{"ok":true,"result":{"ino":7,"kind":"file","size":12,"mode":420,"uid":0,"gid":0,"nlink":1,"atime_ns":1,"mtime_ns":2,"ctime_ns":3}}"#;
+        let stat = Client::decode_stat_response(StatusCode::OK, legacy).unwrap();
+        assert_eq!(stat.ino, 7);
+        assert_eq!(stat.xattr_hint, XATTR_HINT_UNKNOWN);
+
+        let with_hint = br#"{"ok":true,"result":{"ino":8,"kind":"file","size":12,"mode":420,"uid":0,"gid":0,"nlink":1,"atime_ns":1,"mtime_ns":2,"ctime_ns":3,"xattr_hint":1}}"#;
+        let stat = Client::decode_stat_response(StatusCode::OK, with_hint).unwrap();
+        assert_eq!(stat.ino, 8);
+        assert_eq!(stat.xattr_hint, XATTR_HINT_NONE);
     }
 }

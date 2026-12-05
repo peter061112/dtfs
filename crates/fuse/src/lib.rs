@@ -34,6 +34,8 @@
 //! raises the acknowledged-but-unsent ceiling to memory budget + staging
 //! capacity; it is not durability (fsync still completes the server barrier),
 //! never sits on the write return path, and is discarded on remount.
+pub mod v2;
+
 mod dirty_store;
 mod local_snap;
 mod meta_store;
@@ -414,6 +416,7 @@ fn prefetch_entry(entry: &pb::DirEntry) -> Option<Entry> {
             ctime_ns: stat.ctime_ns,
             blocks: None,
             rdev: stat.rdev as u32,
+            xattr_hint: u8::try_from(stat.xattr_hint).unwrap_or(0),
         },
     })
 }
@@ -563,11 +566,25 @@ impl IoPool {
         })
     }
 
-    /// Wait-first submission: blocks up to the pressure window for queue
-    /// space, logging once every five seconds when the wait is real. A closed
-    /// pool or an exhausted window runs the job with `accepted = false`.
+    /// Non-blocking submission for the single-threaded FUSE dispatcher (P1-8):
+    /// a full or closed pool rejects immediately with `accepted = false`
+    /// (`EAGAIN` at the caller) so data backpressure never stalls unrelated
+    /// FUSE callbacks. Callers that want bounded wait-first behavior use
+    /// [`IoPool::submit_with_deadline`].
     fn submit_now(&self, job: IoJob) {
-        self.submit_with_deadline(job, Instant::now() + pressure_timeout());
+        let (lock, ready) = &*self.state;
+        let mut state = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        if state.closed || state.queue.len() >= state.limit {
+            let depth = state.queue.len();
+            let limit = state.limit;
+            drop(state);
+            pressure_log("io-queue", || format!("rejected=full depth={depth} limit={limit}"));
+            job(false);
+            return;
+        }
+        state.queue.push_back(job);
+        drop(state);
+        ready.notify_all();
     }
 
     fn submit_with_deadline(&self, job: IoJob, deadline: Instant) {
@@ -911,13 +928,113 @@ struct SegmentMeta {
     file_offset: u64,
 }
 
-/// The lowest-offset backlog of one inode, staged in the session store.
-struct SpilledBatch {
+/// One bounded staging file for an inode (capped so reading it back into
+/// memory during flush stays within the writeback RAM envelope).
+struct SpilledChunk {
     spill: SpillRef,
     segments: Vec<SegmentMeta>,
     bytes: usize,
     start: u64,
     end: u64,
+}
+
+impl SpilledChunk {
+    fn recompute_bounds(&mut self) {
+        self.bytes = self.segments.iter().map(|meta| meta.len).sum();
+        if let Some(first) = self.segments.first() {
+            let mut start = first.offset;
+            let mut end = first.offset + first.len as u64;
+            for meta in &self.segments[1..] {
+                start = start.min(meta.offset);
+                end = end.max(meta.offset + meta.len as u64);
+            }
+            self.start = start;
+            self.end = end;
+        } else {
+            self.start = 0;
+            self.end = 0;
+        }
+    }
+}
+
+/// The lowest-offset backlog of one inode, staged in bounded chunk files in
+/// the session store.
+struct SpilledBatch {
+    chunks: VecDeque<SpilledChunk>,
+    bytes: usize,
+    start: u64,
+    end: u64,
+}
+
+impl SpilledBatch {
+    fn is_empty(&self) -> bool {
+        self.chunks.iter().all(|chunk| chunk.segments.is_empty())
+    }
+
+    fn recompute_bounds(&mut self) {
+        self.bytes = self.chunks.iter().map(|chunk| chunk.bytes).sum();
+        let mut start: Option<u64> = None;
+        let mut end: Option<u64> = None;
+        for chunk in &self.chunks {
+            if chunk.segments.is_empty() {
+                continue;
+            }
+            start = Some(start.map_or(chunk.start, |s| s.min(chunk.start)));
+            end = Some(end.map_or(chunk.end, |e| e.max(chunk.end)));
+        }
+        self.start = start.unwrap_or(0);
+        self.end = end.unwrap_or(0);
+    }
+}
+
+/// Zero-copy slice reference into an in-flight writeback buffer, shared between
+/// the send worker and snapshot capture so normal writeback flushing never
+/// clones payload bytes into `inflight_copies`.
+#[derive(Clone)]
+struct InflightRange {
+    offset: u64,
+    buf: Arc<Vec<u8>>,
+    start: usize,
+    len: usize,
+}
+
+impl InflightRange {
+    fn to_vec(&self) -> Vec<u8> {
+        self.buf[self.start..self.start + self.len].to_vec()
+    }
+}
+
+/// Segment transferred to a send worker with shared ownership of its payload
+/// buffer (zero-copy sharing with `inflight_copies`; unwrapped without cloning
+/// on retry once `inflight_copies` releases its ref).
+struct SendSegment {
+    offset: u64,
+    fh: u64,
+    flags: i32,
+    data: Arc<Vec<u8>>,
+    since: Instant,
+}
+
+impl SendSegment {
+    fn into_segment(self) -> Segment {
+        let data = Arc::try_unwrap(self.data).unwrap_or_else(|shared| (*shared).clone());
+        Segment {
+            offset: self.offset,
+            fh: self.fh,
+            flags: self.flags,
+            data,
+            since: self.since,
+        }
+    }
+}
+
+fn max_spill_file_bytes(config: &WritebackConfig) -> usize {
+    config
+        .spill_batch_bytes
+        .saturating_mul(4)
+        .min(config.budget_bytes)
+        .min(16 * 1024 * 1024)
+        .max(2 * MAX_IO)
 }
 
 #[derive(Default)]
@@ -1009,10 +1126,10 @@ struct QueueState {
     /// Network dispatch paused for local snapshot capture (see
     /// `WritebackQueue::pause_sends`). Queued bytes stay put; workers finish.
     paused: bool,
-    /// Byte copies of the frame currently in flight per inode. A capture can
-    /// then include in-flight bytes without waiting for the network; bounded
-    /// by `pipeline * MAX_IO`.
-    inflight_copies: BTreeMap<u64, Vec<(u64, Vec<u8>)>>,
+    /// Zero-copy slice references of the frame or batch chunk currently in
+    /// flight per inode. A capture can then include in-flight bytes without
+    /// waiting for the network and without cloning payloads on the hot path.
+    inflight_copies: BTreeMap<u64, Vec<InflightRange>>,
     /// Bytes in staged batch files (mirrors the store's accounting).
     staged: usize,
     spilled_batches: u64,
@@ -1035,8 +1152,8 @@ struct SendJob {
 }
 
 enum SendPayload {
-    Frame(Vec<Segment>),
-    Batch(SpilledBatch),
+    Frame(Vec<SendSegment>),
+    Batch(SpilledChunk),
 }
 
 /// Bounded local writeback queue for the isolated-writeback profile (roadmap
@@ -1301,13 +1418,27 @@ impl WritebackQueue {
         // window, then answer EAGAIN so the app retries instead of losing data.
         let started = Instant::now();
         let deadline = started + self.inner.config.admission_timeout;
+        let claim_degraded = || {
+            self.inner
+                .claim
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .as_ref()
+                .is_some_and(ClaimState::degraded)
+        };
+        let has_claim = self
+            .inner
+            .claim
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_some();
         let mut state = queue_lock(&self.inner.state);
         // Wait for this inode's admission turn first: insertion order must
         // match dispatcher order. Earlier turns always advance, even on
         // terminal errors, so this cannot deadlock.
         loop {
             let admit = state.defer_admit.get(&ino).copied().unwrap_or(0);
-            if admit >= sequence || state.shutdown {
+            if admit >= sequence || state.shutdown || claim_degraded() {
                 break;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1321,10 +1452,15 @@ impl WritebackQueue {
                     "writeback admission turn deadline",
                 ));
             }
+            let wait = if has_claim {
+                remaining.min(Duration::from_secs(1))
+            } else {
+                remaining
+            };
             state = self
                 .inner
                 .space
-                .wait_timeout(state, remaining)
+                .wait_timeout(state, wait)
                 .unwrap_or_else(|poison| poison.into_inner())
                 .0;
         }
@@ -1336,6 +1472,9 @@ impl WritebackQueue {
                 state
                     .shutdown
                     .then(|| Error::new(libc::ESTALE, "writeback queue stopped"))
+            })
+            .or_else(|| {
+                claim_degraded().then(|| Error::new(libc::ESTALE, "claim lost during writeback"))
             });
         if let Some(error) = terminal {
             advance_deferred(&mut state, ino, sequence);
@@ -1362,6 +1501,10 @@ impl WritebackQueue {
                     state
                         .shutdown
                         .then(|| Error::new(libc::ESTALE, "writeback queue stopped"))
+                })
+                .or_else(|| {
+                    claim_degraded()
+                        .then(|| Error::new(libc::ESTALE, "claim lost during writeback"))
                 });
             if let Some(error) = terminal {
                 advance_deferred(&mut state, ino, sequence);
@@ -1378,10 +1521,15 @@ impl WritebackQueue {
                 log_admission_wait(&self.inner, "writeback-budget", ino, started);
                 return Err(Error::new(libc::EAGAIN, "writeback budget deadline"));
             }
+            let wait = if has_claim {
+                remaining.min(Duration::from_secs(1))
+            } else {
+                remaining
+            };
             state = self
                 .inner
                 .space
-                .wait_timeout(state, remaining)
+                .wait_timeout(state, wait)
                 .unwrap_or_else(|poison| poison.into_inner())
                 .0;
         }
@@ -1468,6 +1616,20 @@ impl WritebackQueue {
         }
         let started = Instant::now();
         let deadline = started + self.inner.config.admission_timeout;
+        let claim_degraded = || {
+            self.inner
+                .claim
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .as_ref()
+                .is_some_and(ClaimState::degraded)
+        };
+        let has_claim = self
+            .inner
+            .claim
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_some();
         let mut state = queue_lock(&self.inner.state);
         loop {
             if let Some(error) = &state.aborted {
@@ -1479,6 +1641,9 @@ impl WritebackQueue {
             if state.shutdown {
                 return Err(Error::new(libc::ESTALE, "writeback queue stopped"));
             }
+            if claim_degraded() {
+                return Err(Error::new(libc::ESTALE, "claim lost during writeback"));
+            }
             if state.used + state.inflight + payload.len() <= self.inner.config.budget_bytes {
                 break;
             }
@@ -1488,11 +1653,16 @@ impl WritebackQueue {
                 log_admission_wait(&self.inner, "writeback-budget", ino, started);
                 return Err(Error::new(libc::EAGAIN, "writeback budget deadline"));
             }
+            let wait = if has_claim {
+                remaining.min(Duration::from_secs(1))
+            } else {
+                remaining
+            };
             *state.budget_waiters.entry(ino).or_insert(0) += 1;
             state = self
                 .inner
                 .space
-                .wait_timeout(state, remaining)
+                .wait_timeout(state, wait)
                 .unwrap_or_else(|poison| poison.into_inner())
                 .0;
             if let Some(count) = state.budget_waiters.get_mut(&ino) {
@@ -1554,24 +1724,37 @@ impl WritebackQueue {
     /// lives in the session staging store, so a capture must drain them first
     /// (bounded) instead of copying them here.
     pub fn pending_snapshot(&self) -> (BTreeMap<u64, Vec<(u64, Vec<u8>)>>, Vec<u64>) {
-        let state = queue_lock(&self.inner.state);
-        let mut queued: BTreeMap<u64, Vec<(u64, Vec<u8>)>> = BTreeMap::new();
-        for (&ino, segments) in &state.inodes {
-            if state.spilled.contains_key(&ino) || state.spilling.contains(&ino) {
-                continue;
+        let (queued, inflight_refs, staged) = {
+            let state = queue_lock(&self.inner.state);
+            let mut queued: BTreeMap<u64, Vec<(u64, Vec<u8>)>> = BTreeMap::new();
+            for (&ino, segments) in &state.inodes {
+                if state.spilled.contains_key(&ino) || state.spilling.contains(&ino) {
+                    continue;
+                }
+                if !segments.is_empty() {
+                    queued.insert(
+                        ino,
+                        segments.iter().map(|s| (s.offset, s.data.clone())).collect(),
+                    );
+                }
             }
-            if !segments.is_empty() {
-                queued.insert(
+            (
+                queued,
+                state.inflight_copies.clone(),
+                staged_inodes(&state.spilled, &state.spilling, &state.batch_inflight),
+            )
+        };
+        let inflight: BTreeMap<u64, Vec<(u64, Vec<u8>)>> = inflight_refs
+            .into_iter()
+            .map(|(ino, ranges)| {
+                (
                     ino,
-                    segments.iter().map(|s| (s.offset, s.data.clone())).collect(),
-                );
-            }
-        }
-        let segments = merge_pending_ranges(&queued, &state.inflight_copies);
-        (
-            segments,
-            staged_inodes(&state.spilled, &state.spilling, &state.batch_inflight),
-        )
+                    ranges.into_iter().map(|r| (r.offset, r.to_vec())).collect(),
+                )
+            })
+            .collect();
+        let segments = merge_pending_ranges(&queued, &inflight);
+        (segments, staged)
     }
 
     /// Local-only snapshot of ALL unacknowledged dirty ranges, including bytes
@@ -1584,20 +1767,26 @@ impl WritebackQueue {
     pub(crate) fn pending_snapshot_local(
         &self,
     ) -> Result<(BTreeMap<u64, Vec<(u64, Vec<u8>)>>, Vec<u64>)> {
-        let (spilled_meta, inflight, queued, local_busy) = {
+        let (spilled_meta, batch_inflight_inos, inflight, queued, local_busy) = {
             let state = queue_lock(&self.inner.state);
             let mut local_busy: BTreeSet<u64> = state.spilling.iter().copied().collect();
-            for &ino in state.batch_inflight.keys() {
+            let batch_inflight_inos: HashSet<u64> = state.batch_inflight.keys().copied().collect();
+            for &ino in &batch_inflight_inos {
                 if !state.inflight_copies.contains_key(&ino) {
                     local_busy.insert(ino);
                 }
             }
-            let spilled_meta: Vec<(u64, SpillRef, Vec<SegmentMeta>)> = state
-                .spilled
-                .iter()
-                .filter(|(&ino, _)| !local_busy.contains(&ino))
-                .map(|(&ino, b)| (ino, b.spill, b.segments.clone()))
-                .collect();
+            let mut spilled_meta: Vec<(u64, SpillRef, Vec<SegmentMeta>)> = Vec::new();
+            for (&ino, batch) in &state.spilled {
+                if local_busy.contains(&ino) {
+                    continue;
+                }
+                for chunk in &batch.chunks {
+                    if !chunk.segments.is_empty() {
+                        spilled_meta.push((ino, chunk.spill, chunk.segments.clone()));
+                    }
+                }
+            }
             let mut queued: BTreeMap<u64, Vec<(u64, Vec<u8>)>> = BTreeMap::new();
             for (&ino, segments) in &state.inodes {
                 if local_busy.contains(&ino) || segments.is_empty() {
@@ -1610,6 +1799,7 @@ impl WritebackQueue {
             }
             (
                 spilled_meta,
+                batch_inflight_inos,
                 state.inflight_copies.clone(),
                 queued,
                 local_busy.into_iter().collect::<Vec<u64>>(),
@@ -1620,6 +1810,20 @@ impl WritebackQueue {
         }
         let mut combined: BTreeMap<u64, Vec<Segment>> = BTreeMap::new();
         let now = Instant::now();
+        // When an inode has a staged chunk popped into `batch_inflight`, that
+        // chunk is OLDER than any chunks remaining in `spilled[ino]` (FIFO),
+        // so apply batch-inflight ranges BEFORE remaining spilled chunks.
+        // Conversely, a `Frame` in flight (not in `batch_inflight`) is NEWER
+        // than `spilled[ino]`, so apply it AFTER `spilled`.
+        for (ino, ranges) in &inflight {
+            if !batch_inflight_inos.contains(ino) {
+                continue;
+            }
+            let dst = combined.entry(*ino).or_default();
+            for range in ranges {
+                insert_segment(dst, range.offset, 0, 0, range.to_vec(), now, true);
+            }
+        }
         if !spilled_meta.is_empty() {
             let store = self
                 .inner
@@ -1627,7 +1831,27 @@ impl WritebackQueue {
                 .as_ref()
                 .ok_or_else(|| Error::new(libc::EIO, "spilled batch without store"))?;
             for (ino, spill, metas) in spilled_meta {
-                let bytes = store.read(&spill)?;
+                let bytes = match store.read(&spill) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        // A concurrent background stager (`DirtyStore::append`) or send worker
+                        // (`pop_front` / `remove`) can mutate or remove `spill` after we dropped
+                        // `state` above. Detect that transient local transition and ask the
+                        // caller to retry via `local_busy` instead of returning a spurious EIO.
+                        let state = queue_lock(&self.inner.state);
+                        let changed = state.spilling.contains(&ino)
+                            || state.batch_inflight.contains_key(&ino)
+                            || !state.spilled.get(&ino).is_some_and(|batch| {
+                                batch.chunks.iter().any(|c| {
+                                    c.spill.id == spill.id && c.spill.len == spill.len
+                                })
+                            });
+                        if changed {
+                            return Ok((BTreeMap::new(), vec![ino]));
+                        }
+                        return Err(err);
+                    }
+                };
                 let dst = combined.entry(ino).or_default();
                 for meta in metas {
                     let start = meta.file_offset as usize;
@@ -1645,9 +1869,12 @@ impl WritebackQueue {
             }
         }
         for (ino, ranges) in inflight {
+            if batch_inflight_inos.contains(&ino) {
+                continue;
+            }
             let dst = combined.entry(ino).or_default();
-            for (offset, data) in ranges {
-                insert_segment(dst, offset, 0, 0, data, now, true);
+            for range in ranges {
+                insert_segment(dst, range.offset, 0, 0, range.to_vec(), now, true);
             }
         }
         for (ino, ranges) in queued {
@@ -1739,7 +1966,9 @@ impl WritebackQueue {
                             .get(&ino)
                             .is_some_and(|segments| !segments.is_empty())
                             || state.sending.contains_key(&ino)
-                            || state.batch_inflight.contains_key(&ino);
+                            || state.batch_inflight.contains_key(&ino)
+                            || state.spilled.contains_key(&ino)
+                            || state.spilling.contains(&ino);
                         if pending {
                             return Err(Error::new(libc::ETIMEDOUT, "writeback drain deadline"));
                         }
@@ -2227,7 +2456,7 @@ fn batch_ready(state: &QueueState, ino: u64, now: Instant) -> bool {
         && state
             .spilled
             .get(&ino)
-            .is_some_and(|batch| !batch.segments.is_empty())
+            .is_some_and(|batch| !batch.is_empty())
 }
 
 fn has_ready(state: &QueueState, now: Instant) -> bool {
@@ -2302,7 +2531,7 @@ fn earliest_retry(state: &QueueState, now: Instant) -> Option<Instant> {
             && (state
                 .spilled
                 .get(ino)
-                .is_some_and(|batch| !batch.segments.is_empty())
+                .is_some_and(|batch| !batch.is_empty())
                 || state.inodes.get(ino).is_some_and(|s| !s.is_empty()))
         {
             earliest = Some(earliest.map_or(*until, |current| current.min(*until)));
@@ -2319,7 +2548,7 @@ fn sendable_work(state: &QueueState) -> bool {
         || state
             .spilled
             .iter()
-            .any(|(ino, batch)| !batch.segments.is_empty() && !state.failed.contains_key(ino))
+            .any(|(ino, batch)| !batch.is_empty() && !state.failed.contains_key(ino))
 }
 
 /// A3-4 recency merge for capture ranges. A frame handed to a send worker
@@ -2397,7 +2626,7 @@ fn log_quarantine(ino: u64, error: &Error) {
     }
 }
 
-fn take_chunk(state: &mut QueueState, ino: u64) -> Option<Vec<Segment>> {
+fn take_chunk(state: &mut QueueState, ino: u64) -> Option<Vec<SendSegment>> {
     const SMALL_SEGMENT_MAX: usize = 16 * 1024;
     const SMALL_COHORT_ITEMS: usize = 32;
     const SMALL_COHORT_BYTES: usize = 512 * 1024;
@@ -2420,14 +2649,20 @@ fn take_chunk(state: &mut QueueState, ino: u64) -> Option<Vec<Segment>> {
     let mut taken_bytes = first.data.len();
     let mut min_off = first.offset;
     let mut max_end = first.offset + first.data.len() as u64;
-    let mut batch = Vec::with_capacity(if first.data.len() <= SMALL_SEGMENT_MAX {
+    let mut batch: Vec<SendSegment> = Vec::with_capacity(if first.data.len() <= SMALL_SEGMENT_MAX {
         segments.len().min(SMALL_COHORT_ITEMS).max(1)
     } else {
         1
     });
     let can_coalesce_small =
         first.data.len() <= SMALL_SEGMENT_MAX && (first.flags & libc::O_APPEND == 0);
-    batch.push(first);
+    batch.push(SendSegment {
+        offset: first.offset,
+        fh: first.fh,
+        flags: first.flags,
+        data: Arc::new(first.data),
+        since: first.since,
+    });
     if can_coalesce_small {
         while batch.len() < SMALL_COHORT_ITEMS && !segments.is_empty() {
             let next_len = segments[0].data.len();
@@ -2442,7 +2677,13 @@ fn take_chunk(state: &mut QueueState, ino: u64) -> Option<Vec<Segment>> {
             taken_bytes += seg.data.len();
             min_off = min_off.min(seg.offset);
             max_end = max_end.max(seg.offset + seg.data.len() as u64);
-            batch.push(seg);
+            batch.push(SendSegment {
+                offset: seg.offset,
+                fh: seg.fh,
+                flags: seg.flags,
+                data: Arc::new(seg.data),
+                since: seg.since,
+            });
         }
     }
     state.used -= taken_bytes;
@@ -2452,7 +2693,12 @@ fn take_chunk(state: &mut QueueState, ino: u64) -> Option<Vec<Segment>> {
         ino,
         batch
             .iter()
-            .map(|seg| (seg.offset, seg.data.clone()))
+            .map(|seg| InflightRange {
+                offset: seg.offset,
+                buf: Arc::clone(&seg.data),
+                start: 0,
+                len: seg.data.len(),
+            })
             .collect(),
     );
     Some(batch)
@@ -2711,9 +2957,25 @@ fn run_send_worker(weak: Weak<QueueInner>, receiver: Arc<Mutex<mpsc::Receiver<Se
                 if !state.finalized {
                     let mut drain_iter = segments.drain(..).zip(results);
                     for (segment, result) in &mut drain_iter {
-                        if !apply_writeback_result(&inner, job.ino, segment, result, &mut state) {
+                        let len = segment.data.len();
+                        if matches!(result, Ok(written) if written == len) {
+                            state.frames += 1;
+                            state.bytes += len as u64;
+                            state.max_batch_bytes = state.max_batch_bytes.max(len);
+                            state.retry_count.remove(&job.ino);
+                            state.retry_after.remove(&job.ino);
+                            note_network_sample(&mut state, len);
+                            continue;
+                        }
+                        if !apply_writeback_result(
+                            &inner,
+                            job.ino,
+                            segment.into_segment(),
+                            result,
+                            &mut state,
+                        ) {
                             let leftover: Vec<Segment> =
-                                drain_iter.map(|(seg, _)| seg).collect();
+                                drain_iter.map(|(seg, _)| seg.into_segment()).collect();
                             for seg in leftover.into_iter().rev() {
                                 queue_insert(&mut state, job.ino, seg, false);
                             }
@@ -2753,7 +3015,7 @@ fn run_send_worker(weak: Weak<QueueInner>, receiver: Arc<Mutex<mpsc::Receiver<Se
                 // its pending closes once the result is applied below.
                 let staged_ino = job.ino;
                 let bytes = match read {
-                    Ok(bytes) => bytes,
+                    Ok(bytes) => Arc::new(bytes),
                     Err(_) => {
                         // The staging disk lost acknowledged bytes. Never send
                         // a partial or wrong frame: quarantine the inode and
@@ -2783,56 +3045,69 @@ fn run_send_worker(weak: Weak<QueueInner>, receiver: Arc<Mutex<mpsc::Receiver<Se
                     }
                 };
                 state.spill_read_bytes += total as u64;
-                let mut pending: VecDeque<Segment> = VecDeque::new();
-                let mut batch_copies: Vec<(u64, Vec<u8>)> =
-                    Vec::with_capacity(batch.segments.len());
-                for meta in &batch.segments {
-                    // Cancellation leaves holes in the batch file; slice the
-                    // live bytes by their recorded file offset.
-                    let start = meta.file_offset as usize;
-                    let end = start + meta.len;
-                    let slice = bytes[start..end].to_vec();
-                    batch_copies.push((meta.offset, slice.clone()));
-                    pending.push_back(Segment {
+                // Stream chunks directly from the single Arc<Vec<u8>> read buffer
+                // and share zero-copy slice references with `inflight_copies` so
+                // flushing a staged batch uses 1x RAM instead of 3x.
+                let batch_copies: Vec<InflightRange> = batch
+                    .segments
+                    .iter()
+                    .map(|meta| InflightRange {
                         offset: meta.offset,
-                        fh: meta.fh,
-                        flags: meta.flags,
-                        data: slice,
-                        since: meta.since,
-                    });
-                }
+                        buf: Arc::clone(&bytes),
+                        start: meta.file_offset as usize,
+                        len: meta.len,
+                    })
+                    .collect();
+                let mut pending: VecDeque<SegmentMeta> = batch.segments.into_iter().collect();
                 state.inflight_copies.insert(job.ino, batch_copies);
                 while !pending.is_empty() {
-                    let mut chunk = Vec::with_capacity(32);
+                    let mut chunk: Vec<SegmentMeta> = Vec::with_capacity(32);
                     let mut chunk_bytes = 0usize;
                     while let Some(front) = pending.front() {
                         if !chunk.is_empty()
-                            && (front.data.len() > 16 * 1024
+                            && (front.len > 16 * 1024
                                 || (front.flags & libc::O_APPEND != 0)
                                 || chunk.len() >= 32
-                                || chunk_bytes + front.data.len() > 512 * 1024)
+                                || chunk_bytes + front.len > 512 * 1024)
                         {
                             break;
                         }
-                        let seg = pending.pop_front().unwrap();
-                        let len = seg.data.len();
-                        let solo = len > 16 * 1024 || (seg.flags & libc::O_APPEND != 0);
+                        let mut meta = pending.pop_front().unwrap();
+                        if meta.len > MAX_IO {
+                            let tail = SegmentMeta {
+                                offset: meta.offset + MAX_IO as u64,
+                                fh: meta.fh,
+                                flags: meta.flags,
+                                len: meta.len - MAX_IO,
+                                since: meta.since,
+                                file_offset: meta.file_offset + MAX_IO as u64,
+                            };
+                            meta.len = MAX_IO;
+                            pending.push_front(tail);
+                        }
+                        let len = meta.len;
+                        let solo = len > 16 * 1024 || (meta.flags & libc::O_APPEND != 0);
                         chunk_bytes += len;
-                        chunk.push(seg);
+                        chunk.push(meta);
                         if solo {
                             break;
                         }
                     }
                     drop(state);
                     let results = if chunk.len() == 1 {
-                        let s = &chunk[0];
+                        let m = &chunk[0];
+                        let start = m.file_offset as usize;
+                        let end = start + m.len;
                         vec![inner
                             .sink
-                            .write(job.ino, s.fh, s.offset, s.flags, &s.data)]
+                            .write(job.ino, m.fh, m.offset, m.flags, &bytes[start..end])]
                     } else {
                         let refs: Vec<(u64, u64, i32, &[u8])> = chunk
                             .iter()
-                            .map(|s| (s.fh, s.offset, s.flags, s.data.as_slice()))
+                            .map(|m| {
+                                let start = m.file_offset as usize;
+                                (m.fh, m.offset, m.flags, &bytes[start..start + m.len])
+                            })
                             .collect();
                         inner.sink.write_many(job.ino, &refs)
                     };
@@ -2842,11 +3117,28 @@ fn run_send_worker(weak: Weak<QueueInner>, receiver: Arc<Mutex<mpsc::Receiver<Se
                     }
                     let mut halted = false;
                     let mut iter = chunk.into_iter().zip(results);
-                    for (segment, result) in &mut iter {
+                    for (meta, result) in &mut iter {
+                        if matches!(result, Ok(written) if written == meta.len) {
+                            state.frames += 1;
+                            state.bytes += meta.len as u64;
+                            state.max_batch_bytes = state.max_batch_bytes.max(meta.len);
+                            state.retry_count.remove(&job.ino);
+                            state.retry_after.remove(&job.ino);
+                            note_network_sample(&mut state, meta.len);
+                            continue;
+                        }
+                        let start = meta.file_offset as usize;
+                        let segment = Segment {
+                            offset: meta.offset,
+                            fh: meta.fh,
+                            flags: meta.flags,
+                            data: bytes[start..start + meta.len].to_vec(),
+                            since: meta.since,
+                        };
                         if !apply_writeback_result(&inner, job.ino, segment, result, &mut state) {
-                            let rest: Vec<Segment> = iter.map(|(s, _)| s).collect();
-                            for s in rest.into_iter().rev() {
-                                pending.push_front(s);
+                            let rest: Vec<SegmentMeta> = iter.map(|(m, _)| m).collect();
+                            for m in rest.into_iter().rev() {
+                                pending.push_front(m);
                             }
                             halted = true;
                             break;
@@ -2866,7 +3158,15 @@ fn run_send_worker(weak: Weak<QueueInner>, receiver: Arc<Mutex<mpsc::Receiver<Se
                 // Anything not attempted goes back as in-memory backlog, in
                 // order; a terminal state also retains the remaining bytes.
                 if !state.finalized {
-                    for segment in pending.into_iter().rev() {
+                    for meta in pending.into_iter().rev() {
+                        let start = meta.file_offset as usize;
+                        let segment = Segment {
+                            offset: meta.offset,
+                            fh: meta.fh,
+                            flags: meta.flags,
+                            data: bytes[start..start + meta.len].to_vec(),
+                            since: meta.since,
+                        };
                         queue_insert(&mut state, job.ino, segment, false);
                     }
                 }
@@ -2879,6 +3179,7 @@ fn run_send_worker(weak: Weak<QueueInner>, receiver: Arc<Mutex<mpsc::Receiver<Se
                     queue_close_candidate(&mut state, staged_ino);
                 }
                 drop(state);
+                drop(bytes);
                 inner.space.notify_all();
                 inner.wake.notify_all();
             }
@@ -2985,7 +3286,6 @@ fn stage_once(inner: &Arc<QueueInner>) -> StageOutcome {
         if cap == 0 {
             return StageOutcome::Idle;
         }
-        let existing = state.spilled.get(&ino).map(|batch| batch.spill);
         let Some(segments) = state.inodes.get_mut(&ino) else {
             return StageOutcome::Idle;
         };
@@ -3013,6 +3313,15 @@ fn stage_once(inner: &Arc<QueueInner>) -> StageOutcome {
         if taken.is_empty() {
             return StageOutcome::Idle;
         }
+        // Bound each individual spill file so flushing a large sequential write
+        // reads bounded chunks instead of pulling the entire reservoir into RAM.
+        let max_file = max_spill_file_bytes(&inner.config);
+        let existing = state
+            .spilled
+            .get(&ino)
+            .and_then(|batch| batch.chunks.back())
+            .filter(|chunk| chunk.spill.len.saturating_add(bytes) <= max_file)
+            .map(|chunk| chunk.spill);
         state.used -= bytes;
         state.spilling.insert(ino);
         (ino, taken, bytes, existing)
@@ -3048,28 +3357,63 @@ fn stage_once(inner: &Arc<QueueInner>) -> StageOutcome {
                     meta
                 })
                 .collect();
-            if let Some(batch) = state.spilled.get_mut(&ino) {
-                batch.spill = spill;
-                if batch.segments.is_empty() {
-                    batch.start = start;
-                    batch.end = end;
+            if let Some(prev) = existing {
+                if let Some(batch) = state.spilled.get_mut(&ino) {
+                    if let Some(chunk) = batch
+                        .chunks
+                        .back_mut()
+                        .filter(|chunk| chunk.spill.id == prev.id)
+                    {
+                        chunk.spill = spill;
+                        chunk.segments.extend(metas);
+                        chunk.recompute_bounds();
+                    } else {
+                        let mut chunk = SpilledChunk {
+                            spill,
+                            segments: metas,
+                            bytes,
+                            start,
+                            end,
+                        };
+                        chunk.recompute_bounds();
+                        batch.chunks.push_back(chunk);
+                    }
+                    batch.recompute_bounds();
                 } else {
-                    batch.start = batch.start.min(start);
-                    batch.end = batch.end.max(end);
-                }
-                batch.segments.extend(metas);
-                batch.bytes += bytes;
-            } else {
-                state.spilled.insert(
-                    ino,
-                    SpilledBatch {
+                    let mut chunk = SpilledChunk {
                         spill,
                         segments: metas,
                         bytes,
                         start,
                         end,
-                    },
-                );
+                    };
+                    chunk.recompute_bounds();
+                    let mut batch = SpilledBatch {
+                        chunks: VecDeque::from([chunk]),
+                        bytes: 0,
+                        start: 0,
+                        end: 0,
+                    };
+                    batch.recompute_bounds();
+                    state.spilled.insert(ino, batch);
+                }
+            } else {
+                let mut chunk = SpilledChunk {
+                    spill,
+                    segments: metas,
+                    bytes,
+                    start,
+                    end,
+                };
+                chunk.recompute_bounds();
+                let batch = state.spilled.entry(ino).or_insert_with(|| SpilledBatch {
+                    chunks: VecDeque::new(),
+                    bytes: 0,
+                    start: 0,
+                    end: 0,
+                });
+                batch.chunks.push_back(chunk);
+                batch.recompute_bounds();
             }
             state.staged += bytes;
             state.spilled_batches += 1;
@@ -3125,15 +3469,25 @@ fn stage_once(inner: &Arc<QueueInner>) -> StageOutcome {
         Err(_) => {
             // Never a write error: keep the acknowledged bytes in memory, skip
             // the lane for the cooldown window and let the network drain them.
-            if state
-                .spilled
-                .get(&ino)
-                .is_some_and(|batch| batch.segments.is_empty())
-            {
-                if let Some(batch) = state.spilled.remove(&ino) {
-                    state.stage_releases.push(batch.spill);
+            let mut releases = Vec::new();
+            let mut remove_batch = false;
+            if let Some(batch) = state.spilled.get_mut(&ino) {
+                let mut kept = VecDeque::with_capacity(batch.chunks.len());
+                for chunk in batch.chunks.drain(..) {
+                    if chunk.segments.is_empty() {
+                        releases.push(chunk.spill);
+                    } else {
+                        kept.push_back(chunk);
+                    }
                 }
+                batch.chunks = kept;
+                batch.recompute_bounds();
+                remove_batch = batch.chunks.is_empty();
             }
+            if remove_batch {
+                state.spilled.remove(&ino);
+            }
+            state.stage_releases.extend(releases);
             state.spill_failures += 1;
             state.stage_rate = 0.0;
             state.stage_probe_failures = state.stage_probe_failures.saturating_add(1);
@@ -3160,7 +3514,9 @@ fn stage_once(inner: &Arc<QueueInner>) -> StageOutcome {
 /// the sender skips them by file offset, so cancellation never touches the
 /// disk and never blocks a write.
 fn cancel_staged_overlap(state: &mut QueueState, ino: u64, offset: u64, end: u64) {
-    let removed = {
+    let spilling = state.spilling.contains(&ino);
+    let mut releases = Vec::new();
+    let (removed, remove_batch) = {
         let Some(batch) = state.spilled.get_mut(&ino) else {
             return;
         };
@@ -3168,51 +3524,59 @@ fn cancel_staged_overlap(state: &mut QueueState, ino: u64, offset: u64, end: u64
             return;
         }
         let before = batch.bytes;
-        let mut live: Vec<SegmentMeta> = Vec::with_capacity(batch.segments.len() + 2);
-        for meta in std::mem::take(&mut batch.segments) {
-            let meta_end = meta.offset + meta.len as u64;
-            if meta_end <= offset || meta.offset >= end {
-                live.push(meta);
-                continue;
+        let last_idx = batch.chunks.len().saturating_sub(1);
+        let mut kept_chunks = VecDeque::with_capacity(batch.chunks.len());
+        for (idx, mut chunk) in batch.chunks.drain(..).enumerate() {
+            if end > chunk.start && offset < chunk.end {
+                let mut live: Vec<SegmentMeta> = Vec::with_capacity(chunk.segments.len() + 2);
+                for meta in std::mem::take(&mut chunk.segments) {
+                    let meta_end = meta.offset + meta.len as u64;
+                    if meta_end <= offset || meta.offset >= end {
+                        live.push(meta);
+                        continue;
+                    }
+                    if meta.offset < offset {
+                        live.push(SegmentMeta {
+                            offset: meta.offset,
+                            fh: meta.fh,
+                            flags: meta.flags,
+                            len: (offset - meta.offset) as usize,
+                            since: meta.since,
+                            file_offset: meta.file_offset,
+                        });
+                    }
+                    if meta_end > end {
+                        let skipped = end - meta.offset;
+                        live.push(SegmentMeta {
+                            offset: end,
+                            fh: meta.fh,
+                            flags: meta.flags,
+                            len: (meta_end - end) as usize,
+                            since: meta.since,
+                            file_offset: meta.file_offset + skipped,
+                        });
+                    }
+                }
+                chunk.segments = live;
+                chunk.recompute_bounds();
             }
-            if meta.offset < offset {
-                live.push(SegmentMeta {
-                    offset: meta.offset,
-                    fh: meta.fh,
-                    flags: meta.flags,
-                    len: (offset - meta.offset) as usize,
-                    since: meta.since,
-                    file_offset: meta.file_offset,
-                });
-            }
-            if meta_end > end {
-                let skipped = end - meta.offset;
-                live.push(SegmentMeta {
-                    offset: end,
-                    fh: meta.fh,
-                    flags: meta.flags,
-                    len: (meta_end - end) as usize,
-                    since: meta.since,
-                    file_offset: meta.file_offset + skipped,
-                });
+            // Keep the back chunk alive while `stage_once` is concurrently
+            // appending to it so `release_staged_files` never unlinks it mid-append.
+            if chunk.segments.is_empty() && !(spilling && idx == last_idx) {
+                releases.push(chunk.spill);
+            } else {
+                kept_chunks.push_back(chunk);
             }
         }
-        batch.segments = live;
-        let kept: usize = batch.segments.iter().map(|meta| meta.len).sum();
-        batch.bytes = kept;
-        before.saturating_sub(kept)
+        batch.chunks = kept_chunks;
+        batch.recompute_bounds();
+        (before.saturating_sub(batch.bytes), batch.chunks.is_empty())
     };
     state.staged = state.staged.saturating_sub(removed);
     state.stage_cancelled_bytes = state.stage_cancelled_bytes.saturating_add(removed as u64);
-    if !state.spilling.contains(&ino)
-        && state
-            .spilled
-            .get(&ino)
-            .is_some_and(|batch| batch.segments.is_empty())
-    {
-        if let Some(batch) = state.spilled.remove(&ino) {
-            state.stage_releases.push(batch.spill);
-        }
+    state.stage_releases.extend(releases);
+    if remove_batch {
+        state.spilled.remove(&ino);
     }
 }
 
@@ -3402,9 +3766,25 @@ fn run_writeback_sender(weak: Weak<QueueInner>) {
                 // Staged batches upload only when no fresh frame is ready, so
                 // a disk backlog never delays fresh bytes (see next_dispatch).
                 if let Dispatch::Batch(ino) = dispatch {
-                    let Some(batch) = state.spilled.remove(&ino) else {
-                        continue;
+                    let batch = {
+                        let Some(spilled) = state.spilled.get_mut(&ino) else {
+                            continue;
+                        };
+                        let Some(chunk) = spilled.chunks.pop_front() else {
+                            state.spilled.remove(&ino);
+                            continue;
+                        };
+                        if spilled.chunks.is_empty() {
+                            state.spilled.remove(&ino);
+                        } else {
+                            spilled.recompute_bounds();
+                        }
+                        chunk
                     };
+                    if batch.segments.is_empty() {
+                        state.stage_releases.push(batch.spill);
+                        continue;
+                    }
                     state.batch_inflight.insert(ino, batch.bytes);
                     state.sending.insert(ino, (batch.start, batch.end));
                     state.inflight += batch.bytes;
@@ -3419,16 +3799,26 @@ fn run_writeback_sender(weak: Weak<QueueInner>) {
                         ino,
                         payload: SendPayload::Batch(batch),
                     };
+                    let restore_chunk = |state: &mut QueueState, ino: u64, chunk: SpilledChunk| {
+                        state.inflight = state.inflight.saturating_sub(chunk.bytes);
+                        state.staged += chunk.bytes;
+                        let entry = state.spilled.entry(ino).or_insert_with(|| SpilledBatch {
+                            chunks: VecDeque::new(),
+                            bytes: 0,
+                            start: 0,
+                            end: 0,
+                        });
+                        entry.chunks.push_front(chunk);
+                        entry.recompute_bounds();
+                    };
                     match sender {
                         Some(sender) => {
                             if let Err(mpsc::SendError(job)) = sender.send(job) {
-                                // Workers gone: put the batch back and stop.
+                                // Workers gone: put the chunk back at the front and stop.
                                 state.sending.remove(&ino);
                                 state.batch_inflight.remove(&ino);
-                                if let SendPayload::Batch(batch) = job.payload {
-                                    state.inflight = state.inflight.saturating_sub(batch.bytes);
-                                    state.staged += batch.bytes;
-                                    state.spilled.insert(ino, batch);
+                                if let SendPayload::Batch(chunk) = job.payload {
+                                    restore_chunk(&mut state, ino, chunk);
                                 }
                                 break;
                             }
@@ -3436,10 +3826,8 @@ fn run_writeback_sender(weak: Weak<QueueInner>) {
                         None => {
                             state.sending.remove(&ino);
                             state.batch_inflight.remove(&ino);
-                            if let SendPayload::Batch(batch) = job.payload {
-                                state.inflight = state.inflight.saturating_sub(batch.bytes);
-                                state.staged += batch.bytes;
-                                state.spilled.insert(ino, batch);
+                            if let SendPayload::Batch(chunk) = job.payload {
+                                restore_chunk(&mut state, ino, chunk);
                             }
                             break;
                         }
@@ -3473,7 +3861,7 @@ fn run_writeback_sender(weak: Weak<QueueInner>) {
                                 let total: usize = segments.iter().map(|s| s.data.len()).sum();
                                 state.inflight = state.inflight.saturating_sub(total);
                                 for seg in segments.into_iter().rev() {
-                                    queue_insert(&mut state, ino, seg, false);
+                                    queue_insert(&mut state, ino, seg.into_segment(), false);
                                 }
                             }
                             break;
@@ -3484,7 +3872,7 @@ fn run_writeback_sender(weak: Weak<QueueInner>) {
                         state.inflight_copies.remove(&ino);
                         state.inflight = state.inflight.saturating_sub(frame_bytes);
                         for seg in segments.into_iter().rev() {
-                            queue_insert(&mut state, ino, seg, false);
+                            queue_insert(&mut state, ino, seg.into_segment(), false);
                         }
                         break;
                     }
@@ -3632,12 +4020,82 @@ struct PendingCreate {
     ready: Condvar,
 }
 
+/// FIFO ticket gate for per-(parent, name) fast-path metadata commits (P1-7).
+/// Tickets are allocated in dispatcher order under `Core`'s lock so workers in
+/// `commit_pool` execute create/unlink/re-create strictly in dispatcher order
+/// instead of racing on an unordered mutex.
+struct NameQueue {
+    state: Mutex<NameQueueState>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct NameQueueState {
+    next_ticket: u64,
+    serving: u64,
+}
+
+struct NameTicketGuard<'a> {
+    queue: &'a NameQueue,
+    ticket: u64,
+}
+
+impl Drop for NameTicketGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if state.serving == self.ticket {
+            state.serving = state.serving.saturating_add(1);
+            self.queue.ready.notify_all();
+        }
+    }
+}
+
+impl NameQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(NameQueueState::default()),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn take_ticket(&self) -> u64 {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let ticket = state.next_ticket;
+        state.next_ticket = state.next_ticket.saturating_add(1);
+        ticket
+    }
+
+    fn lock_turn(&self, ticket: u64) -> NameTicketGuard<'_> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        while state.serving != ticket {
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
+        NameTicketGuard {
+            queue: self,
+            ticket,
+        }
+    }
+}
+
 /// One in-flight per-name commit gate. `holders` counts every reference
 /// (dispatcher and queued commit jobs); the map entry is removed when the
 /// last holder releases it, keeping the table proportional to in-flight
 /// commits rather than to the namespace size.
 struct NameGate {
-    gate: Arc<Mutex<()>>,
+    gate: Arc<NameQueue>,
     holders: usize,
 }
 
@@ -3762,7 +4220,7 @@ struct Core {
     /// In-flight fast-path metadata commits per parent directory; rmdir,
     /// fsyncdir and unmount wait for zero before asking the server.
     pending_meta: HashMap<u64, usize>,
-    meta_idle: Arc<(Mutex<()>, Condvar)>,
+    meta_idle: Arc<Condvar>,
     /// FUSE inode -> (remote parent, name) for local getattr answers.
     names: HashMap<u64, (u64, Vec<u8>)>,
     /// Directory attributes for local getattr under an exclusive claim. Seeded
@@ -3807,26 +4265,21 @@ fn wait_meta_commits(
     parent: Option<u64>,
     deadline: Option<Instant>,
 ) -> Result<()> {
+    let mut guard = core_lock(core);
+    let idle = guard.meta_idle.clone();
     loop {
-        let pending = {
-            let core = core_lock(core);
-            match parent {
-                Some(parent) => core.pending_meta.get(&parent).copied().unwrap_or(0),
-                None => core.pending_meta.values().copied().sum(),
-            }
+        let pending = match parent {
+            Some(parent) => guard.pending_meta.get(&parent).copied().unwrap_or(0),
+            None => guard.pending_meta.values().copied().sum(),
         };
         if pending == 0 {
             return Ok(());
         }
-        let idle = core_lock(core).meta_idle.clone();
-        let (lock, ready) = &*idle;
-        let guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
         match deadline {
             None => {
-                let guard = ready
+                guard = idle
                     .wait(guard)
                     .unwrap_or_else(|poison| poison.into_inner());
-                drop(guard);
             }
             Some(deadline) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -3836,11 +4289,18 @@ fn wait_meta_commits(
                         "metadata commit drain deadline",
                     ));
                 }
-                let (guard, timed_out) = ready
+                let (next, timed_out) = idle
                     .wait_timeout(guard, remaining)
                     .unwrap_or_else(|poison| poison.into_inner());
-                drop(guard);
+                guard = next;
                 if timed_out.timed_out() {
+                    let still_pending = match parent {
+                        Some(parent) => guard.pending_meta.get(&parent).copied().unwrap_or(0),
+                        None => guard.pending_meta.values().copied().sum(),
+                    };
+                    if still_pending == 0 {
+                        return Ok(());
+                    }
                     return Err(Error::new(
                         libc::ETIMEDOUT,
                         "metadata commit drain deadline",
@@ -4275,7 +4735,18 @@ fn materialize_dir(
                     "directory snapshot entry budget exhausted by other open handles",
                 ));
             }
-            let entries = Arc::new(meta.list_all(remote, budget.min(LIST_MAX_ENTRIES))?);
+            let limit = budget.min(LIST_MAX_ENTRIES);
+            let mut list_attempt = 0usize;
+            let entries = Arc::new(loop {
+                match meta.list_all(remote, limit) {
+                    Ok(list) => break list,
+                    Err(e) if e.code == libc::EPROTO && list_attempt < 3 => {
+                        list_attempt += 1;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            });
             // Build the name index before taking the core lock: at a million
             // entries this hash build is the largest single-threaded piece of
             // the install, and it must not block every other FUSE op.
@@ -4443,16 +4914,24 @@ impl Core {
     /// running; the gate then disappears, so the table stays proportional to
     /// in-flight commits (a 1M-create directory would otherwise leave 1M
     /// locks that every FORGET had to scan).
-    fn name_lock(&mut self, parent: u64, name: &[u8]) -> Arc<Mutex<()>> {
+    fn name_lock(&mut self, parent: u64, name: &[u8]) -> Arc<NameQueue> {
         let entry = self
             .pending_names
             .entry((parent, name.to_vec()))
             .or_insert_with(|| NameGate {
-                gate: Arc::new(Mutex::new(())),
+                gate: Arc::new(NameQueue::new()),
                 holders: 0,
             });
         entry.holders = entry.holders.saturating_add(1);
         entry.gate.clone()
+    }
+
+    /// Reserve the next FIFO turn on the per-name commit gate while holding
+    /// `Core`'s lock in the dispatcher (P1-7).
+    fn name_turn(&mut self, parent: u64, name: &[u8]) -> (Arc<NameQueue>, u64) {
+        let queue = self.name_lock(parent, name);
+        let ticket = queue.take_ticket();
+        (queue, ticket)
     }
 
     fn release_name_lock(&mut self, parent: u64, name: &[u8]) {
@@ -4591,7 +5070,7 @@ impl Core {
             *count = count.saturating_sub(1);
             if *count == 0 {
                 self.pending_meta.remove(&parent);
-                self.meta_idle.1.notify_all();
+                self.meta_idle.notify_all();
             }
         }
     }
@@ -5919,12 +6398,7 @@ impl std::fmt::Debug for Dtfs {
 
 impl Drop for Dtfs {
     fn drop(&mut self) {
-        self.stopping.store(true, Ordering::Release);
-        self.prefetch_stop.store(true, Ordering::Release);
-        self.drain_for_unmount();
-        if let Some(queue) = &self.writeback_queue {
-            queue.shutdown();
-        }
+        self.shutdown_and_drain();
     }
 }
 
@@ -5992,6 +6466,7 @@ impl Dtfs {
             ctime_ns: now,
             blocks: Some(0),
             rdev: 0,
+            xattr_hint: dtfs_client::XATTR_HINT_NONE,
         };
         if core.track_pending_handle(local_fh, flags).is_err() {
             return None;
@@ -6011,13 +6486,14 @@ impl Dtfs {
         let pending = PendingCreate::new();
         core.pending.insert(local_ino, pending.clone());
         core.meta_commit_started(parent_remote);
-        let name_lock = core.name_lock(parent_remote, name);
+        let (name_queue, name_ticket) = core.name_turn(parent_remote, name);
         let attr = core.attr(&stat);
         let ttl = core.reply_ttl();
         drop(core);
 
-        // The commit runs on the metadata pool, holding the per-name lock the
-        // whole time so create/unlink/rename of one name stay ordered.
+        // The commit runs on the commit pool, strictly ordered per (parent, name)
+        // by the FIFO ticket assigned above so create/unlink/re-create execute on
+        // the server in exact dispatcher order (P1-7).
         let core_arc = self.core.clone();
         let meta = self.meta.clone();
         let batcher = self.meta_batcher.clone();
@@ -6026,9 +6502,7 @@ impl Dtfs {
         let name = name.to_vec();
         let perm = mode & !umask;
         let job = Box::new(move |_: bool| {
-            let _guard = name_lock
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let _guard = name_queue.lock_turn(name_ticket);
             let rpc_started = mono_ns();
             let op = MetaOp::CreateOpen {
                 parent: parent_remote,
@@ -6073,9 +6547,11 @@ impl Dtfs {
                             .lock()
                             .unwrap_or_else(|poison| poison.into_inner());
                         if let Some(entry) = index.get_mut(&name) {
-                            let mut fresh = stat.clone();
-                            fresh.ino = local_ino;
-                            *entry = fresh;
+                            if entry.ino == local_ino {
+                                let mut fresh = stat.clone();
+                                fresh.ino = local_ino;
+                                *entry = fresh;
+                            }
                         }
                     }
                     core.seed_capability_hint(local_ino, local_fh, created, started, epoch);
@@ -6097,7 +6573,17 @@ impl Dtfs {
                 Err(error) => {
                     let mut core = core_lock(&core_arc);
                     core.pending.remove(&local_ino);
-                    core.dir_cache_forget(parent_remote, &name);
+                    let still_same_entry = core.cached_dir(parent_remote).is_some_and(|cache| {
+                        cache
+                            .index
+                            .lock()
+                            .ok()
+                            .and_then(|idx| idx.get(&name).map(|entry| entry.ino == local_ino))
+                            .unwrap_or(false)
+                    });
+                    if still_same_entry {
+                        core.dir_cache_forget(parent_remote, &name);
+                    }
                     core.async_meta_errors = core.async_meta_errors.saturating_add(1);
                     core.meta_commit_finished(parent_remote);
                     core.release_name_lock(parent_remote, &name);
@@ -6197,7 +6683,7 @@ impl Dtfs {
         let io_queue = if cache_profile.writeback() {
             (usize::from(writeback_window.0) * 4).max(64)
         } else {
-            32
+            (workers * 4).max(32)
         };
         let meta_workers = meta.concurrency().clamp(1, 64);
         // Cache hits are answered in the dispatcher; this pool carries the
@@ -6259,7 +6745,7 @@ impl Dtfs {
             next_fast_fh: FAST_FH_BASE,
             async_meta_errors: 0,
             pending_meta: HashMap::new(),
-            meta_idle: Arc::new((Mutex::new(()), Condvar::new())),
+            meta_idle: Arc::new(Condvar::new()),
             names: HashMap::new(),
             has_writes: HashSet::new(),
             local_sizes: HashMap::new(),
@@ -6528,14 +7014,12 @@ impl Dtfs {
         self.prefetch_cache.as_ref().map(|cache| cache.snapshot())
     }
 
-    /// Start the mount-time prefetch (`prd/mount-prefetch.md`). Directory
-    /// snapshots are seeded from the background stream; mount waits at most
-    /// `prefetch.wait` for the metadata phase (everything before the first
-    /// blob) so the first `ls` is already local. The blob phase continues in
-    /// the background and is abandoned on unmount via `prefetch_stop`.
-    fn run_mount_prefetch(&self) {
+    /// Prepare the mount-time prefetch launcher without spawning a thread yet,
+    /// so mount setup can start it ONLY after claim acquisition and
+    /// `fuser::Session::new` succeed (P2-9).
+    fn prefetch_launcher(&self) -> Option<PrefetchLauncher> {
         if !self.prefetch.enabled {
-            return;
+            return None;
         }
         let landing = self
             .prefetch_cache
@@ -6552,113 +7036,54 @@ impl Dtfs {
             max_dirs: self.prefetch.max_dirs,
             max_dir_entries: self.prefetch.max_dir_entries,
             max_meta_bytes: self.prefetch.max_meta_bytes,
-            max_files: if max_blob_bytes == 0 { 0 } else { self.prefetch.max_files },
+            max_files: if max_blob_bytes == 0 {
+                0
+            } else {
+                self.prefetch.max_files
+            },
             max_blob_bytes,
             max_file_bytes: self.prefetch.max_file_bytes,
             frame_bytes: 256 * 1024,
             min_recent_reads: 2,
         };
-        let core = self.core.clone();
-        let cache = self.prefetch_cache.clone();
-        let meta = self.meta.clone();
-        let stop = self.prefetch_stop.clone();
-        let ttl = self.prefetch_ttl;
-        let timeout = self.prefetch.timeout;
-        let wait = self.prefetch.wait;
-        let ready = Arc::new((Mutex::new(false), Condvar::new()));
-        let ready_thread = ready.clone();
-        let spawned = std::thread::Builder::new()
-            .name("dtfs-prefetch".into())
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                let signal = || {
-                    let (lock, cond) = &*ready_thread;
-                    *lock.lock().unwrap_or_else(|poison| poison.into_inner()) = true;
-                    cond.notify_all();
-                };
-                let result = meta.mount_prefetch(
-                    request,
-                    Instant::now() + timeout,
-                    &stop,
-                    |item| match &item.item {
-                        Some(pb::mount_prefetch_item::Item::Dir(dir)) => {
-                            if dir.truncated || ttl.is_zero() {
-                                return;
-                            }
-                            let entries: Vec<Entry> = dir
-                                .entries
-                                .iter()
-                                .filter_map(prefetch_entry)
-                                .collect();
-                            if entries.len() == dir.entries.len() {
-                                // The stream listing is already ordered; build
-                                // its name index without holding the core lock.
-                                let entries = Arc::new(entries);
-                                let index = dir_name_index(&entries);
-                                core_lock(&core).dir_cache_put_prepared(
-                                    dir.ino,
-                                    entries,
-                                    index,
-                                    Instant::now() + ttl,
-                                );
-                            }
-                        }
-                        Some(pb::mount_prefetch_item::Item::BlobMeta(blob)) => {
-                            // First blob means the metadata phase is done.
-                            signal();
-                            if let Some(cache) = &cache {
-                                if blob.kind == 1 {
-                                    cache.begin(BlobMeta {
-                                        ino: blob.ino,
-                                        size: blob.size,
-                                        mtime_ns: blob.mtime_ns,
-                                    });
-                                }
-                            }
-                        }
-                        Some(pb::mount_prefetch_item::Item::BlobData(data)) => {
-                            if let Some(cache) = &cache {
-                                cache.append(data.ino, data.offset, &data.data, data.last);
-                            }
-                        }
-                        Some(pb::mount_prefetch_item::Item::Stats(_)) | None => {}
-                    },
-                );
-                signal();
-                match result {
-                    Ok(stats) => eprintln!(
-                        concat!(
-                            "dtfs mount prefetch dirs={} entries={} files={} bytes={} ",
-                            "skipped={} truncated={} elapsed_ms={}"
-                        ),
-                        stats.dirs,
-                        stats.entries,
-                        stats.blob_files,
-                        stats.blob_bytes,
-                        stats.skipped_files,
-                        stats.truncated as u8,
-                        stats.elapsed_us / 1000,
-                    ),
-                    Err(error) => eprintln!(
-                        "dtfs mount prefetch failed errno={} detail={}",
-                        error.code, error.message
-                    ),
-                }
-            });
-        match spawned {
-            Ok(handle) => {
-                if !wait.is_zero() {
-                    let (lock, cond) = &*ready;
-                    let guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
-                    let (guard, _) = cond
-                        .wait_timeout(guard, wait)
-                        .unwrap_or_else(|poison| poison.into_inner());
-                    drop(guard);
-                }
-                // Detached: the thread stops at the next item after unmount.
-                drop(handle);
-            }
-            Err(error) => eprintln!("dtfs mount prefetch: thread spawn failed: {error}"),
+        Some(PrefetchLauncher {
+            request,
+            core: self.core.clone(),
+            cache: self.prefetch_cache.clone(),
+            meta: self.meta.clone(),
+            stop: self.prefetch_stop.clone(),
+            ttl: self.prefetch_ttl,
+            timeout: self.prefetch.timeout,
+            wait: self.prefetch.wait,
+        })
+    }
+
+    /// Idempotent teardown ordering shared by `Filesystem::destroy` and
+    /// `Dtfs::drop` (P2-9): stop producers (`admin`, `commit_pool`,
+    /// `write_admission`, `data_pool`, `fsync_worker`) while `writeback_queue`
+    /// is still alive, wait for all pending fast metadata commits, then drain
+    /// and shut down the writeback queue.
+    fn shutdown_and_drain(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        self.prefetch_stop.store(true, Ordering::Release);
+        // Stop the admin socket first so no new snapshot RPC can pause sends.
+        self.admin.take();
+        // Join fast-path metadata commits so every locally acknowledged create
+        // or unlink reaches the server (and resolves pending handles) before
+        // writeback admission/drain completes.
+        self.commit_pool.take();
+        if wait_meta_commits(&self.core, None, Some(Instant::now() + pressure_timeout())).is_err() {
+            self.unmount_drain_failed.store(true, Ordering::Release);
+        }
+        // Join admission & data workers before draining/shutting down the
+        // writeback queue so no in-flight write races teardown.
+        self.write_admission.take();
+        self.data_pool.take();
+        self.fsync_worker.take();
+        self.drain_for_unmount();
+        if let Some(queue) = self.writeback_queue.take() {
+            queue.shutdown();
+            drop(queue);
         }
     }
 
@@ -6754,16 +7179,7 @@ impl Filesystem for Dtfs {
     /// barrier before unmount use fsync; the kernel caches ENOSYS for syncfs,
     /// which cannot discard queued bytes because the queue drains here.
     fn destroy(&mut self) {
-        self.stopping.store(true, Ordering::Release);
-        // Locally acknowledged creates/unlinks must reach the server before
-        // the mount (and its claim) goes away.
-        if wait_meta_commits(&self.core, None, Some(Instant::now() + pressure_timeout())).is_err() {
-            self.unmount_drain_failed.store(true, Ordering::Release);
-        }
-        self.drain_for_unmount();
-        if let Some(queue) = &self.writeback_queue {
-            queue.shutdown();
-        }
+        self.shutdown_and_drain();
     }
 
     fn lookup(&mut self, _: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
@@ -7035,6 +7451,8 @@ impl Filesystem for Dtfs {
                         name: name.clone(),
                         mode: mode & !umask,
                         rdev: rdev as u64,
+                        uid: None,
+                        gid: None,
                     },
                     || meta.mknod(parent_remote, &name, mode & !umask, rdev as u64),
                 )?;
@@ -7147,6 +7565,8 @@ impl Filesystem for Dtfs {
                         parent: parent_remote,
                         name: name.clone(),
                         target: target.clone(),
+                        uid: None,
+                        gid: None,
                     },
                     || meta.symlink(parent_remote, &name, &target),
                 )?;
@@ -7739,27 +8159,18 @@ impl Filesystem for Dtfs {
                 reply.error(libc::EIO);
                 return;
             };
-            // Wait-first: hold the request up to the pressure window for a
-            // copy slot instead of failing with EAGAIN immediately.
-            let slot_started = Instant::now();
-            let Some(slot) = self.deferred_slots.as_ref().and_then(|slots| {
-                let slot = slots.acquire_until(Instant::now() + pressure_timeout());
-                if slot_started.elapsed() >= dtfs_client::PRESSURE_LOG_WAIT {
-                    pressure_log("deferred-slot", || {
-                        format!(
-                            "waited_ms={} used={} limit={} acquired={}",
-                            slot_started.elapsed().as_millis(),
-                            slots.used(),
-                            slots.limit,
-                            slot.is_some()
-                        )
-                    });
-                }
-                slot
-            }) else {
+            // Non-blocking on the single-threaded FUSE dispatcher (P1-8):
+            // never stall all FUSE callbacks behind a full deferred-slot pool.
+            // Kernel page-cache writeback (`FUSE_WRITE_CACHE`) is already
+            // bounded by `max_background` and must not fail early with EAGAIN.
+            let slot = self
+                .deferred_slots
+                .as_ref()
+                .and_then(|slots| slots.try_acquire());
+            if !kernel_writeback && slot.is_none() {
                 reply.error(libc::EAGAIN);
                 return;
-            };
+            }
             let mut payload = Vec::new();
             if payload.try_reserve_exact(data.len()).is_err() {
                 reply.error(libc::ENOMEM);
@@ -7771,6 +8182,7 @@ impl Filesystem for Dtfs {
             let read_cache = self.read_cache.clone();
             let prefetch_cache = self.prefetch_cache.clone();
             let snaps = self.snaps.clone();
+            let capability_epoch = self.capability_epoch.clone();
             let size = payload.len();
             let offset = offset as u64;
             admission.submit(Box::new(move |accepted| {
@@ -7833,7 +8245,18 @@ impl Filesystem for Dtfs {
                         }
                         reply.written(size as u32);
                     }
-                    Err(error) => reply.error(error.code),
+                    Err(error) => {
+                        capability_epoch.fetch_add(1, Ordering::AcqRel);
+                        if kernel_writeback && error.code == libc::EAGAIN {
+                            eprintln!(
+                                "dtfs-writeback-budget ino={remote} errno={} detail={}",
+                                error.code, error.message
+                            );
+                            reply.error(libc::EIO);
+                        } else {
+                            reply.error(error.code);
+                        }
+                    }
                 }
                 if let Some(stats) = &stats {
                     stats.record_write(mono_ns().saturating_sub(started));
@@ -7850,114 +8273,102 @@ impl Filesystem for Dtfs {
             prefetch.write_range(remote, offset as u64, data.len());
         }
         if writeback {
-            // Isolated-writeback acknowledges every write from local memory,
-            // whether the application opened the file O_DIRECT (a
-            // direct-routed write) or the kernel is flushing its page cache.
-            // The dispatcher never waits: when the byte budget is full the
-            // request is deferred to the admission executor, which blocks
-            // instead of the single fuser thread. This is what makes "an
-            // O_DIRECT write completes while the server is frozen" true even
-            // when a kernel writeback request for the same file is pending.
+            // Isolated-writeback acknowledges every write through the
+            // WritebackQueue — including kernel page-cache writebacks
+            // (`FUSE_WRITE_CACHE`) — so a writeback request can NEVER bypass
+            // queued/spilled/deferred writes for the same inode and corrupt
+            // data out of order. The single-threaded dispatcher never waits:
+            // budget-deferred writes hand off to `write_admission` with a
+            // per-inode sequence number.
             let Some(queue) = self.writeback_queue.clone() else {
                 reply.error(libc::EIO);
                 return;
             };
-            // The labeled block is left (via `break`) only by a kernel
-            // writeback request that the queue budget would defer; that path
-            // falls through to the legacy worker submission below. Every other
-            // path returns here, so `reply` is never moved on the fallthrough.
-            'queue: {
-                match queue.enqueue_or_defer(remote, server_fh, offset as u64, flags, data) {
-                    EnqueueOutcome::Admitted => {
-                        if let Some(snaps) = &self.snaps {
-                            snaps.mark_written(remote);
-                        }
-                        reply.written(data.len() as u32);
-                        if let Some(stats) = &stats {
-                            stats.record_write(mono_ns().saturating_sub(started));
-                        }
+            match queue.enqueue_or_defer(remote, server_fh, offset as u64, flags, data) {
+                EnqueueOutcome::Admitted => {
+                    if let Some(snaps) = &self.snaps {
+                        snaps.mark_written(remote);
                     }
-                    EnqueueOutcome::Failed(error) => {
-                        core_lock(&self.core).invalidate_capability_epoch();
-                        reply.error(error.code);
-                        if let Some(stats) = &stats {
-                            stats.record_write(mono_ns().saturating_sub(started));
-                        }
-                    }
-                    EnqueueOutcome::Deferred { payload, sequence } if kernel_writeback => {
-                        // Budget pressure must never turn a kernel writeback
-                        // into a page error (EAGAIN). Give the admission turn
-                        // back and fall through to the legacy worker path
-                        // below: it retries the server until it accepts,
-                        // bounded by stop/claim state instead of the queue
-                        // budget.
-                        drop(payload);
-                        queue.abandon_deferred(remote, sequence);
-                        break 'queue;
-                    }
-                    EnqueueOutcome::Deferred { payload, sequence } => {
-                        let Some(admission) = &self.write_admission else {
-                            reply.error(libc::EIO);
-                            return;
-                        };
-                        // The copy is charged to the fixed deferred
-                        // reservation; with every slot taken, backpressure with
-                        // EAGAIN instead of growing past the client memory cap.
-                        // Wait-first for the copy slot as well; abandoning the
-                        // per-inode turn only happens after the long threshold.
-                        let slot_started = Instant::now();
-                        let Some(slot) = self.deferred_slots.as_ref().and_then(|slots| {
-                            let slot = slots.acquire_until(Instant::now() + pressure_timeout());
-                            if slot_started.elapsed() >= dtfs_client::PRESSURE_LOG_WAIT {
-                                pressure_log("deferred-slot", || {
-                                    format!(
-                                        "waited_ms={} used={} limit={} acquired={}",
-                                        slot_started.elapsed().as_millis(),
-                                        slots.used(),
-                                        slots.limit,
-                                        slot.is_some()
-                                    )
-                                });
-                            }
-                            slot
-                        }) else {
-                            queue.abandon_deferred(remote, sequence);
-                            reply.error(libc::EAGAIN);
-                            return;
-                        };
-                        let size = payload.len();
-                        let offset = offset as u64;
-                        let snaps = self.snaps.clone();
-                        admission.submit(Box::new(move |accepted| {
-                            let _slot = slot;
-                            if !accepted {
-                                reply.error(libc::ESTALE);
-                                return;
-                            }
-                            let outcome = queue.enqueue_deferred(
-                                remote, sequence, server_fh, offset, flags, payload,
-                            );
-                            match outcome {
-                                Ok(()) => {
-                                    if let Some(snaps) = &snaps {
-                                        snaps.mark_written(remote);
-                                    }
-                                    reply.written(size as u32);
-                                }
-                                Err(error) => reply.error(error.code),
-                            }
-                            if let Some(stats) = &stats {
-                                stats.record_write(mono_ns().saturating_sub(started));
-                            }
-                        }));
+                    reply.written(data.len() as u32);
+                    if let Some(stats) = &stats {
+                        stats.record_write(mono_ns().saturating_sub(started));
                     }
                 }
-                return;
+                EnqueueOutcome::Failed(error) => {
+                    core_lock(&self.core).invalidate_capability_epoch();
+                    reply.error(error.code);
+                    if let Some(stats) = &stats {
+                        stats.record_write(mono_ns().saturating_sub(started));
+                    }
+                }
+                EnqueueOutcome::Deferred { payload, sequence } => {
+                    let Some(admission) = &self.write_admission else {
+                        queue.abandon_deferred(remote, sequence);
+                        reply.error(libc::EIO);
+                        return;
+                    };
+                    // Non-blocking on the dispatcher (P1-8): normal writes
+                    // require a free copy slot or return EAGAIN immediately.
+                    // Kernel page-cache writebacks (`FUSE_WRITE_CACHE`) stay
+                    // strictly ordered in `WritebackQueue` via `sequence`
+                    // (bounded by `max_background`) and fail closed with EIO
+                    // only if the full admission budget expires.
+                    let slot = self
+                        .deferred_slots
+                        .as_ref()
+                        .and_then(|slots| slots.try_acquire());
+                    if !kernel_writeback && slot.is_none() {
+                        queue.abandon_deferred(remote, sequence);
+                        reply.error(libc::EAGAIN);
+                        return;
+                    }
+                    let size = payload.len();
+                    let offset = offset as u64;
+                    let snaps = self.snaps.clone();
+                    let capability_epoch = self.capability_epoch.clone();
+                    admission.submit(Box::new(move |accepted| {
+                        let _slot = slot;
+                        if !accepted {
+                            queue.abandon_deferred(remote, sequence);
+                            reply.error(libc::ESTALE);
+                            return;
+                        }
+                        let outcome = queue.enqueue_deferred(
+                            remote, sequence, server_fh, offset, flags, payload,
+                        );
+                        match outcome {
+                            Ok(()) => {
+                                if let Some(snaps) = &snaps {
+                                    snaps.mark_written(remote);
+                                }
+                                reply.written(size as u32);
+                            }
+                            Err(error) => {
+                                capability_epoch.fetch_add(1, Ordering::AcqRel);
+                                if kernel_writeback && error.code == libc::EAGAIN {
+                                    // Fail closed: never turn budget timeout into
+                                    // a spurious EAGAIN or hold the kernel page
+                                    // under writeback past the configured budget.
+                                    eprintln!(
+                                        "dtfs-writeback-budget ino={remote} errno={} detail={}",
+                                        error.code, error.message
+                                    );
+                                    reply.error(libc::EIO);
+                                } else {
+                                    reply.error(error.code);
+                                }
+                            }
+                        }
+                        if let Some(stats) = &stats {
+                            stats.record_write(mono_ns().saturating_sub(started));
+                        }
+                    }));
+                }
             }
+            return;
         }
-        let delayed = kernel_writeback;
         snap_debug(format_args!(
-            "write ino={ino} remote={remote} len={} direct={direct} delayed={delayed}",
+            "write ino={ino} remote={remote} len={} direct={direct} delayed={kernel_writeback}",
             data.len()
         ));
         let snaps = self.snaps.clone();
@@ -7968,53 +8379,12 @@ impl Filesystem for Dtfs {
         }
         owned.extend_from_slice(data);
         let client = self.data.clone();
-        let claim = core_lock(&self.core).claim.clone();
-        let stopping = self.stopping.clone();
-        let capability_epoch = self.capability_epoch.clone();
         let job: IoJob = Box::new(move |accepted| {
             if !accepted {
-                reply.error(if writeback {
-                    libc::ESTALE
-                } else {
-                    libc::EAGAIN
-                });
+                reply.error(libc::EAGAIN);
                 return;
             }
-            let snaps = snaps.clone();
-            let size = owned.len();
-            if !writeback {
-                match client.write_at_owned(remote, server_fh, offset as u64, flags, owned) {
-                    Ok(written) => {
-                        if let Some(snaps) = &snaps {
-                            snaps.mark_written(remote);
-                        }
-                        reply.written(written as u32);
-                    }
-                    Err(error) => {
-                        reply.error(error.code);
-                    }
-                }
-                return;
-            }
-            // Writeback: the kernel may already consider the pages dirty, so a
-            // transient EAGAIN/EBUSY/transport error is retried internally
-            // with backoff — but every attempt charges against one absolute
-            // budget. An unbounded retry here holds the FUSE_WRITE_CACHE
-            // request unreplied, keeps the kernel page under writeback and
-            // makes every reader of that page uninterruptible (B10 w15/w16:
-            // SIGKILL cannot end the wait). At the deadline the request fails
-            // closed instead.
-            let deadline = Instant::now() + pressure_timeout();
-            let aborted = || {
-                stopping.load(Ordering::Acquire)
-                    || claim.as_ref().is_some_and(ClaimState::degraded)
-            };
-            match write_within_budget(
-                &client, remote, server_fh, offset as u64, flags, &owned, deadline, aborted,
-            ) {
-                Ok(written) if delayed && written != size => {
-                    reply.error(libc::EIO);
-                }
+            match client.write_at_owned(remote, server_fh, offset as u64, flags, owned) {
                 Ok(written) => {
                     if let Some(snaps) = &snaps {
                         snaps.mark_written(remote);
@@ -8022,29 +8392,11 @@ impl Filesystem for Dtfs {
                     reply.written(written as u32);
                 }
                 Err(error) => {
-                    capability_epoch.fetch_add(1, Ordering::AcqRel);
-                    if error.code == libc::ESTALE || Instant::now() < deadline {
-                        reply.error(error.code);
-                    } else {
-                        // Fail closed: never hold the kernel page under
-                        // writeback past the configured budget.
-                        eprintln!(
-                            "dtfs-writeback-budget ino={remote} errno={} detail={}",
-                            error.code, error.message
-                        );
-                        reply.error(libc::EIO);
-                    }
+                    reply.error(error.code);
                 }
             }
         });
-        if writeback {
-            match &self.write_admission {
-                Some(admission) => admission.submit(job),
-                None => job(false),
-            }
-        } else {
-            self.submit_io(job);
-        }
+        self.submit_io(job);
     }
 
     fn flush(&mut self, _: &Request<'_>, ino: u64, fh: u64, _lock_owner: u64, reply: ReplyEmpty) {
@@ -8071,9 +8423,14 @@ impl Filesystem for Dtfs {
         let queue = self.writeback_queue.clone();
         let timeout = pressure_timeout();
         let epoch = self.capability_epoch.clone();
+        let writeback = self.cache_profile.writeback();
         self.submit_io(Box::new(move |accepted| {
             if !accepted {
-                reply.error(libc::ESTALE);
+                reply.error(if writeback {
+                    libc::ESTALE
+                } else {
+                    libc::EAGAIN
+                });
                 return;
             }
             let result = (|| -> Result<()> {
@@ -8161,6 +8518,7 @@ impl Filesystem for Dtfs {
         let meta = self.meta.clone();
         let queue = self.writeback_queue.clone();
         let claim = core_lock(&self.core).claim.clone();
+        let stopping = self.stopping.clone();
         let timeout = pressure_timeout();
         let epoch = self.capability_epoch.clone();
         let job: IoJob = Box::new(move |_| {
@@ -8179,22 +8537,12 @@ impl Filesystem for Dtfs {
                 if let Some(queue) = &queue {
                     queue.drain_inode(remote, Some(deadline))?;
                 }
-                let mut backoff = Backoff::default();
-                loop {
-                    match meta.fsync(remote, fh, datasync) {
-                        Ok(()) => return Ok(()),
-                        Err(error) if is_transient(&error) => {
-                            if claim.as_ref().is_some_and(ClaimState::degraded) {
-                                return Err(Error::new(libc::ESTALE, "claim lost during fsync"));
-                            }
-                            if Instant::now() >= deadline {
-                                return Err(error);
-                            }
-                            backoff.sleep();
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
+                fsync_with_retry(
+                    || meta.fsync(remote, fh, datasync),
+                    deadline,
+                    &stopping,
+                    claim.as_ref(),
+                )
             })();
             match result {
                 Ok(()) => reply.ok(),
@@ -8206,9 +8554,10 @@ impl Filesystem for Dtfs {
         });
         match &self.fsync_worker {
             // Non-blocking submission: the dispatcher never waits behind a
-            // 7-9 s persistence barrier; the request completes on the worker.
+            // persistence barrier; fall back to `meta_pool` on non-writeback
+            // profiles instead of executing synchronously on the dispatcher.
             Some(worker) => worker.submit(job),
-            None => job(false),
+            None => self.meta_pool.submit(job),
         }
     }
 
@@ -8258,25 +8607,37 @@ impl Filesystem for Dtfs {
     }
 
     fn fsyncdir(&mut self, _: &Request<'_>, ino: u64, _fh: u64, datasync: bool, reply: ReplyEmpty) {
-        let remote = match core_lock(&self.core).remote(ino) {
-            Ok(remote) => remote,
-            Err(error) => {
-                reply.error(error.code);
-                return;
-            }
-        };
+        let core = self.core.clone();
         let meta = self.meta.clone();
+        let claim = core_lock(&self.core).claim.clone();
+        let stopping = self.stopping.clone();
+        let timeout = pressure_timeout();
         let epoch = self.capability_epoch.clone();
-        let job: IoJob = Box::new(move |_| match meta.fsync(remote, 0, datasync) {
-            Ok(()) => reply.ok(),
-            Err(error) => {
-                epoch.fetch_add(1, Ordering::AcqRel);
-                reply.error(error.code);
+        let job: IoJob = Box::new(move |_| {
+            let deadline = Instant::now() + timeout;
+            let result = (|| -> Result<()> {
+                let remote = resolved_remote(&core, ino, Some(deadline))?;
+                // Locally acknowledged fast-path creates/unlinks in this
+                // directory must land on the server before fsyncdir returns.
+                wait_meta_commits(&core, Some(remote), Some(deadline))?;
+                fsync_with_retry(
+                    || meta.fsync(remote, 0, datasync),
+                    deadline,
+                    &stopping,
+                    claim.as_ref(),
+                )
+            })();
+            match result {
+                Ok(()) => reply.ok(),
+                Err(error) => {
+                    epoch.fetch_add(1, Ordering::AcqRel);
+                    reply.error(error.code);
+                }
             }
         });
         match &self.fsync_worker {
             Some(worker) => worker.submit(job),
-            None => job(false),
+            None => self.meta_pool.submit(job),
         }
     }
 
@@ -8461,9 +8822,14 @@ impl Filesystem for Dtfs {
         let prefetch_cache = self.prefetch_cache.clone();
         let snaps = self.snaps.clone();
         let timeout = pressure_timeout();
+        let writeback = self.cache_profile.writeback();
         self.submit_io(Box::new(move |accepted| {
             if !accepted {
-                reply.error(libc::ESTALE);
+                reply.error(if writeback {
+                    libc::ESTALE
+                } else {
+                    libc::EAGAIN
+                });
                 return;
             }
             let result = (|| -> Result<()> {
@@ -8556,9 +8922,14 @@ impl Filesystem for Dtfs {
         let prefetch_cache = self.prefetch_cache.clone();
         let snaps = self.snaps.clone();
         let timeout = pressure_timeout();
+        let writeback = self.cache_profile.writeback();
         self.submit_io(Box::new(move |accepted| {
             if !accepted {
-                reply.error(libc::ESTALE);
+                reply.error(if writeback {
+                    libc::ESTALE
+                } else {
+                    libc::EAGAIN
+                });
                 return;
             }
             let result = (|| -> Result<usize> {
@@ -8589,7 +8960,16 @@ impl Filesystem for Dtfs {
                     bytes,
                     deadline,
                 )?;
-                core_lock(&core).mark_written(ino_out);
+                {
+                    let mut core = core_lock(&core);
+                    core.mark_written(ino_out);
+                    if core.cache_profile.writeback() {
+                        core.note_write_size(
+                            target,
+                            (offset_out as u64).saturating_add(written as u64),
+                        );
+                    }
+                }
                 // A3-19: the destination clone's captured bytes are stale.
                 if let Some(snaps) = &snaps {
                     snaps.mark_written(target);
@@ -8683,7 +9063,11 @@ impl Dtfs {
                             core.note_negative(parent_remote, &name, ttl);
                             core.touch_dir(parent);
                             core.meta_commit_started(parent_remote);
-                            Some(parent_remote)
+                            // Reserve our FIFO turn under the same `core` lock in the
+                            // dispatcher so a preceding fast create strictly executes
+                            // on the server before this fast unlink (P1-7).
+                            let (name_queue, name_ticket) = core.name_turn(parent_remote, &name);
+                            Some((parent_remote, name_queue, name_ticket))
                         } else {
                             None
                         }
@@ -8692,15 +9076,12 @@ impl Dtfs {
                 }
             }
         };
-        if let Some(parent_remote) = fast_parent {
+        if let Some((parent_remote, name_queue, name_ticket)) = fast_parent {
             if let Some(stats) = &self.stats {
                 stats.fast_unlinks.fetch_add(1, Ordering::Relaxed);
             }
             let job: IoJob = Box::new(move |_| {
-                let name_lock = core_lock(&core).name_lock(parent_remote, &name);
-                let _guard = name_lock
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
+                let _guard = name_queue.lock_turn(name_ticket);
                 if let Err(_error) = meta.unlink(parent_remote, &name, directory) {
                     let mut core = core_lock(&core);
                     core.async_meta_errors = core.async_meta_errors.saturating_add(1);
@@ -8757,13 +9138,260 @@ fn xattr_reply(result: Result<Vec<u8>>, size: u32, reply: ReplyXattr) {
         }
     }
 }
-static TERM_ACTION: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
-static TERM_PENDING: AtomicBool = AtomicBool::new(false);
+/// Sleep up to `delay`, checking `stopping` and `deadline` in short slices so
+/// shutdown never stalls behind a backoff interval. Returns `true` if aborted
+/// by `stopping`.
+fn sleep_or_stop(delay: Duration, deadline: Instant, stopping: &AtomicBool) -> bool {
+    let wake = Instant::now() + delay;
+    let until = wake.min(deadline);
+    loop {
+        if stopping.load(Ordering::Acquire) {
+            return true;
+        }
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+}
+
+/// Retry a durable `fsync`/`fsyncdir` RPC on transient errors until `deadline`,
+/// aborting promptly when `stopping` is set or `claim` degrades (P1-8).
+fn fsync_with_retry(
+    mut rpc: impl FnMut() -> Result<()>,
+    deadline: Instant,
+    stopping: &AtomicBool,
+    claim: Option<&ClaimState>,
+) -> Result<()> {
+    let mut backoff = Backoff::default();
+    loop {
+        if stopping.load(Ordering::Acquire) {
+            return Err(Error::new(libc::ESTALE, "mount stopping during fsync"));
+        }
+        if claim.is_some_and(ClaimState::degraded) {
+            return Err(Error::new(libc::ESTALE, "claim lost during fsync"));
+        }
+        match rpc() {
+            Ok(()) => return Ok(()),
+            Err(error) if is_transient(&error) => {
+                if stopping.load(Ordering::Acquire) {
+                    return Err(Error::new(libc::ESTALE, "mount stopping during fsync"));
+                }
+                if claim.is_some_and(ClaimState::degraded) {
+                    return Err(Error::new(libc::ESTALE, "claim lost during fsync"));
+                }
+                if Instant::now() >= deadline {
+                    return Err(error);
+                }
+                let delay = backoff.next_delay();
+                if sleep_or_stop(delay, deadline, stopping) {
+                    return Err(Error::new(libc::ESTALE, "mount stopping during fsync"));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+struct PrefetchLauncher {
+    request: pb::MountPrefetchRequest,
+    core: Arc<Mutex<Core>>,
+    cache: Option<Arc<PrefetchCache>>,
+    meta: Arc<FuseClient>,
+    stop: Arc<AtomicBool>,
+    ttl: Duration,
+    timeout: Duration,
+    wait: Duration,
+}
+
+struct PrefetchHandle {
+    stop: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for PrefetchHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // Wait briefly for the stream thread to notice `stop` and release its
+        // `Arc<FuseClient>` / `Arc<Mutex<Core>>`, without blocking shutdown
+        // indefinitely if the remote server is completely blackholed.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let (lock, cond) = &*self.done;
+        let mut finished = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        while !*finished {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, _) = cond
+                .wait_timeout(finished, remaining)
+                .unwrap_or_else(|poison| poison.into_inner());
+            finished = next;
+        }
+        let is_done = *finished;
+        drop(finished);
+        if is_done {
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+}
+
+impl PrefetchLauncher {
+    fn start(self) -> Option<PrefetchHandle> {
+        let PrefetchLauncher {
+            request,
+            core,
+            cache,
+            meta,
+            stop,
+            ttl,
+            timeout,
+            wait,
+        } = self;
+        let ready = Arc::new((Mutex::new(false), Condvar::new()));
+        let ready_thread = ready.clone();
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_thread = done.clone();
+        let stop_thread = stop.clone();
+        let spawned = std::thread::Builder::new()
+            .name("dtfs-prefetch".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let signal = || {
+                    let (lock, cond) = &*ready_thread;
+                    *lock.lock().unwrap_or_else(|poison| poison.into_inner()) = true;
+                    cond.notify_all();
+                };
+                let result = meta.mount_prefetch(
+                    request,
+                    Instant::now() + timeout,
+                    &stop_thread,
+                    |item| match &item.item {
+                        Some(pb::mount_prefetch_item::Item::Dir(dir)) => {
+                            if dir.truncated || ttl.is_zero() {
+                                return;
+                            }
+                            let entries: Vec<Entry> = dir
+                                .entries
+                                .iter()
+                                .filter_map(prefetch_entry)
+                                .collect();
+                            if entries.len() == dir.entries.len() {
+                                // The stream listing is already ordered; build
+                                // its name index without holding the core lock.
+                                let entries = Arc::new(entries);
+                                let index = dir_name_index(&entries);
+                                core_lock(&core).dir_cache_put_prepared(
+                                    dir.ino,
+                                    entries,
+                                    index,
+                                    Instant::now() + ttl,
+                                );
+                            }
+                        }
+                        Some(pb::mount_prefetch_item::Item::BlobMeta(blob)) => {
+                            // First blob means the metadata phase is done.
+                            signal();
+                            if let Some(cache) = &cache {
+                                if blob.kind == 1 {
+                                    cache.begin(BlobMeta {
+                                        ino: blob.ino,
+                                        size: blob.size,
+                                        mtime_ns: blob.mtime_ns,
+                                    });
+                                }
+                            }
+                        }
+                        Some(pb::mount_prefetch_item::Item::BlobData(data)) => {
+                            if let Some(cache) = &cache {
+                                cache.append(data.ino, data.offset, &data.data, data.last);
+                            }
+                        }
+                        Some(pb::mount_prefetch_item::Item::Stats(_)) | None => {}
+                    },
+                );
+                signal();
+                match result {
+                    Ok(stats) => eprintln!(
+                        concat!(
+                            "dtfs mount prefetch dirs={} entries={} files={} bytes={} ",
+                            "skipped={} truncated={} elapsed_ms={}"
+                        ),
+                        stats.dirs,
+                        stats.entries,
+                        stats.blob_files,
+                        stats.blob_bytes,
+                        stats.skipped_files,
+                        stats.truncated as u8,
+                        stats.elapsed_us / 1000,
+                    ),
+                    Err(error) => eprintln!(
+                        "dtfs mount prefetch failed errno={} detail={}",
+                        error.code, error.message
+                    ),
+                }
+                let (lock, cond) = &*done_thread;
+                *lock.lock().unwrap_or_else(|poison| poison.into_inner()) = true;
+                cond.notify_all();
+            });
+        match spawned {
+            Ok(handle) => {
+                if !wait.is_zero() {
+                    let deadline = Instant::now() + wait;
+                    let (lock, cond) = &*ready;
+                    let mut guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+                    while !*guard {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let (next, _) = cond
+                            .wait_timeout(guard, remaining)
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        guard = next;
+                    }
+                }
+                Some(PrefetchHandle {
+                    stop,
+                    done,
+                    join: Some(handle),
+                })
+            }
+            Err(error) => {
+                eprintln!("dtfs mount prefetch: thread spawn failed: {error}");
+                None
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TermDisposition {
+    /// Termination action succeeded; consume further signals until the guard
+    /// drops so clean drain and claim release finish uninterrupted.
+    Done,
+    /// Termination action did not complete cleanly (e.g. EBUSY / lazy detach
+    /// waiting on open fds); keep monitoring for repeated signals.
+    KeepMonitoring,
+    /// Unmount failed or a repeated signal arrived while still stuck; restore
+    /// previous signal handlers immediately so the process never becomes
+    /// unkillable except SIGKILL (P1-5).
+    RestoreDefault,
+}
+
+type TermActionFn = Box<dyn FnMut(u64) -> TermDisposition + Send>;
+
+static TERM_ACTION: Mutex<Option<TermActionFn>> = Mutex::new(None);
+static TERM_COUNT: AtomicU64 = AtomicU64::new(0);
 static TERM_INSTALL: Mutex<()> = Mutex::new(());
 
 extern "C" fn term_signal_handler(_signal: libc::c_int) {
-    // Async-signal-safe: only an atomic store.
-    TERM_PENDING.store(true, Ordering::Release);
+    // Async-signal-safe: only an atomic increment.
+    TERM_COUNT.fetch_add(1, Ordering::Release);
 }
 
 /// Process termination handling for a mounted daemon.
@@ -8772,20 +9400,34 @@ extern "C" fn term_signal_handler(_signal: libc::c_int) {
 /// without releasing the claim) and a monitor thread runs the installed action
 /// — the FUSE session unmounter. The mount wrapper keeps the guard installed
 /// through drain and `claim_release`, so a second signal cannot abort the
-/// clean exit path. Dropping the guard restores the previous dispositions.
+/// clean exit path. If unmounting fails with `EBUSY`, the repeatable handler
+/// falls back to lazy unmount and restores default signal dispositions on
+/// failure or repeated signals so the daemon never becomes unkillable (P1-5).
 pub struct TerminationGuard {
     stop: Arc<AtomicBool>,
     monitor: Option<std::thread::JoinHandle<()>>,
-    previous: Vec<(libc::c_int, libc::sigaction)>,
+    previous: Arc<Mutex<Vec<(libc::c_int, libc::sigaction)>>>,
     _install: std::sync::MutexGuard<'static, ()>,
 }
 
 impl TerminationGuard {
     pub fn install(action: impl FnOnce() + Send + 'static) -> Result<Self> {
+        let mut once = Some(action);
+        Self::install_repeatable(move |_| {
+            if let Some(action) = once.take() {
+                action();
+            }
+            TermDisposition::Done
+        })
+    }
+
+    fn install_repeatable(
+        action: impl FnMut(u64) -> TermDisposition + Send + 'static,
+    ) -> Result<Self> {
         let install = TERM_INSTALL
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        TERM_PENDING.store(false, Ordering::Release);
+        TERM_COUNT.store(0, Ordering::Release);
         *TERM_ACTION
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(Box::new(action));
@@ -8813,28 +9455,59 @@ impl TerminationGuard {
             }
             previous.push((signum, old_action));
         }
+        let previous = Arc::new(Mutex::new(previous));
+        let monitor_previous = previous.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let monitor_stop = stop.clone();
         let monitor = std::thread::Builder::new()
             .name("dtfs-termination".into())
             .stack_size(128 * 1024)
             .spawn(move || {
+                let mut handled = 0u64;
                 while !monitor_stop.load(Ordering::Acquire) {
-                    if TERM_PENDING.load(Ordering::Acquire) {
-                        let action = TERM_ACTION
+                    let count = TERM_COUNT.load(Ordering::Acquire);
+                    if count > handled {
+                        handled = count;
+                        let mut action = TERM_ACTION
                             .lock()
                             .unwrap_or_else(|poison| poison.into_inner())
                             .take();
-                        if let Some(action) = action {
-                            action();
+                        if let Some(mut func) = action.take() {
+                            let disposition = func(handled);
+                            match disposition {
+                                TermDisposition::Done => {
+                                    // Clean unmount triggered: exit monitor and let
+                                    // the guard drop restore handlers after drain + claim release.
+                                    return;
+                                }
+                                TermDisposition::KeepMonitoring => {
+                                    // Keep listening for subsequent signals.
+                                    *TERM_ACTION
+                                        .lock()
+                                        .unwrap_or_else(|poison| poison.into_inner()) = Some(func);
+                                }
+                                TermDisposition::RestoreDefault => {
+                                    restore_handlers(
+                                        &mut monitor_previous
+                                            .lock()
+                                            .unwrap_or_else(|poison| poison.into_inner()),
+                                    );
+                                    return;
+                                }
+                            }
+                        } else {
+                            return;
                         }
-                        return;
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
             })
             .map_err(|error| {
-                restore_handlers(&mut previous);
+                restore_handlers(
+                    &mut previous
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner()),
+                );
                 *TERM_ACTION
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner()) = None;
@@ -8863,12 +9536,74 @@ impl Drop for TerminationGuard {
         if let Some(monitor) = self.monitor.take() {
             let _ = monitor.join();
         }
-        restore_handlers(&mut self.previous);
-        TERM_PENDING.store(false, Ordering::Release);
+        restore_handlers(
+            &mut self
+                .previous
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()),
+        );
+        TERM_COUNT.store(0, Ordering::Release);
         *TERM_ACTION
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = None;
     }
+}
+
+/// Lazy detach of a FUSE mountpoint (`umount2(MNT_DETACH)` for privileged
+/// mounts, falling back to `fusermount3 -uz` / `fusermount -uz` for
+/// unprivileged mounts). Used both for `EBUSY` termination fallback (P1-5) and
+/// stale `ENOTCONN` mount recovery before remounting (P2-9).
+fn lazy_unmount(mountpoint: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::{Command, Stdio};
+
+    let mp_c = CString::new(mountpoint.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "mountpoint contains NUL")
+    })?;
+    let rc = unsafe { libc::umount2(mp_c.as_ptr(), libc::MNT_DETACH) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EINVAL) {
+        return Ok(());
+    }
+    if matches!(err.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES)) {
+        for bin in ["fusermount3", "fusermount"] {
+            match Command::new(bin)
+                .args(["-uz", "--"])
+                .arg(mountpoint)
+                .stdin(Stdio::null())
+                .output()
+            {
+                Ok(output) if output.status.success() => return Ok(()),
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    if stderr.contains("not found in /etc/mtab") || stderr.contains("not mounted") {
+                        return Ok(());
+                    }
+                    return Err(std::io::Error::other(format!(
+                        "{bin} -uz failed: {}",
+                        stderr.trim()
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Err(err)
+}
+
+/// Returns true ONLY when `stat(mountpoint)` fails with `ENOTCONN`, which
+/// indicates a dead FUSE daemon left a stale mount behind (never triggers on
+/// a healthy live mount or ordinary directory).
+fn is_stale_fuse_mount(mountpoint: &Path) -> bool {
+    std::fs::metadata(mountpoint)
+        .err()
+        .and_then(|err| err.raw_os_error())
+        == Some(libc::ENOTCONN)
 }
 
 // ---- local-first snapshots (prd/snapshot-local-clone.md) ----
@@ -9103,14 +9838,20 @@ pub fn default_contract_path(mountpoint: &Path) -> PathBuf {
     PathBuf::from(format!("/run/dtfs/contract-{}.json", &digest[..16]))
 }
 
+static CONTRACT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn publish_contract(path: &Path, doc: &serde_json::Value) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let seq = CONTRACT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
     let body = serde_json::to_vec_pretty(doc).map_err(std::io::Error::other)?;
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, path)
+    if let Err(err) = std::fs::write(&tmp, body).and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Removes the sidecar when the mount ends (normal unmount or daemon exit).
@@ -9124,55 +9865,107 @@ impl Drop for ContractFile {
     }
 }
 
+/// Bind an admin Unix socket safely without clobbering a live listener (P1-6):
+/// probes an existing socket path via `UnixStream::connect` before unlinking.
+fn bind_admin_listener(socket: &Path) -> Result<UnixListener> {
+    if let Some(parent) = socket.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if std::fs::symlink_metadata(socket).is_ok() {
+        match UnixStream::connect(socket) {
+            Ok(_) => {
+                return Err(Error::new(
+                    libc::EADDRINUSE,
+                    format!("snapshot admin socket {} is already active", socket.display()),
+                ));
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                ) =>
+            {
+                let _ = std::fs::remove_file(socket);
+            }
+            Err(err) => return Err(Error::from(err)),
+        }
+    }
+    let listener = UnixListener::bind(socket).map_err(Error::from)?;
+    std::fs::set_permissions(socket, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    listener.set_nonblocking(true).map_err(Error::from)?;
+    Ok(listener)
+}
+
+fn start_admin_listener(socket: PathBuf, ctx: Arc<AdminCtx>) -> Result<AdminHandle> {
+    let listener = bind_admin_listener(&socket)?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let flag = shutdown.clone();
+    let join = match std::thread::Builder::new()
+        .name("dtfs-snap-admin".into())
+        .stack_size(256 * 1024)
+        .spawn(move || run_admin_listener(listener, ctx, flag))
+    {
+        Ok(join) => join,
+        Err(error) => {
+            let _ = std::fs::remove_file(&socket);
+            return Err(Error::new(libc::EAGAIN, error.to_string()));
+        }
+    };
+    Ok(AdminHandle {
+        shutdown,
+        socket,
+        join: Some(join),
+    })
+}
+
 impl Dtfs {
+    /// Prepare in-memory local-first snapshot state without touching the Unix
+    /// socket on disk yet, so mount setup can bind the socket ONLY after claim
+    /// acquisition and `fuser::Session::new` succeed (P1-6).
+    fn prepare_local_snapshots(
+        &mut self,
+        socket: PathBuf,
+        server_root: &str,
+        mountpoint: &Path,
+    ) -> Result<(PathBuf, Arc<AdminCtx>)> {
+        let root = server_root.trim_end_matches('/').to_owned();
+        if root.split('/').any(|part| part == "..") {
+            return Err(Error::new(libc::EINVAL, "invalid snapshot mount root"));
+        }
+        let snaps = self
+            .snaps
+            .get_or_insert_with(|| LocalSnapshots::new(Arc::new(MetaSnapRpc(self.meta.clone()))))
+            .clone();
+        let ctx = Arc::new(AdminCtx {
+            core: self.core.clone(),
+            data: self.data.clone(),
+            queue: self.writeback_queue.clone(),
+            snaps,
+            snap_root: root,
+            mountpoint: mountpoint.to_path_buf(),
+            write_activity_ns: self.write_activity_ns.clone(),
+            write_bytes: self.write_bytes.clone(),
+        });
+        Ok((socket, ctx))
+    }
+
     /// Enable the local-first snapshot admin listener on this mount. Control
     /// paths are mount-relative and prefixed with the mount's server root
     /// (`--root`), so a dedicated subtree mount (the writeback profile's
     /// requirement) works unchanged.
+    #[allow(dead_code)]
     pub(crate) fn enable_local_snapshots(
         &mut self,
         socket: PathBuf,
         server_root: &str,
         mountpoint: &Path,
     ) -> Result<()> {
-        if self.snaps.is_some() {
+        if self.admin.is_some() {
             return Ok(());
         }
-        let root = server_root.trim_end_matches('/').to_owned();
-        if root.split('/').any(|part| part == "..") {
-            return Err(Error::new(libc::EINVAL, "invalid snapshot mount root"));
-        }
-        let snaps = LocalSnapshots::new(Arc::new(MetaSnapRpc(self.meta.clone())));
-        let ctx = Arc::new(AdminCtx {
-            core: self.core.clone(),
-            data: self.data.clone(),
-            queue: self.writeback_queue.clone(),
-            snaps: snaps.clone(),
-            snap_root: root,
-            mountpoint: mountpoint.to_path_buf(),
-            write_activity_ns: self.write_activity_ns.clone(),
-            write_bytes: self.write_bytes.clone(),
-        });
-        if let Some(parent) = socket.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let _ = std::fs::remove_file(&socket);
-        let listener = UnixListener::bind(&socket).map_err(Error::from)?;
-        std::fs::set_permissions(&socket, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-        listener.set_nonblocking(true).map_err(Error::from)?;
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let flag = shutdown.clone();
-        let join = std::thread::Builder::new()
-            .name("dtfs-snap-admin".into())
-            .stack_size(256 * 1024)
-            .spawn(move || run_admin_listener(listener, ctx, flag))
-            .map_err(|error| Error::new(libc::EAGAIN, error.to_string()))?;
-        self.snaps = Some(snaps);
-        self.admin = Some(AdminHandle {
-            shutdown,
-            socket,
-            join: Some(join),
-        });
+        let (socket, ctx) = self.prepare_local_snapshots(socket, server_root, mountpoint)?;
+        let handle = start_admin_listener(socket, ctx)?;
+        self.admin = Some(handle);
         Ok(())
     }
 }
@@ -9679,6 +10472,7 @@ fn admin_snap_clone(ctx: &AdminCtx, args: &serde_json::Value) -> Result<serde_js
 /// (and therefore the kernel page) bounded: an unreplied FUSE_WRITE_CACHE
 /// leaves the page under writeback, and readers of that page sleep
 /// uninterruptibly (B10 w15/w16).
+#[allow(dead_code)]
 fn write_within_budget(
     client: &Client,
     ino: u64,
@@ -9945,9 +10739,8 @@ pub fn mount_with_profile_background_claim_admin_and_contract(
         queue_bytes,
         prefetch,
     )?;
-    if let Some(socket) = snap_admin {
-        fs.enable_local_snapshots(socket, remote_root, mountpoint)?;
-    }
+    // Acquire the exclusive claim FIRST — never touch an existing live mount's
+    // admin socket or contract sidecar before claim + FUSE mount succeed (P1-6).
     let guard = if let Some(mount) = claim_mount {
         // Claim denial (errno 16) is a conflict, not backpressure: the proto
         // client does not retry it, so the mount fails immediately with the
@@ -9965,26 +10758,44 @@ pub fn mount_with_profile_background_claim_admin_and_contract(
     } else {
         None
     };
-    // A01 S1/S2/S3: publish the effective contract next to the mount before
-    // mount(2) and keep the sidecar for exactly the mount's lifetime (the
-    // guard removes it after `session.run` returns or on an error path).
-    let _contract_file = contract.as_ref().map(|contract| {
-        eprintln!("{}", contract.line(mountpoint, remote_root));
-        let path = default_contract_path(mountpoint);
-        if let Err(error) = publish_contract(&path, &contract.json(mountpoint, remote_root)) {
-            eprintln!(
-                "dtfs: cannot publish the mount contract at {}: {error}",
-                path.display()
-            );
-            ContractFile(None)
-        } else {
-            ContractFile(Some(path))
+    // Prepare in-memory snapshot state and prefetch launcher without touching
+    // disk sockets or spawning background threads until `Session::new` succeeds.
+    let pending_admin = match snap_admin {
+        Some(socket) => match fs.prepare_local_snapshots(socket, remote_root, mountpoint) {
+            Ok(prepared) => Some(prepared),
+            Err(error) => {
+                if let Some(guard) = guard {
+                    let _ = guard.finish();
+                }
+                return Err(error);
+            }
+        },
+        None => None,
+    };
+    let prefetch_launcher = fs.prefetch_launcher();
+    // Stale-mount recovery (P2-9): if a prior daemon died via SIGKILL/OOM and
+    // left an `ENOTCONN` FUSE mount at `mountpoint`, lazily detach it before
+    // remounting (never triggers on a healthy live mount).
+    if is_stale_fuse_mount(mountpoint) {
+        eprintln!(
+            "dtfs: detected stale FUSE mount (ENOTCONN) at {}; attempting lazy unmount before remount",
+            mountpoint.display()
+        );
+        if let Err(err) = lazy_unmount(mountpoint) {
+            if let Some(guard) = guard {
+                let _ = guard.finish();
+            }
+            return Err(Error::new(
+                libc::ENOTCONN,
+                format!(
+                    "stale FUSE mount at {} could not be detached ({err}); run `fusermount3 -uz {}` or `umount -l {}`",
+                    mountpoint.display(),
+                    mountpoint.display(),
+                    mountpoint.display(),
+                ),
+            ));
         }
-    });
-    // Mount-time prefetch (2026-11-16): runs under the claim we just took,
-    // seeds directory snapshots synchronously (bounded by prefetch.wait) and
-    // continues pushing hot blobs in the background.
-    fs.run_mount_prefetch();
+    }
     let mut options = vec![
         MountOption::FSName("dtfs".into()),
         MountOption::Subtype("dtfs".into()),
@@ -10003,19 +10814,91 @@ pub fn mount_with_profile_background_claim_admin_and_contract(
             if let Some(guard) = guard {
                 let _ = guard.finish();
             }
-            return Err(Error::new(
-                error.raw_os_error().unwrap_or(libc::EIO),
-                error.to_string(),
-            ));
+            let code = error.raw_os_error().unwrap_or(libc::EIO);
+            let message = if code == libc::ENOTCONN {
+                format!(
+                    "stale FUSE mount at {} ({error}); run `fusermount3 -uz {}` or `umount -l {}`",
+                    mountpoint.display(),
+                    mountpoint.display(),
+                    mountpoint.display(),
+                )
+            } else {
+                error.to_string()
+            };
+            return Err(Error::new(code, message));
         }
     };
-    let unmounter = session.unmount_callable();
-    let termination = match TerminationGuard::install(move || {
-        let mut unmounter = unmounter;
-        let _ = unmounter.unmount();
+    // Claim and FUSE mount both succeeded: now bind the admin socket (probing
+    // for any live listener first) and publish the contract sidecar (P1-6).
+    let admin_handle = match pending_admin {
+        Some((socket, ctx)) => match start_admin_listener(socket, ctx) {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                drop(session);
+                if let Some(guard) = guard {
+                    let _ = guard.finish();
+                }
+                return Err(error);
+            }
+        },
+        None => None,
+    };
+    let contract_file = contract.as_ref().map(|contract| {
+        eprintln!("{}", contract.line(mountpoint, remote_root));
+        let path = default_contract_path(mountpoint);
+        if let Err(error) = publish_contract(&path, &contract.json(mountpoint, remote_root)) {
+            eprintln!(
+                "dtfs: cannot publish the mount contract at {}: {error}",
+                path.display()
+            );
+            ContractFile(None)
+        } else {
+            ContractFile(Some(path))
+        }
+    });
+    // Mount-time prefetch (2026-11-16): runs only after mount succeeded and
+    // stops cleanly via `PrefetchHandle::drop` instead of leaking a detached thread.
+    let prefetch_handle = prefetch_launcher.and_then(PrefetchLauncher::start);
+    let mut unmounter = session.unmount_callable();
+    let mp_for_term = mountpoint.to_path_buf();
+    let session_draining = Arc::new(AtomicBool::new(false));
+    let draining_flag = session_draining.clone();
+    let termination = match TerminationGuard::install_repeatable(move |attempt| {
+        if draining_flag.load(Ordering::Acquire) {
+            return TermDisposition::Done;
+        }
+        match unmounter.unmount() {
+            Ok(()) => TermDisposition::Done,
+            Err(err) => {
+                eprintln!(
+                    "dtfs: unmount failed on signal #{attempt} ({err}); attempting lazy detach of {}",
+                    mp_for_term.display()
+                );
+                match lazy_unmount(&mp_for_term) {
+                    Ok(()) if attempt == 1 => TermDisposition::KeepMonitoring,
+                    Ok(()) => {
+                        eprintln!(
+                            "dtfs: mount {} still busy after repeated signal #{attempt}; restoring default signal handlers",
+                            mp_for_term.display()
+                        );
+                        TermDisposition::RestoreDefault
+                    }
+                    Err(lazy_err) => {
+                        eprintln!(
+                            "dtfs: lazy detach failed for {} ({lazy_err}); restoring default signal handlers",
+                            mp_for_term.display()
+                        );
+                        TermDisposition::RestoreDefault
+                    }
+                }
+            }
+        }
     }) {
         Ok(guard) => guard,
         Err(error) => {
+            drop(prefetch_handle);
+            drop(admin_handle);
+            drop(contract_file);
             drop(session);
             if let Some(guard) = guard {
                 let _ = guard.finish();
@@ -10026,9 +10909,15 @@ pub fn mount_with_profile_background_claim_admin_and_contract(
     let result = session
         .run()
         .map_err(|error| Error::new(error.raw_os_error().unwrap_or(libc::EIO), error.to_string()));
-    // Dropping the session drops the filesystem: Dtfs::Drop drains the
-    // writeback queue with its bounded deadline.
+    session_draining.store(true, Ordering::Release);
+    // Stop prefetch & admin before draining the filesystem so no concurrent
+    // snapshot RPC can pause writeback during shutdown.
+    drop(prefetch_handle);
+    drop(admin_handle);
+    // Dropping the session drops the filesystem: Dtfs::Drop joins worker pools,
+    // waits for pending metadata commits, and drains the writeback queue.
     drop(session);
+    drop(contract_file);
     if let Some(guard) = guard {
         // SIGTERM / normal unmount / failed run: release so another client can
         // claim immediately instead of waiting out the lease.
@@ -10238,7 +11127,7 @@ mod tests {
             next_fast_fh: FAST_FH_BASE,
             async_meta_errors: 0,
             pending_meta: HashMap::new(),
-            meta_idle: Arc::new((Mutex::new(()), Condvar::new())),
+            meta_idle: Arc::new(Condvar::new()),
             names: HashMap::new(),
             has_writes: HashSet::new(),
             local_sizes: HashMap::new(),
@@ -10293,6 +11182,7 @@ mod tests {
             ctime_ns: 0,
             blocks: None,
             rdev: 0,
+            xattr_hint: 0,
         }
     }
 
@@ -10528,6 +11418,7 @@ mod tests {
             message: String::new(),
             stat: None,
             fh: 7,
+            created: false,
         };
         let calls = std::cell::Cell::new(0);
         let single = || {
@@ -13236,6 +14127,7 @@ mod tests {
                 mtime_ns: 2,
                 ctime_ns: 3,
                 generation: 4,
+                xattr_hint: 0,
             }),
         };
         let converted = prefetch_entry(&entry).unwrap();
@@ -13273,5 +14165,391 @@ mod tests {
             cache.get(2, 0, 1).is_none(),
             "an observed version change must drop the pushed blob"
         );
+    }
+
+    // P0-2: wait_meta_commits must wait directly on the Core MutexGuard + Condvar
+    // so rapid completions can never lose a wakeup and deadlock or stall for 120s.
+    #[test]
+    fn wait_meta_commits_has_no_lost_wakeup_under_tight_race() {
+        let (_fs, core) = test_mount(CacheProfile::IsolatedWriteback {
+            metadata_ttl: Duration::from_secs(1),
+        });
+        let started = Instant::now();
+        for round in 0..200u64 {
+            let parent = 100 + (round % 4);
+            core_lock(&core).meta_commit_started(parent);
+            let core_fin = core.clone();
+            let finisher = std::thread::spawn(move || {
+                if round % 3 == 0 {
+                    std::thread::yield_now();
+                }
+                core_lock(&core_fin).meta_commit_finished(parent);
+            });
+            let deadline = if round % 2 == 0 {
+                Some(Instant::now() + Duration::from_secs(2))
+            } else {
+                None
+            };
+            wait_meta_commits(&core, Some(parent), deadline)
+                .expect("wait_meta_commits must never lose a wakeup");
+            finisher.join().unwrap();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "200 tight condvar races took too long: {:?}",
+            started.elapsed()
+        );
+        // A genuinely stuck commit respects its deadline with ETIMEDOUT.
+        core_lock(&core).meta_commit_started(999);
+        let err =
+            wait_meta_commits(&core, Some(999), Some(Instant::now() + Duration::from_millis(30)))
+                .unwrap_err();
+        assert_eq!(err.code, libc::ETIMEDOUT);
+        core_lock(&core).meta_commit_finished(999);
+        wait_meta_commits(&core, None, Some(Instant::now() + Duration::from_millis(50))).unwrap();
+    }
+
+    // P1-7: per-(parent, name) fast commits must execute strictly in dispatcher
+    // FIFO order even when worker threads race in reverse order.
+    #[test]
+    fn name_queue_enforces_strict_fifo_create_unlink_recreate_order() {
+        let (_fs, core) = test_mount(CacheProfile::IsolatedWriteback {
+            metadata_ttl: Duration::from_secs(1),
+        });
+        let mut turns = Vec::new();
+        {
+            let mut guard = core_lock(&core);
+            for _ in 0..6 {
+                turns.push(guard.name_turn(77, b"target"));
+            }
+        }
+        let order = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let mut handles = Vec::new();
+        // Spawn in reverse order so higher tickets arrive at `lock_turn` first.
+        for (idx, (queue, ticket)) in turns.into_iter().enumerate().rev() {
+            let core_c = core.clone();
+            let order_c = order.clone();
+            handles.push(std::thread::spawn(move || {
+                if idx == 0 {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let _guard = queue.lock_turn(ticket);
+                order_c.lock().unwrap().push(ticket);
+                core_lock(&core_c).release_name_lock(77, b"target");
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3, 4, 5]);
+        assert!(core_lock(&core).pending_names.is_empty());
+    }
+
+    // P0: deferred writes (including FUSE_WRITE_CACHE under budget pressure)
+    // stay strictly serialized through WritebackQueue so newer overlapping
+    // writes never race ahead of or get overwritten by older queued bytes.
+    #[test]
+    fn writeback_deferred_sequence_keeps_strict_per_inode_order() {
+        let rig = SpillRig::new(2 << 20, 0, 5_000);
+        // Fill the entire 2 MiB budget with 0x11 on inode 9 while the sink gate is closed.
+        let old = vec![0x11u8; SPILL_WRITE];
+        for i in 0..8usize {
+            match rig
+                .queue
+                .enqueue_or_defer(9, 100, (i * SPILL_WRITE) as u64, 0, &old)
+            {
+                EnqueueOutcome::Admitted => {}
+                EnqueueOutcome::Deferred { .. } => {
+                    panic!("expected Admitted for initial fill #{i}, got Deferred")
+                }
+                EnqueueOutcome::Failed(err) => {
+                    panic!("expected Admitted for initial fill #{i}, got Failed({err:?})")
+                }
+            }
+        }
+        // Two subsequent overlapping writes at offset 0 must both defer with monotonic sequences.
+        let (p1, seq1) = match rig
+            .queue
+            .enqueue_or_defer(9, 100, 0, 0, &vec![0x22u8; SPILL_WRITE])
+        {
+            EnqueueOutcome::Deferred { payload, sequence } => (payload, sequence),
+            EnqueueOutcome::Admitted => panic!("expected Deferred #1, got Admitted"),
+            EnqueueOutcome::Failed(err) => panic!("expected Deferred #1, got Failed({err:?})"),
+        };
+        let (p2, seq2) = match rig
+            .queue
+            .enqueue_or_defer(9, 100, 0, 0, &vec![0x33u8; SPILL_WRITE])
+        {
+            EnqueueOutcome::Deferred { payload, sequence } => (payload, sequence),
+            EnqueueOutcome::Admitted => panic!("expected Deferred #2, got Admitted"),
+            EnqueueOutcome::Failed(err) => panic!("expected Deferred #2, got Failed({err:?})"),
+        };
+        assert_eq!(seq2, seq1 + 1);
+        // Launch seq2 BEFORE seq1 so seq2 hits enqueue_deferred first; per-inode
+        // sequence ordering must still force seq1 then seq2 so 0x33 wins.
+        let q2 = rig.queue.clone();
+        let t2 = std::thread::spawn(move || q2.enqueue_deferred(9, seq2, 100, 0, 0, p2));
+        std::thread::sleep(Duration::from_millis(15));
+        let q1 = rig.queue.clone();
+        let t1 = std::thread::spawn(move || q1.enqueue_deferred(9, seq1, 100, 0, 0, p1));
+        rig.open_gate();
+        t1.join().unwrap().unwrap();
+        t2.join().unwrap().unwrap();
+        rig.queue
+            .drain_inode(9, Some(Instant::now() + Duration::from_secs(15)))
+            .unwrap();
+        let image = rig.image(2 << 20);
+        assert_eq!(
+            &image[..SPILL_WRITE],
+            &vec![0x33u8; SPILL_WRITE][..],
+            "latest deferred write must win over older queued and earlier deferred writes"
+        );
+        assert_eq!(
+            &image[SPILL_WRITE..],
+            &vec![0x11u8; (2 << 20) - SPILL_WRITE][..],
+            "non-overlapping tail must remain intact"
+        );
+    }
+
+    // P0: large-file staging rotates into bounded spill files instead of growing
+    // one unbounded file, and streams without cloning into 3x RAM.
+    #[test]
+    fn writeback_staged_large_file_rotates_chunks_and_flushes_exact() {
+        let mut config = staged_test_config();
+        config.budget_bytes = 2 << 20;
+        config.batch_bytes = 2 << 20;
+        config.spill_bytes = 8 << 20;
+        config.spill_batch_bytes = MAX_IO; // >= MAX_IO; max_spill_file_bytes <= budget_bytes (2 MiB)
+        config.spill_slow_ms = 2_000;
+        let rig = SpillRig::with_config(config);
+        // Pause network dispatch while staging so the stager deterministically
+        // rotates multiple bounded spill files without a frame pinning the inode.
+        let pause = rig.queue.pause_sends(None).unwrap();
+        let total = 24 * SPILL_WRITE; // 6 MiB total
+        let source = SpillRig::pattern(total);
+        for index in 0..24usize {
+            let mut waited_ms = 0u64;
+            loop {
+                match rig.queue.enqueue(
+                    11,
+                    100,
+                    (index * SPILL_WRITE) as u64,
+                    0,
+                    &source[index * SPILL_WRITE..(index + 1) * SPILL_WRITE],
+                ) {
+                    Ok(()) => break,
+                    Err(error) if error.code == libc::EAGAIN && waited_ms < 20_000 => {
+                        waited_ms += 20;
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(error) => panic!("enqueue failed: {error:?}"),
+                }
+            }
+        }
+        rig.wait_staged(4 << 20);
+        // Wait for any active spill pass to finish so we can inspect chunk rotation
+        // and verify pending_snapshot_local across multi-chunk batches.
+        let settle = Instant::now() + Duration::from_secs(10);
+        while queue_lock(&rig.queue.inner.state).spilling.contains(&11) {
+            assert!(Instant::now() < settle, "stager did not settle");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let chunk_count = queue_lock(&rig.queue.inner.state)
+            .spilled
+            .get(&11)
+            .map(|b| b.chunks.len())
+            .unwrap_or(0);
+        assert!(
+            chunk_count >= 2,
+            "expected multi-chunk spill rotation for >2 MiB staged, got {chunk_count}"
+        );
+        let snap_deadline = Instant::now() + Duration::from_secs(10);
+        let local_ranges = loop {
+            let (ranges, busy) = rig.queue.pending_snapshot_local().unwrap();
+            if busy.is_empty() {
+                break ranges;
+            }
+            assert!(
+                Instant::now() < snap_deadline,
+                "pending_snapshot_local stayed busy: {busy:?}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let snap_bytes: usize = local_ranges[&11].iter().map(|(_, d)| d.len()).sum();
+        assert_eq!(snap_bytes, total);
+
+        drop(pause);
+        rig.open_gate();
+        rig.queue
+            .drain_inode(11, Some(Instant::now() + Duration::from_secs(30)))
+            .unwrap();
+        assert_eq!(rig.image(total), source);
+        let stats = rig.queue.stats();
+        assert_eq!(stats.spill_failures, 0);
+        assert_eq!(stats.staged_bytes, 0);
+    }
+
+    // P1-8: IoPool::submit_now must reject immediately when full instead of
+    // stalling the single-threaded FUSE dispatcher for 120s.
+    #[test]
+    fn io_pool_submit_now_is_non_blocking_when_full() {
+        let pool = IoPool::new("test-io-nonblock", 1, 1).unwrap();
+        let (running_tx, running_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        pool.submit_now(Box::new(move |accepted| {
+            assert!(accepted);
+            let _ = running_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        }));
+        running_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Fill the single queued slot.
+        let (queued_tx, queued_rx) = mpsc::channel();
+        pool.submit_now(Box::new(move |accepted| {
+            let _ = queued_tx.send(accepted);
+        }));
+        // Now the pool is full: submit_now must fail fast without waiting.
+        let started = Instant::now();
+        let (rejected_tx, rejected_rx) = mpsc::channel();
+        pool.submit_now(Box::new(move |accepted| {
+            let _ = rejected_tx.send(accepted);
+        }));
+        assert!(!rejected_rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "submit_now blocked the caller for {:?}",
+            started.elapsed()
+        );
+        let _ = release_tx.send(());
+        assert!(queued_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+
+    // P1-8: fsync retry loop must exit promptly when `stopping` is set instead
+    // of blocking unmount for 120s.
+    #[test]
+    fn fsync_with_retry_aborts_promptly_when_stopping() {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop_bg = stopping.clone();
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            stop_bg.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let err = fsync_with_retry(
+            || Err(Error::new(libc::EAGAIN, "server busy")),
+            started + Duration::from_secs(120),
+            &stopping,
+            None,
+        )
+        .unwrap_err();
+        flipper.join().unwrap();
+        assert_eq!(err.code, libc::ESTALE);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "fsync_with_retry stalled for {:?}",
+            started.elapsed()
+        );
+    }
+
+    // P1-6: bind_admin_listener must refuse to unlink/clobber a live listener,
+    // while cleaning up a stale socket left by a dead process.
+    #[test]
+    fn bind_admin_listener_refuses_to_clobber_live_socket() {
+        let root = temp_root("admin-sock");
+        let sock = root.join("snap.sock");
+        let live = bind_admin_listener(&sock).unwrap();
+        let err = bind_admin_listener(&sock).unwrap_err();
+        assert_eq!(
+            err.code,
+            libc::EADDRINUSE,
+            "live socket must not be unlinked"
+        );
+        // Confirm the original listener still accepts connections.
+        assert!(UnixStream::connect(&sock).is_ok());
+        drop(live);
+        // Socket file still exists on disk as stale; re-binding must succeed.
+        assert!(sock.exists());
+        let rebound = bind_admin_listener(&sock).unwrap();
+        assert!(UnixStream::connect(&sock).is_ok());
+        drop(rebound);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // P1-5: repeatable TerminationGuard stays alive across EBUSY / KeepMonitoring
+    // and restores original signal dispositions on RestoreDefault.
+    #[test]
+    fn termination_guard_repeatable_handles_retry_and_restores_default() {
+        let mut orig: libc::sigaction = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut orig) },
+            0
+        );
+        let (tx, rx) = mpsc::channel();
+        let guard = TerminationGuard::install_repeatable(move |attempt| {
+            let _ = tx.send(attempt);
+            if attempt == 1 {
+                TermDisposition::KeepMonitoring
+            } else {
+                TermDisposition::RestoreDefault
+            }
+        })
+        .unwrap();
+        // Signal #1: KeepMonitoring (simulating EBUSY -> lazy detach).
+        assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        // Signal #2: must still be delivered (daemon is NOT unkillable!) and
+        // returns RestoreDefault so original disposition is immediately restored.
+        assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let restored = loop {
+            let mut cur: libc::sigaction = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe { libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut cur) },
+                0
+            );
+            if cur.sa_sigaction == orig.sa_sigaction {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            restored,
+            "RestoreDefault must immediately restore original SIGTERM handler"
+        );
+        drop(guard);
+    }
+
+    // P1-6 / P0: concurrent publish_contract calls use unique temp files and
+    // never fail or leave temp files behind.
+    #[test]
+    fn publish_contract_concurrent_writes_stay_atomic() {
+        let root = temp_root("contract-atomic");
+        let path = root.join("contract.json");
+        let mut handles = Vec::new();
+        for tid in 0..6usize {
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..25usize {
+                    let doc = json!({"tid": tid, "iter": iter});
+                    publish_contract(&path, &doc).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let body = std::fs::read(&path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(parsed.get("tid").is_some());
+        let tmps: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(tmps.is_empty(), "leftover contract temp files: {tmps:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

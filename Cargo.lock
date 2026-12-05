@@ -308,10 +308,11 @@ dependencies = [
 
 [[package]]
 name = "dtfs-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "dtfs-client",
+ "dtfs-clientd",
  "dtfs-fuse",
  "hex",
  "libc",
@@ -321,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "dtfs-client"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -340,8 +341,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "dtfs-clientd"
+version = "0.2.1"
+dependencies = [
+ "bytes",
+ "dtfs-core",
+ "hex",
+ "hmac",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "time",
+ "tokio",
+]
+
+[[package]]
 name = "dtfs-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -364,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "dtfs-csi"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "h2",
@@ -386,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "dtfs-csi-operator"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "reqwest",
@@ -397,14 +415,17 @@ dependencies = [
 
 [[package]]
 name = "dtfs-fuse"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
  "dtfs-client",
+ "dtfs-clientd",
  "dtfs-core",
  "fuser",
  "hex",
  "libc",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -415,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "dtfs-gitcache"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "reqwest",
@@ -426,14 +447,14 @@ dependencies = [
 
 [[package]]
 name = "dtfs-gitworktree"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "dtfs-kep-exporter"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "dtfs-core",
  "hex",
@@ -444,14 +465,41 @@ dependencies = [
 ]
 
 [[package]]
-name = "dtfs-server"
-version = "0.2.0"
+name = "dtfs-s3"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
+ "dtfs-core",
+ "hex",
+ "hmac",
+ "http",
+ "http-body",
+ "hyper",
+ "libc",
+ "md-5",
+ "quick-xml",
+ "rand",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "time",
+ "tokio",
+]
+
+[[package]]
+name = "dtfs-server"
+version = "0.2.1"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
  "dtfs-client",
  "dtfs-core",
  "hex",
  "hmac",
+ "http",
+ "hyper",
  "libc",
  "md-5",
  "prost",

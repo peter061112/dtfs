@@ -291,7 +291,9 @@ struct dtfs_slot_conn_env {
 	 *   [ 8..11] __u32 payload_len: expected payload bytes (valid when
 	 *                               phase == DTFS_ABI_RX_PHASE_PAYLOAD)
 	 *   [12..15] __u32 have_payload: payload bytes consumed
-	 *   [16..23] __u64 reserved:    must be zero
+	 *   [16..19] __u32 caps_granted: connection's negotiated CAPS bits
+	 *                                (0 from older slots -> legacy 1 MiB)
+	 *   [20..23] __u32 reserved:     must be zero
 	 */
 	__u8 rx_cursor[24];
 };
@@ -340,13 +342,18 @@ struct dtfs_slot_status {
  *   - first_request_ns/last_complete_ns and first_parked_ns/last_parked_ns
  *     are ktime corners used to derive window lengths.
  */
+/* ABI v1 freezes opcode[] at 46 entries (indices 0..45, matching v0.1.5 before
+ * DTFS_OPCODE_MAX grew to 46) so newer DTF1 opcodes never shift trailing
+ * fields of this arbiter/slot shared-memory struct. */
+#define DTFS_ABI_EPOCH_OPCODES 46U
+
 struct dtfs_epoch_block {
 	__u64 epoch;
 	atomic64_t requests;
 	atomic64_t errors;
 	atomic64_t bytes_read;
 	atomic64_t bytes_written;
-	atomic64_t opcode[DTFS_OPCODE_MAX + 1];
+	atomic64_t opcode[DTFS_ABI_EPOCH_OPCODES];
 	atomic64_t errno_class[8];
 	atomic64_t parked_requests;
 	atomic64_t park_wait_ns;
@@ -626,6 +633,17 @@ static inline void dtfs_srv_abi_build_asserts(void)
 		     sizeof(void *) + 4);
 	BUILD_BUG_ON(offsetof(struct dtfs_slot_ops_v1, build_id) !=
 		     sizeof(void *) + 8);
+
+	/* Frozen epoch counter block (ABI v1): opcode[] stays pinned at 46
+	 * entries so arbiter and slot builds from different releases agree on
+	 * every field offset. */
+	BUILD_BUG_ON(DTFS_ABI_EPOCH_OPCODES != 46U);
+	BUILD_BUG_ON(sizeof(struct dtfs_epoch_block) != 536);
+	BUILD_BUG_ON(offsetof(struct dtfs_epoch_block, opcode) != 40);
+	BUILD_BUG_ON(offsetof(struct dtfs_epoch_block, errno_class) != 408);
+	BUILD_BUG_ON(offsetof(struct dtfs_epoch_block, parked_requests) != 472);
+	BUILD_BUG_ON(offsetof(struct dtfs_epoch_block, first_request_ns) != 504);
+	BUILD_BUG_ON(offsetof(struct dtfs_epoch_block, last_parked_ns) != 528);
 
 	/* Minor-2 request ring: both modules address the header and the
 	 * sample fields by fixed offset (the ring is shared memory, not a

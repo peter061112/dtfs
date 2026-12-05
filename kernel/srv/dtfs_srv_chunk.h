@@ -110,6 +110,7 @@ int dts_chunk_state_get(u64 cid, u32 *state, u32 *refs, u64 *disk_off,
 /* 存活 chunk 的唯一副本数据字节数 / 条数（不含结构开销）。 */
 u64 dts_chunk_stat_bytes(void);
 u64 dts_chunk_stat_count(void);
+u64 dts_chunk_stat_mag_bytes(void);
 
 /* 供集成阶段在 VM 内验证（模块参数或 proc 触发）。 */
 int dts_chunk_selftest(void);

@@ -317,9 +317,17 @@ pub(super) fn execute(
                         fresh[fresh_len] = fh;
                         fresh_len += 1;
                     }
-                } else if item.op == 8 && closed_len < MAX_ITEMS {
-                    closed[closed_len] = target_fh;
-                    closed_len += 1;
+                } else if item.op == 8 {
+                    // If this CLOSE closed a handle opened earlier in the same
+                    // META_BATCH, remove it from `fresh` so net handle quota
+                    // accounting does not double-count self-closed handles.
+                    if let Some(pos) = fresh[..fresh_len].iter().position(|&fh| fh == target_fh) {
+                        fresh_len -= 1;
+                        fresh[pos] = fresh[fresh_len];
+                    } else if closed_len < MAX_ITEMS {
+                        closed[closed_len] = target_fh;
+                        closed_len += 1;
+                    }
                 }
                 out.extend_from_slice(&0u32.to_be_bytes());
                 out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
@@ -946,5 +954,68 @@ mod tests {
         // The hard <=10us target is a node measurement; this bound only catches
         // pathological regressions in a noisy shared container.
         assert!(elapsed < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn s_p1_2_meta_batch_close_and_create_open_at_max_handles() {
+        let root = std::env::temp_dir().join(format!(
+            "dtfs-meta-maxh-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let limits = Limits {
+            max_handles: 2,
+            ..Limits::default()
+        };
+        let backend = Arc::new(FileBackend::new(root.join("backend")).unwrap());
+        let chunks = Arc::new(
+            Chunks::new(
+                root.join("cache"),
+                backend,
+                limits.hot_bytes,
+                limits.disk_bytes,
+            )
+            .unwrap(),
+        );
+        let fs = Fs::new(chunks, limits.clone()).unwrap();
+        let state = crate::test_support::state(fs, &limits);
+        let id = Identity::root();
+        super::super::native::register_mount(&state, 1, &id).unwrap();
+        let create_flags = (libc::O_CREAT | libc::O_RDWR) as u32;
+
+        // Open 2 handles (filling max_handles=2).
+        let mut b1 = Builder::new();
+        b1.item(30, 0, 1, 0, 0, 0o644, create_flags, b"f1");
+        b1.item(30, 0, 1, 0, 0, 0o644, create_flags, b"f2");
+        let rep1 = parse_reply(&execute(&state, &b1.build(), &id, 1, deadline()).unwrap());
+        assert_eq!(rep1[0].0, 0);
+        assert_eq!(rep1[1].0, 0);
+        let fh1 = read_u64(&rep1[0].1, 64);
+
+        // At max_handles=2: [CLOSE(fh1), CREATE_OPEN("f3")] must succeed (net 0) without false EMFILE!
+        let mut b2 = Builder::new();
+        b2.item(8, 0, 0, fh1, 0, 0, 0, &[]);
+        b2.item(30, 0, 1, 0, 0, 0o644, create_flags, b"f3");
+        let rep2 = parse_reply(&execute(&state, &b2.build(), &id, 1, deadline()).unwrap());
+        assert_eq!(rep2[0].0, 0);
+        assert_eq!(rep2[1].0, 0);
+        let fh3 = read_u64(&rep2[1].1, 64);
+
+        // Close fh3 first, then test [CREATE_OPEN("f4"), CLOSE(slot 0), CREATE_OPEN("f5"), CLOSE(slot 2)]
+        // at 1/2 handles: self-closed handles must NOT double-count against max_handles!
+        let mut b3 = Builder::new();
+        b3.item(8, 0, 0, fh3, 0, 0, 0, &[]);
+        b3.item(30, 0, 1, 0, 0, 0o644, create_flags, b"f4");
+        b3.item(8, SLOT_FLAG, 0, SLOT_TAG | 1, 0, 0, 0, &[]);
+        b3.item(30, 0, 1, 0, 0, 0o644, create_flags, b"f5");
+        b3.item(8, SLOT_FLAG, 0, SLOT_TAG | 3, 0, 0, 0, &[]);
+        let rep3 = parse_reply(&execute(&state, &b3.build(), &id, 1, deadline()).unwrap());
+        for (idx, (errno, _)) in rep3.iter().enumerate() {
+            assert_eq!(*errno, 0, "item {idx} failed");
+        }
+        let tracked = state.native_mounts.lock().unwrap()[&(0, 1)].handles.len();
+        assert_eq!(tracked, 1, "only fh2 should remain tracked");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

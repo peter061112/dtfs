@@ -23,14 +23,19 @@
      - 文件内容网络读取量从 `879.87 MB` 降至 **`23.50 MB`（减少 `97.33%`）**，客户端页读请求从 `204,473` 次降至 **`9` 次**；
      - 单命令冷启动总耗时较无属性 DTFS 加速 **`1.259x`（`-20.57%`）**，并反超本地 NVMe `ext4` 冷盘基线 **`1.395x`（纯摘要阶段加速 `1.495x` / `-33.11%`）**；
      - 单次 Bazel JVM 冷启动节省 **`3.85–4.10 CPU-s`**，首次冷惰性生成（`lazy_seed`）零耗时劣化。
-3. **用户态 FUSE3 兜底 (`dtfs-fuse`)**
-   - 基于 `libfuse3`，提供 `compatible`、`isolated-cache`、`isolated-writeback` 三档缓存策略。
-4. **S3 / 多桶分片持久化、CoW 克隆与无锁 Data GC**
+3. **客户端直连对象存储旁路 (`dtfs-clientd`) 与纯元数据服务端**
+   - `dtfs-clientd` 承接节点级 Direct-S3/BOS 数据面读写，支持零拷贝刷盘池、融合打包哈希、客户端去重、CAS 写准入与本地磁盘溢出缓存；
+   - `dtfs-server` 支持纯元数据权威模式（`metadata_only` + `direct_bos`），并落地 COW `InodeMap`、104B `InodeMeta` 内存压缩、无锁 `CoherenceHub`、`sub-10ms` Checkpoint 锁与分块僵尸回收等 Wave 3–6 核心优化。
+4. **Linux 6.x 高性能 FUSE v2 (`dtfs-fuse`)**
+   - 新增 FUSE v2 引擎：支持 `/dev/fuse` `io_uring` 传输、`splice` 零拷贝、嵌入式 Direct-S3/BOS 旁路、自适应一致性流与 recall 冲刷、内联同步快路径、`KILLPRIV_V2` 与零 JSON `fuse_grpc`，无需内核头文件或 `.ko` 加载即可获得高吞吐，同时保留 `libfuse3` v1 兼容档位。
+5. **统一标准 S3 网关 (`dtfs-s3`)**
+   - 基于同一 DTFS 命名空间与 Direct-S3 数据面提供标准 S3 协议网关，支持 Kernel / FUSE v2 / S3 跨客户端一致性、多云 SDK 兼容及 `>=20 GiB` 大对象分片稳定传输。
+6. **S3 / 多桶分片持久化、CoW 克隆与无锁 Data GC**
    - 支持分段压缩 Checkpoint、内容寻址去重、目录 CoW 克隆与持久化快照；
    - 支持无锁两阶段 Data GC 与多桶并行列表/清理，强化服务端重启后 `ESTALE` 与 OOM 防护，以及 O(1) 子树配额路径优化。
-5. **Kubernetes CSI 驱动与 Operator (`dtfs-csi`, `dtfs-csi-operator`)**
-   - 完整实现 CSI v1.9 卷生命周期、快照、克隆、`VOLUME_MOUNT_GROUP`（O(1) 根目录 `fsGroup` 处理）与声明式清单渲染。
-6. **纯 Starlark Bazel 9.3.2 构建体系**
+7. **Kubernetes CSI 驱动、Operator 与选择性 Helm Chart (`dtfs-csi`, `dtfs-csi-operator`, `charts/dtfs-csi`)**
+   - 完整实现 CSI v1.9 卷生命周期、快照、克隆、`VOLUME_MOUNT_GROUP`（O(1) 根目录 `fsGroup` 处理）、选择性 `kernel`/`fuse`/`both` DaemonSet 镜像隔离部署、节点级共享挂载点与 `cgroup v2` CPU/缓存/限速治理。
+8. **纯 Starlark Bazel 9.3.2 构建体系**
    - 通过 `MODULE.bazel` 扩展自动拉取并校验固定版本 Rust `1.95.0` 与全部 `Cargo.lock` 依赖，无需手写前置准备脚本；支持通过本地未提交的 `--downloader_config` 重写到任意私有镜像源。
 
 ---
@@ -42,8 +47,8 @@ DTFS 同时维护 **Kernel 客户端（`dtfs.ko`）** 与 **FUSE 客户端（`dt
 - **Kernel 客户端（`dtfs.ko`）—— 应用层最强兼容 + 极致性能**
   - 聚焦**生产高强度负载与特殊内核态语义场景**：直接运行在 Linux VFS 层，通过 DTF1 二进制 TCP 协议直通服务端，绕过 FUSE 用户态拷贝与上下文切换；
   - 支持通过 `--report-fstype ext4`（亦支持 `xfs`/`btrfs`）在 `statfs` 层面模拟成 `ext4`（携带对应 `SUPER_MAGIC` 与稳定 `f_fsid`），并在 VFS 层补齐 `O_TMPFILE`、`RENAME_WHITEOUT` / `RENAME_EXCHANGE`、`trusted.overlay.*` 负向探针缓存、`FILEID_INO64_GEN` 文件句柄编解码等底层原语，可稳定承载 **Docker `overlay2` / `overlayfs`**、高并发 CI/CD、大规模 Bazel Monorepo 等特殊及重负载场景。
-- **FUSE 客户端（`dtfs-fuse`）—— Client OS 最佳兼容 + 无需重编内核的通用接入点**
-  - 聚焦**异构环境通用接入与低负载常规需求**：以纯用户态进程运行，基于标准 `libfuse3` 对接服务端（gRPC 元数据面 + HTTP 数据面）；
+- **FUSE 客户端（`dtfs-fuse` v2 / v1）—— Client OS 最佳兼容 + 无需重编内核的通用接入点**
+  - 聚焦**异构环境通用接入与免编内核高性能需求**：纯用户态进程运行，v2 支持 Linux 6.x `/dev/fuse` `io_uring`、`splice` 零拷贝、嵌入式 Direct-S3/BOS 直连与自适应一致性流，v1 保留标准 `libfuse3` 兜底；
   - **无需为客户端主机重编内核或匹配 `linux-headers` 编译/加载 `.ko` 模块**，对不同 Linux 发行版、内核版本以及无内核模块加载权限的节点具备最好的客户端 OS 兼容性，提供开箱即用的通用挂载入口。
 
 ### 场景差异对比
@@ -53,8 +58,8 @@ DTFS 同时维护 **Kernel 客户端（`dtfs.ko`）** 与 **FUSE 客户端（`dt
 | **核心定位** | **应用层最强兼容 + 极致性能**（生产主力与特殊负载承载） | **Client OS 最佳兼容 + 通用接入点**（低负载常规需求与免编内核接入） |
 | **兼容性重心** | **面向应用层 / 特殊负载**：完整对齐 Linux VFS 与本地文件系统语义，适配对底层 FS 行为敏感的框架与容器运行时 | **面向客户端操作系统**：摆脱内核版本与头文件耦合，跨发行版/跨内核版本即装即用 |
 | **文件系统伪装与特殊负载** | 支持 `--report-fstype ext4\|xfs\|btrfs` 模拟 `ext4` 等底层 `statfs` 类型及 `f_fsid`；完整支持 `O_TMPFILE`、`RENAME_WHITEOUT`/`RENAME_EXCHANGE`、`trusted.overlay.*` 负向缓存、64-bit `export_ops` 文件句柄，可运行 **Docker `overlay2` / `overlayfs`**、`dpkg`/`apt` 解包等特殊负载 | 面向标准 POSIX 常规文件/目录读写；不提供内核态 `ext4` 伪装与高强度 `overlayfs` 上/下层深度协同，不建议承载 Docker `overlay2` 等内核态特殊负载 |
-| **数据面与传输路径** | 原生 VFS → 内核页缓存 → DTF1 二进制 TCP 直通（`dtfs-server` / `dtfs_srv.ko`），热路径零 FUSE 用户态拷贝 | VFS → `/dev/fuse` → 用户态 `dtfs-fuse`（`libfuse3`）→ gRPC 元数据面 + HTTP 数据面，存在内核/用户态切换与拷贝开销 |
-| **性能与加速特性** | **极致性能**：内核页缓存写回、批量 RPC（`READ_BATCH` / `WRITE_BATCH` / `META_BATCH` / `LOOKUP_BATCH`）、本地盘只读缓存、挂载热预取（`MOUNT_PREFETCH`）、惰性 `user.sha256` 扩展属性加速 Bazel 冷启动 | **中低负载稳态可用**：提供 `compatible`（保守共享）、`isolated-cache`（页缓存 + 写通）、`isolated-writeback`（写回缓冲 + `fsync` 落盘）三档缓存策略，覆盖常规读写场景 |
+| **数据面与传输路径** | 原生 VFS → 内核页缓存 → DTF1 二进制 TCP 直通（`dtfs-server` / `dtfs-clientd` Direct-S3 / `dtfs_srv.ko`），热路径零 FUSE 用户态拷贝 | VFS → `/dev/fuse`（v2 支持 `io_uring` + `splice`，v1 基于 `libfuse3`）→ 用户态 `dtfs-fuse` → gRPC 元数据面 + 嵌入式 Direct-S3/BOS 或 HTTP 数据面 |
+| **性能与加速特性** | **极致性能**：内核页缓存写回、fresh-inode 零 RMW、批量 RPC（`READ_BATCH` / `WRITE_BATCH` / `META_BATCH` / `LOOKUP_BATCH`）、本地盘只读缓存、挂载热预取（`MOUNT_PREFETCH`）、惰性 `user.sha256` 扩展属性加速 Bazel 冷启动 | **高吞吐用户态（v2）+ 广泛兜底（v1）**：v2 提供 `/dev/fuse` `io_uring`、`splice`、Direct-S3/BOS 旁路、内联同步快路径与自适应一致性；v1 提供 `compatible`、`isolated-cache`、`isolated-writeback` 三档缓存策略 |
 | **Client OS 与内核依赖** | 强耦合内核 ABI：要求 Linux 6.8+、匹配版本的 `linux-headers` 与编译器构建，并需具备加载 `.ko` 模块（`insmod`）的宿主机权限 | 极低 OS 依赖：仅需标准 `libfuse3` 运行时与用户态二进制，**无需重编内核、无需 `linux-headers`、无需加载内核模块** |
 | **运维与交付形态** | 需随宿主机内核版本维护 `dtfs.ko` 编译与加载（kbuild / `vermagic` 校验），适合受控集群节点统一交付 | 单一用户态二进制，升级重启无内核态风险（崩溃不影响宿主机内核），适合快速分发与多环境接入 |
 | **典型适用场景** | 高并发 CI/CD 构建节点（如 GitLab Runner）；大规模 Monorepo / Bazel 构建工作区；Docker `overlay2` / 容器镜像构建等对 `ext4` 与 `overlayfs` 语义敏感的特殊负载；Kubernetes CSI 高性能持久化/临时卷 | 低负载常规文件访问、配置/制品读取与日常共享；异构 Client OS、非标准/旧版内核、无法编译或禁止加载内核模块的节点；快速接入、临时挂载、开发测试与内核模块不可用时的兜底通道 |

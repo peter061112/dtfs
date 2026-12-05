@@ -1395,34 +1395,28 @@ int dts_tree_truncate(struct dts_inode *inode, u64 size)
 		if (cid) {
 			u8 *bounce = kvmalloc(keep, GFP_KERNEL);
 			u32 have = 0;
+			u64 new_cid;
+			int rret, cerr = 0, sret;
 
 			if (!bounce)
 				return -ENOMEM;
-			if (!dts_chunk_read(cid, 0, keep, bounce, &have)) {
-				u64 new_cid;
-				int cerr = 0;
-
-				if (have > keep)
-					have = keep;
-				if (have < keep)
-					memset(bounce + have, 0,
-					       keep - have);
-				new_cid = dts_chunk_store_err(bounce, keep,
-							      &cerr);
+			rret = dts_chunk_read(cid, 0, keep, bounce, &have);
+			if (rret) {
 				kvfree(bounce);
-				if (!new_cid)
-					return cerr ? cerr : -EIO;
-				{
-					int sret = dts_tree_set_extent(
-						tree, idx, new_cid);
-
-					if (sret) {
-						dts_chunk_put(new_cid);
-						return sret;
-					}
-				}
-			} else {
-				kvfree(bounce);
+				return rret;
+			}
+			if (have > keep)
+				have = keep;
+			if (have < keep)
+				memset(bounce + have, 0, keep - have);
+			new_cid = dts_chunk_store_err(bounce, keep, &cerr);
+			kvfree(bounce);
+			if (!new_cid)
+				return cerr ? cerr : -EIO;
+			sret = dts_tree_set_extent(tree, idx, new_cid);
+			if (sret) {
+				dts_chunk_put(new_cid);
+				return sret;
 			}
 		}
 	}
@@ -1617,7 +1611,7 @@ u64 dts_tree_stat_gate_rejects(void)
 
 u32 dts_tree_gran(void)
 {
-	return dts_param_gran;
+	return 1U << dts_gran_shift;
 }
 
 u8 dts_tree_height(void)
@@ -1709,7 +1703,7 @@ int dts_tree_extent_next(struct dts_inode *inode, u64 *index, u64 *cid,
 	if (!tree)
 		return -ENOENT;
 	idx = *index;
-	gran = dts_param_gran;
+	gran = 1U << dts_gran_shift;
 	if (tree->height == 0) {
 		unsigned long flags;
 
@@ -1929,7 +1923,10 @@ int dts_tree_state_import(const struct dts_tree_node_spec *nodes,
 	{
 		u32 *refs = kvcalloc(node_count, sizeof(*refs), GFP_KERNEL);
 
-		if (!refs) { ret = -ENOMEM; goto out_map; }
+		if (!refs) {
+			ret = -ENOMEM;
+			goto out_map;
+		}
 		for (i = 0; i < node_count; i++) {
 			u32 j;
 
@@ -1942,7 +1939,7 @@ int dts_tree_state_import(const struct dts_tree_node_spec *nodes,
 					continue;
 				if (dts_import_lookup(&ctx, nodes[i].slot[j],
 						      &child)) {
-					kfree(refs);
+					kvfree(refs);
 					ret = -ENOENT;
 					goto out_map;
 				}
@@ -1953,12 +1950,12 @@ int dts_tree_state_import(const struct dts_tree_node_spec *nodes,
 			u32 idx;
 
 			if (dts_import_lookup(&ctx, roots[r].node_id, &idx)) {
-				kfree(refs);
+				kvfree(refs);
 				ret = -ENOENT;
 				goto out_map;
 			}
 			if (nodes[idx].level >= dts_height) {
-				kfree(refs);
+				kvfree(refs);
 				ret = -EINVAL;
 				goto out_map;
 			}
@@ -1966,12 +1963,12 @@ int dts_tree_state_import(const struct dts_tree_node_spec *nodes,
 		}
 		for (i = 0; i < node_count; i++) {
 			if (refs[i] != nodes[i].refs) {
-				kfree(refs);
+				kvfree(refs);
 				ret = -EPROTO;
 				goto out_map;
 			}
 		}
-		kfree(refs);
+		kvfree(refs);
 	}
 	/* Build bottom-up: order the specs by level (a level cursor array is
 	 * a stable counting sort), leaves first so inner slots resolve. */
@@ -1979,7 +1976,10 @@ int dts_tree_state_import(const struct dts_tree_node_spec *nodes,
 		u32 lvl;
 		u32 *cursor = kvcalloc(max_level + 1, sizeof(*cursor), GFP_KERNEL);
 
-		if (!cursor) { ret = -ENOMEM; goto out_map; }
+		if (!cursor) {
+			ret = -ENOMEM;
+			goto out_map;
+		}
 		for (i = 0; i < node_count; i++)
 			cursor[nodes[i].level]++;
 		{
@@ -1994,7 +1994,7 @@ int dts_tree_state_import(const struct dts_tree_node_spec *nodes,
 		}
 		for (i = 0; i < node_count; i++)
 			order[cursor[nodes[i].level]++] = i;
-		kfree(cursor);
+		kvfree(cursor);
 	}
 	for (i = 0; i < node_count; i++) {
 		u32 idx = order[i];

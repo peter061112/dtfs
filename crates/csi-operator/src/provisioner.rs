@@ -1063,20 +1063,28 @@ impl Provisioner {
     }
 
     /// PV data-plane driver: the StorageClass `driver` parameter when set,
-    /// else the configured default. The fs backend can only emit `bind`.
+    /// else the configured default. The fs backend can only emit `bind`;
+    /// `driver=fuse` requires FUSE v2 StorageClass parameters.
     fn pv_driver(&self, sc: &Value) -> Result<String, String> {
         let driver = sc
             .pointer("/parameters/driver")
             .and_then(Value::as_str)
             .unwrap_or(&self.default_driver)
             .to_owned();
-        if !matches!(driver.as_str(), "kernel" | "bind") {
+        if !matches!(driver.as_str(), "kernel" | "bind" | "fuse") {
             return Err(format!("invalid StorageClass driver {driver:?}"));
         }
         if self.mode == ServerMode::Fs && driver != "bind" {
             return Err(format!(
                 "fs backend requires driver=bind, StorageClass requested {driver}"
             ));
+        }
+        if driver == "fuse" && !render::is_fuse_v2_params(&Self::sc_parameters(sc), "fuse") {
+            return Err(
+                "csidata with driver=fuse requires FUSE v2 parameters \
+                 (e.g. fuse_engine=v2 or data_plane=embedded)"
+                    .into(),
+            );
         }
         Ok(driver)
     }
@@ -1419,7 +1427,7 @@ impl Provisioner {
         }
         // H8 second gate: an independent mountinfo signal. An unreadable
         // mountinfo is treated as "possibly mounted" (fail closed).
-        match self.mountinfo_references(id8, profile_base.as_deref()) {
+        match self.mountinfo_references(id8, pv_name, profile_base.as_deref()) {
             Ok(false) => {}
             Ok(true) => {
                 self.event_for_pv(
@@ -1518,13 +1526,20 @@ impl Provisioner {
     }
 
     /// H8 second gate: any mountinfo mention of `/.csidata/<id8>` (or
-    /// `<profile_base>/<id8>`) means the subtree may still be mounted (stage
-    /// or bind), independent of the registry. An unreadable mountinfo is an
-    /// error (fail closed).
-    fn mountinfo_references(&self, id8: &str, profile_base: Option<&Path>) -> Result<bool, String> {
+    /// `<profile_base>/<id8>`), or a live `dtfs`/`fuse.dtfs` kubelet publish
+    /// mount for `pv_name`, means the volume may still be mounted (stage or
+    /// bind), independent of the registry. An unreadable mountinfo is an error
+    /// (fail closed).
+    fn mountinfo_references(
+        &self,
+        id8: &str,
+        pv_name: &str,
+        profile_base: Option<&Path>,
+    ) -> Result<bool, String> {
         let text = std::fs::read_to_string(&self.mountinfo_path)
             .map_err(|error| format!("read {}: {error}", self.mountinfo_path.display()))?;
-        Ok(mountinfo_mentions_volume(&text, id8, profile_base))
+        Ok(mountinfo_mentions_volume(&text, id8, profile_base)
+            || mountinfo_mentions_pv(&text, pv_name))
     }
 
     /// A3-28: a user-supplied snap-from value must correspond to a snapshot
@@ -2073,6 +2088,41 @@ fn mountinfo_mentions_volume(mountinfo: &str, id8: &str, profile_base: Option<&P
     false
 }
 
+/// H8: detect a live `dtfs` or `fuse.dtfs` kubelet CSI publish mount for
+/// `pv_name` (`/kubernetes.io~csi/<pv_name>`), covering FUSE mounts whose
+/// mountinfo entry does not embed `/.csidata/<id8>`.
+fn mountinfo_mentions_pv(mountinfo: &str, pv_name: &str) -> bool {
+    if pv_name.is_empty() {
+        return false;
+    }
+    let needle = format!("/kubernetes.io~csi/{pv_name}");
+    for line in mountinfo.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() <= 5 {
+            continue;
+        }
+        let Some(separator) = fields.iter().position(|field| *field == "-") else {
+            continue;
+        };
+        let Some(fstype) = fields.get(separator + 1).copied() else {
+            continue;
+        };
+        if !matches!(fstype, "dtfs" | "fuse.dtfs") {
+            continue;
+        }
+        let mount_point = decode_mountinfo(fields[4]);
+        if mount_point.match_indices(&needle).any(|(index, _)| {
+            matches!(
+                mount_point[index + needle.len()..].chars().next(),
+                None | Some('/')
+            )
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
 fn fs_remove_tree(path: &Path) -> Result<(), DtfsError> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
@@ -2090,31 +2140,42 @@ fn fs_remove_tree(path: &Path) -> Result<(), DtfsError> {
     }
 }
 
-/// True when `base` is covered by a `dtfs` mount. In the kernel stack the
-/// reserved root is a subdirectory of the single `/srv/dtfs` superblock, so an
-/// ancestor mount point with fstype `dtfs` is the expected shape.
+/// True when `base` is covered by a topmost `dtfs` or `fuse.dtfs` mount in
+/// `/proc/self/mountinfo` (longest mountpoint prefix, ties broken by the last
+/// matching entry for stacked mounts).
 pub fn mountinfo_covers_dtfs(mountinfo: &str, base: &Path) -> bool {
     let base = base.to_string_lossy();
     let base = base.trim_end_matches('/');
+    let mut best: Option<(usize, &str)> = None;
     for line in mountinfo.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() <= 5 {
+            continue;
+        }
         let Some(separator) = fields.iter().position(|field| *field == "-") else {
             continue;
         };
-        if fields.len() <= separator + 1 || fields[separator + 1] != "dtfs" {
+        let Some(fstype) = fields.get(separator + 1).copied() else {
             continue;
-        }
+        };
         let mount_point = decode_mountinfo(fields[4]);
         let mount_point = mount_point.trim_end_matches('/');
-        if base == mount_point
-            || base
-                .strip_prefix(mount_point)
-                .is_some_and(|rest| rest.starts_with('/'))
-        {
-            return true;
+        let covers = if mount_point.is_empty() {
+            base.starts_with('/')
+        } else {
+            base == mount_point
+                || base
+                    .strip_prefix(mount_point)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+        if covers {
+            let len = mount_point.len();
+            if best.map(|(best_len, _)| len >= best_len).unwrap_or(true) {
+                best = Some((len, fstype));
+            }
         }
     }
-    false
+    best.is_some_and(|(_, fs)| matches!(fs, "dtfs" | "fuse.dtfs"))
 }
 
 fn decode_mountinfo(value: &str) -> String {
@@ -4652,5 +4713,158 @@ mod tests {
         assert!(!default_base.join(&id8).exists());
         assert!(dtfs.calls().is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn rpc_mode_provisions_dtfs_bos_fuse_v2_and_blocks_delete_while_fuse_mounted() {
+        let kube = FakeKube::new();
+        let mut sc = storage_class(true);
+        sc["metadata"]["name"] = json!("dtfs-bos-fuse");
+        sc["parameters"] = json!({
+            "csidata": "true",
+            "driver": "fuse",
+            "fuse_engine": "v2",
+            "data_plane": "embedded",
+            "rpc_endpoint": "192.0.2.10:7941",
+            "cache_dir": "/data/dtfs-fuse-v2-cache",
+            "exclusive": "true",
+            "allow_other": "true",
+            "allow_weakened_fsync": "true",
+            "fuse_io_uring": "on",
+            "fuse_splice": "on",
+            "metrics_listen": "127.0.0.1:0",
+            "coherence_endpoint": "http://192.0.2.10:7940",
+        });
+        kube.push_sc(sc);
+        let mut claim = pvc("team", "bos-fuse-pvc", "node-a");
+        claim["spec"]["storageClassName"] = json!("dtfs-bos-fuse");
+        kube.push_pvc(claim);
+
+        let dtfs = FakeDtfs::new();
+        let st = state_dir("bos-fuse-v2");
+        let mountinfo = st.join("mountinfo");
+        std::fs::write(&mountinfo, "36 25 0:32 / /tmp rw - ext4 /dev/vda1 rw\n").unwrap();
+        let mut p = provisioner(kube.clone(), dtfs.clone(), id_bytes(7), st.clone())
+            .with_mountinfo_path(mountinfo.clone());
+
+        let report = p.reconcile_once().await.unwrap();
+        assert_eq!(report.provisioned.len(), 1, "errors: {:?}", report.errors);
+        let pv = kube.created_pvs.lock().unwrap()[0].clone();
+        let pv_name = pv["metadata"]["name"].as_str().unwrap().to_owned();
+        let handle = pv["spec"]["csi"]["volumeHandle"].as_str().unwrap();
+        let expected_id8 = id8(7);
+        assert_eq!(handle, format!("csidata:{expected_id8}"));
+        let attrs = &pv["spec"]["csi"]["volumeAttributes"];
+        for (k, v) in [
+            ("csidata", "true"),
+            ("driver", "fuse"),
+            ("subdir", &format!("/.csidata/{expected_id8}")),
+            ("fuse_engine", "v2"),
+            ("data_plane", "embedded"),
+            ("rpc_endpoint", "192.0.2.10:7941"),
+            ("cache_dir", "/data/dtfs-fuse-v2-cache"),
+            ("exclusive", "true"),
+            ("allow_other", "true"),
+            ("allow_weakened_fsync", "true"),
+            ("fuse_io_uring", "on"),
+            ("fuse_splice", "on"),
+            ("metrics_listen", "127.0.0.1:0"),
+            ("coherence_endpoint", "http://192.0.2.10:7940"),
+        ] {
+            assert_eq!(attrs[k].as_str(), Some(v), "volumeAttributes[{k}] mismatch");
+        }
+
+        // Deletion safety: an active fuse.dtfs kubelet publish mount for this PV blocks cleanup
+        // even if registry.json is empty.
+        kube.pvcs.lock().unwrap().clear();
+        kube.pvs.lock().unwrap()[0]["status"] = json!({"phase": "Released"});
+        std::fs::write(
+            &mountinfo,
+            format!(
+                "90 25 0:55 / /var/lib/kubelet/pods/pod-1/volumes/kubernetes.io~csi/{pv_name}/mount rw - fuse.dtfs dtfs rw\n"
+            ),
+        )
+        .unwrap();
+        let blocked = p.reconcile_once().await.unwrap();
+        assert!(blocked.deleted.is_empty());
+        assert!(dtfs
+            .dirs
+            .lock()
+            .unwrap()
+            .contains(&format!("/.csidata/{expected_id8}")));
+
+        // Once the fuse.dtfs mount disappears, cleanup removes the backend tree and PV cleanly.
+        std::fs::write(&mountinfo, "36 25 0:32 / /tmp rw - ext4 /dev/vda1 rw\n").unwrap();
+        let cleaned = p.reconcile_once().await.unwrap();
+        assert_eq!(cleaned.deleted.len(), 1, "errors: {:?}", cleaned.errors);
+        assert!(!dtfs
+            .dirs
+            .lock()
+            .unwrap()
+            .contains(&format!("/.csidata/{expected_id8}")));
+
+        // mountinfo_covers_dtfs also accepts fuse.dtfs and respects stacked overmounts.
+        assert!(mountinfo_covers_dtfs(
+            "36 25 0:42 / /srv/dtfs rw - fuse.dtfs dtfs rw\n",
+            Path::new("/srv/dtfs/.csidata"),
+        ));
+        assert!(!mountinfo_covers_dtfs(
+            "36 25 0:42 / /srv/dtfs rw - fuse.dtfs dtfs rw\n\
+             37 36 0:43 / /srv/dtfs rw - tmpfs tmpfs rw\n",
+            Path::new("/srv/dtfs/.csidata"),
+        ));
+    }
+
+    #[tokio::test]
+    async fn rpc_mode_refuses_legacy_fuse_without_v2_params_and_fs_mode_refuses_fuse() {
+        for (name, params) in [
+            (
+                "legacy-fuse-plain",
+                json!({"csidata": "true", "driver": "fuse"}),
+            ),
+            (
+                "legacy-fuse-explicit",
+                json!({"csidata": "true", "driver": "fuse", "fuse_engine": "legacy"}),
+            ),
+        ] {
+            let kube = FakeKube::new();
+            let mut sc = storage_class(true);
+            sc["parameters"] = params;
+            kube.push_sc(sc);
+            kube.push_pvc(pvc("team", name, "node-a"));
+            let dtfs = FakeDtfs::new();
+            let mut p = provisioner(kube.clone(), dtfs.clone(), id_bytes(4), state_dir(name));
+            let report = p.reconcile_once().await.unwrap();
+            assert!(report.provisioned.is_empty(), "{name} must be rejected");
+            assert!(kube.created_pvs.lock().unwrap().is_empty());
+            assert!(dtfs.calls().is_empty());
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|e| e.contains("FUSE v2 parameters")),
+                "{name}: {:?}",
+                report.errors
+            );
+        }
+
+        // fs mode must still reject driver=fuse even with FUSE v2 params.
+        let base = fs_base("fuse-forbidden");
+        if !base.as_os_str().is_empty() {
+            let kube = FakeKube::new();
+            let mut sc = storage_class(true);
+            sc["parameters"] = json!({
+                "csidata": "true",
+                "driver": "fuse",
+                "fuse_engine": "v2",
+                "data_plane": "embedded",
+            });
+            kube.push_sc(sc);
+            kube.push_pvc(pvc("team", "fs-fuse", "node-a"));
+            let mut p = fs_provisioner(kube.clone(), id_bytes(5), base, "fs-fuse");
+            let report = p.reconcile_once().await.unwrap();
+            assert!(report.provisioned.is_empty());
+            assert!(report.errors.iter().any(|e| e.contains("driver=bind")));
+        }
     }
 }

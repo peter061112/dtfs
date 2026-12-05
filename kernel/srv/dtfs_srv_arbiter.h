@@ -16,6 +16,10 @@
 
 #include "dtfs_srv_abi.h"
 
+/* retire() reason codes shared between the arbiter and managed slots. */
+#define DTFS_ARB_RETIRE_HANDOVER 1U
+#define DTFS_ARB_RETIRE_SHUTDOWN 2U
+
 /* The arbiter's exported upcall table (EXPORT_SYMBOL_GPL in
  * dtfs_srv_arbiter.c); slots discover it with symbol_get() and never link
  * against it. */

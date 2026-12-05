@@ -36,7 +36,7 @@
 #define DTFS_MAX_PAYLOAD (1024U * 1024U)
 #define DTFS_MAX_TOKEN 4096U
 #define DTFS_OPCODE_MIN 1U
-#define DTFS_OPCODE_MAX 45U /* 2026-11-18: SNAPSHOT(45) implemented by dtfs_srv.ko */
+#define DTFS_OPCODE_MAX 46U /* 2026-12-02: v0.2 DATA_BARRIER(46) on split data-plane channel */
 /* DTFS_META_BATCH(35): bounded ordered metadata batch (frozen 2026-11-11,
  * layout below; authoritative comment in crates/server/src/dtf1_meta.rs). */
 #define DTFS_META_MAX_ITEMS 32U
@@ -166,6 +166,12 @@ enum dtfs_opcode {
   * 根不是 DIR/REG)/ENOSYS(老服务端)。
   */
  DTFS_SNAPSHOT=45,
+ /* 2026-12-02 v0.2 Client-Direct BOS Bypass: metadata/data ordering barrier
+  * sent on the split data-plane channel (dtfs-clientd).  Header fields:
+  *   ino = target inode (0 = mount-wide); fh = 0; offset = new_size (for
+  *   TRUNCATE, else 0); size = 0; flags = DTFS_BARRIER_*; payload_len = 0.
+  * Empty reply payload.  Gated by DTFS_CAP_DATA_BARRIER (CAPS bit 19). */
+ DTFS_DATA_BARRIER=46,
 };
 
 /* DTFS_SNAPSHOT(45) actions (request header flags), reply shapes and list
@@ -289,13 +295,14 @@ struct dtfs_snap_clone_request {
  * when it is absent (old servers ignore the request bit and never grant it;
  * old clients ignore unknown granted bits). */
 #define DTFS_CAP_META_UNLINK (1U << 14)
-/* 2026-11-20 D01-C5 (product hardening): the content-digest xattr store is
- * content-versioned.  Bit 15 gates two additive extensions; without the
- * grant the client keeps the unversioned frames:
+/* 2026-11-20 D01-C5 (product hardening) + 2026-12-03 v0.3 coherence:
+ * Bit 15 gates two additive extensions; without the grant the client keeps
+ * the unversioned frames:
  *   - GETATTR(2) request flags=DTFS_GETATTR_FLAG_GEN: reply is stat + be64
  *     content generation (the per-inode mutation counter J_SETATTR's
  *     expected_generation guard already uses), letting a client capture
- *     the version its hash covers.
+ *     the version its hash covers and allowing shared-mode coherence to
+ *     detect same-size/same-mtime remote overwrites.
  *   - SETXATTR(21) request header flags bit31
  *     DTFS_XATTR_SET_FLAG_EXPECT_GEN: request header `offset` carries the
  *     expected content generation; the server rejects the set with -EAGAIN
@@ -341,6 +348,29 @@ struct dtfs_snap_clone_request {
 #define DTFS_WRITE_FLAG_KEEP_MTIME (1U << 30)
 #define DTFS_WRITE_FLAG_SET_MTIME (1U << 31)
 #define DTFS_WRITE_FLAG_MTIME_MASK (DTFS_WRITE_FLAG_KEEP_MTIME | DTFS_WRITE_FLAG_SET_MTIME)
+
+/* 2026-12-02 v0.2 Client-Direct BOS Bypass (split data-plane channel):
+ *   - DTFS_CAP_STATELESS_DATA (bit 18): data channel accepts fh=0 on
+ *     READ(9)/READ_BATCH(31)/WRITE(10)/WRITE_BATCH(32) without server OPEN.
+ *   - DTFS_CAP_DATA_BARRIER (bit 19): data channel implements
+ *     DTFS_DATA_BARRIER(46) for metadata/data ordering barriers.
+ *   - DTFS_CAP_DATA_BARRIER_SIZE (bit 20): DTFS_DATA_BARRIER(46) supports
+ *     DTFS_BARRIER_PENDING_SIZE(5), returning 16B {be64 pending_size,
+ *     be64 flags} so cold inode instantiation never caches stale server size=0. */
+#define DTFS_CAP_STATELESS_DATA (1U << 18)
+#define DTFS_CAP_DATA_BARRIER (1U << 19)
+#define DTFS_CAP_DATA_BARRIER_SIZE (1U << 20)
+/* 2026-12-03 O6: fresh brand-new 0-byte inode write flag (skips server RMW
+ * GetReadPlanBatch on first write covering [0..i_size) of a freshly created file). */
+#define DTFS_CAP_WRITE_FRESH (1U << 21)
+#define DTFS_WRITE_FLAG_FRESH_INODE (1U << 29)
+/* DTFS_DATA_BARRIER(46) request header flags. */
+#define DTFS_BARRIER_FLUSH 1U
+#define DTFS_BARRIER_TRUNCATE 2U
+#define DTFS_BARRIER_DISCARD 3U
+#define DTFS_BARRIER_INVALIDATE 4U
+#define DTFS_BARRIER_PENDING_SIZE 5U
+#define DTFS_PENDING_FLAG_RECENT_COMMIT (1ULL << 0)
 
 /* DTFS_USAGE(43) request flags. */
 #define DTFS_USAGE_REFRESH (1U << 0)	/* enqueue a background recompute */
@@ -456,7 +486,18 @@ static inline void dtf1_proto_build_asserts(void)
 {
  BUILD_BUG_ON(DTFS_MAGIC != 0x44544631U);
  BUILD_BUG_ON(DTFS_VERSION != 1U);
- BUILD_BUG_ON(DTFS_OPCODE_MAX != DTFS_SNAPSHOT);
+ BUILD_BUG_ON(DTFS_OPCODE_MAX != DTFS_DATA_BARRIER);
+ BUILD_BUG_ON(DTFS_DATA_BARRIER != 46U);
+ BUILD_BUG_ON(DTFS_CAP_DIGEST_VER != (1U << 15));
+ BUILD_BUG_ON(DTFS_GETATTR_FLAG_GEN != 2U);
+ BUILD_BUG_ON(DTFS_CAP_STATELESS_DATA != (1U << 18));
+ BUILD_BUG_ON(DTFS_CAP_DATA_BARRIER != (1U << 19));
+ BUILD_BUG_ON(DTFS_CAP_DATA_BARRIER_SIZE != (1U << 20));
+ BUILD_BUG_ON(DTFS_CAP_WRITE_FRESH != (1U << 21));
+ BUILD_BUG_ON(DTFS_WRITE_FLAG_FRESH_INODE != (1U << 29));
+ BUILD_BUG_ON(DTFS_BARRIER_FLUSH != 1U || DTFS_BARRIER_TRUNCATE != 2U ||
+              DTFS_BARRIER_DISCARD != 3U || DTFS_BARRIER_INVALIDATE != 4U ||
+              DTFS_BARRIER_PENDING_SIZE != 5U);
  BUILD_BUG_ON(DTFS_BATCH_MAX_ITEMS != 32U);
  BUILD_BUG_ON(DTFS_MAX_PAYLOAD != (1024U * 1024U));
 

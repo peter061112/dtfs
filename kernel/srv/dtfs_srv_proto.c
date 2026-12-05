@@ -21,6 +21,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/net.h>
+#include <linux/overflow.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
@@ -416,42 +417,8 @@ static struct dts_inode *dts_lookup_ino(u64 ino)
 	return inode ? inode : ERR_PTR(-ENOENT);
 }
 
-/* Drop one reference; reap the inode if this was the last one and its last
- * name has been removed.  This is the kernel side of the frozen rule that an
- * unlinked-but-open inode keeps answering OPEN(ino) (overlay copy-up).
- *
- * Rank 9 (A10): a transient put on a linked inode can never reap (reap
- * requires nlink==0), so when the reference is not the last one it only
- * needs the shared lock.  nlink==0 and the last-reference case keep the
- * exclusive path (the unlinked-inode zombie/reap contract must not change);
- * refcount_dec_not_one() leaves the count untouched when it is 1, so the
- * slow path is entered with the reference still held. */
-static void dts_put(struct dts_inode *inode)
-{
-	if (!inode || IS_ERR(inode))
-		return;
-	down_read(&dtfs_srv.ns_lock);
-	if (inode->nlink != 0 && refcount_dec_not_one(&inode->refs)) {
-		up_read(&dtfs_srv.ns_lock);
-		atomic64_inc(&dtfs_srv.stats.inode_put_fast);
-		return;
-	}
-	up_read(&dtfs_srv.ns_lock);
-	atomic64_inc(&dtfs_srv.stats.inode_put_slow);
-	down_write(&dtfs_srv.ns_lock);
-	dts_inode_put_locked(inode);
-	up_write(&dtfs_srv.ns_lock);
-}
-
-static void dts_put2(struct dts_inode *a, struct dts_inode *b)
-{
-	down_write(&dtfs_srv.ns_lock);
-	if (a && !IS_ERR(a))
-		dts_inode_put_locked(a);
-	if (b && !IS_ERR(b))
-		dts_inode_put_locked(b);
-	up_write(&dtfs_srv.ns_lock);
-}
+/* dts_put() / dts_put2() are provided by dtfs_srv_core.c so all subsystems
+ * share the same reap-aware ns_lock fast path. */
 
 /* Look up an inode plus the handle on it; the handle must belong to this
  * mount and (when ino is non-zero) point at the same inode.  On success the
@@ -743,6 +710,8 @@ static int dts_op_lookup_batch(struct dts_conn *conn, const struct dtfs_request 
 			}
 			dts_put2(parent, child);
 item_done:
+			if (err)
+				memset(st, 0, sizeof(*st));
 			put_unaligned_be32(err ? -err : 0, conn->buffer +
 					   i * DTFS_LOOKUP_REPLY_BYTES);
 		}
@@ -1146,18 +1115,34 @@ static DEFINE_SPINLOCK(dts_hot_lock);
 
 static int dts_hot_start(void)
 {
+	struct dts_hot_slot *t;
+
 	if (READ_ONCE(dts_hot_table))
 		return 0;
-	WRITE_ONCE(dts_hot_table,
-		   kvzalloc(array_size(DTS_HOT_SLOTS, sizeof(struct dts_hot_slot)),
-			    GFP_KERNEL));
-	return dts_hot_table ? 0 : -ENOMEM;
+	t = kvzalloc(array_size(DTS_HOT_SLOTS, sizeof(struct dts_hot_slot)),
+		     GFP_KERNEL);
+	if (!t)
+		return -ENOMEM;
+	spin_lock(&dts_hot_lock);
+	if (dts_hot_table) {
+		spin_unlock(&dts_hot_lock);
+		kvfree(t);
+		return 0;
+	}
+	dts_hot_table = t;
+	spin_unlock(&dts_hot_lock);
+	return 0;
 }
 
 static void dts_hot_stop(void)
 {
-	kvfree(READ_ONCE(dts_hot_table));
-	WRITE_ONCE(dts_hot_table, NULL);
+	struct dts_hot_slot *old;
+
+	spin_lock(&dts_hot_lock);
+	old = dts_hot_table;
+	dts_hot_table = NULL;
+	spin_unlock(&dts_hot_lock);
+	kvfree(old);
 }
 
 /* One recent read for @ino, deduplicated to one per file per minute.  A
@@ -1197,6 +1182,10 @@ static void dts_hot_note(u64 ino)
 	if (probe == DTS_HOT_PROBE)
 		return;	/* table pressure: drop the sample */
 	spin_lock(&dts_hot_lock);
+	if (dts_hot_table != t) {
+		spin_unlock(&dts_hot_lock);
+		return;
+	}
 	s = &t[i];
 	if (s->ino && s->ino != ino) {
 		spin_unlock(&dts_hot_lock);
@@ -1283,6 +1272,12 @@ int dts_hot_manifest_snapshot(struct dts_hot_manifest_entry *out, u32 max,
 		return -ENOMEM;
 	now = (u32)(ktime_get_seconds() / DTS_HOT_EPOCH_S);
 	spin_lock(&dts_hot_lock);
+	t = dts_hot_table;
+	if (!t) {
+		spin_unlock(&dts_hot_lock);
+		kvfree(all);
+		return 0;
+	}
 	for (i = 0; i < DTS_HOT_SLOTS; i++) {
 		struct dts_hot_slot *s = &t[i];
 		u32 recent = 0;
@@ -1335,6 +1330,12 @@ static int dts_pf_hot_select(struct dts_prefetch_cursor *c,
 		return -ENOMEM;
 	now = (u32)(ktime_get_seconds() / DTS_HOT_EPOCH_S);
 	spin_lock(&dts_hot_lock);
+	t = dts_hot_table;
+	if (!t) {
+		spin_unlock(&dts_hot_lock);
+		kvfree(all);
+		return 0;
+	}
 	for (i = 0; i < DTS_HOT_SLOTS; i++) {
 		struct dts_hot_slot *s = &t[i];
 		u32 recent = 0;
@@ -1961,21 +1962,36 @@ static int dts_op_write_batch(struct dts_conn *conn, const struct dtfs_request *
 	count = get_unaligned_be32(payload);
 	if (count < 1 || count > DTFS_BATCH_MAX_ITEMS)
 		return -EINVAL;
+	/* Pre-validate every item header and exact total length before mutating
+	 * any inode so a malformed trailing item cannot leave partial writes. */
+	{
+		u32 scan = DTFS_BATCH_HEADER_BYTES;
+
+		for (i = 0; i < count; i++) {
+			u32 size;
+
+			if (!dtfs_wire_fits(scan, DTFS_BATCH_ITEM_BYTES, plen))
+				return -EINVAL;
+			size = get_unaligned_be32(payload + scan + 24);
+			scan += DTFS_BATCH_ITEM_BYTES;
+			if (!size || size > item_max ||
+			    !dtfs_wire_fits(scan, size, plen))
+				return -EINVAL;
+			scan += size;
+		}
+		if (scan != plen)
+			return -EINVAL;
+	}
 	for (i = 0; i < count; i++) {
 		u64 ino, fh, offset;
 		u32 size, written = 0;
 		int err;
 
-		if (at + DTFS_BATCH_ITEM_BYTES > plen)
-			return -EINVAL;
 		ino = get_unaligned_be64(payload + at);
 		fh = get_unaligned_be64(payload + at + 8);
 		offset = get_unaligned_be64(payload + at + 16);
 		size = get_unaligned_be32(payload + at + 24);
 		at += DTFS_BATCH_ITEM_BYTES;
-		if (!size || size > item_max ||
-		    at + size > plen)
-			return -EINVAL;
 		err = dts_write_item(conn, ino, fh, offset, payload + at, size,
 				     mflags, mtime_ns, &written);
 		put_unaligned_be32(err ? -err : 0, small + i * DTFS_BATCH_REPLY_BYTES);
@@ -1987,8 +2003,6 @@ static int dts_op_write_batch(struct dts_conn *conn, const struct dtfs_request *
 			bytes += written;
 		}
 	}
-	if (at != plen)
-		return -EINVAL;
 	rp->data = small;
 	rp->len = count * DTFS_BATCH_REPLY_BYTES;
 	atomic64_inc(&dtfs_srv.stats.write_batches);
@@ -2053,12 +2067,6 @@ static int dts_op_setattr(struct dts_conn *conn, const struct dtfs_request *req,
 	}
 
 	mutex_lock(&inode->lock);
-	if (valid & 1)
-		inode->mode = be32_to_cpu(sa.mode) & 07777;
-	if (valid & 2)
-		inode->uid = be32_to_cpu(sa.uid);
-	if (valid & 4)
-		inode->gid = be32_to_cpu(sa.gid);
 	if (valid & 8) {
 		ret = dts_file_truncate(inode, be64_to_cpu(sa.size));
 		if (ret) {
@@ -2069,6 +2077,12 @@ static int dts_op_setattr(struct dts_conn *conn, const struct dtfs_request *req,
 		/* PRD digest-xattr: a size change is a content change. */
 		dts_digest_xattr_drop(inode);
 	}
+	if (valid & 1)
+		inode->mode = be32_to_cpu(sa.mode) & 07777;
+	if (valid & 2)
+		inode->uid = be32_to_cpu(sa.uid);
+	if (valid & 4)
+		inode->gid = be32_to_cpu(sa.gid);
 	if (valid & 16)
 		inode->atime_ns = be64_to_cpu(sa.atime_ns);
 	if (valid & 32)
@@ -2080,6 +2094,7 @@ static int dts_op_setattr(struct dts_conn *conn, const struct dtfs_request *req,
 	inode->generation++;
 	dts_stat_fill((struct dtfs_stat *)small, inode);
 	mutex_unlock(&inode->lock);
+	dts_export_mark(inode);
 	dts_put(inode);
 	rp->data = small;
 	rp->len = sizeof(struct dtfs_stat);
@@ -2452,7 +2467,6 @@ static int dts_op_usage(struct dts_conn *conn, const struct dtfs_request *req,
 		return ret;
 	rp->data = small;
 	rp->len = sizeof(struct dtfs_usage_reply);
-	atomic64_inc(&dtfs_srv.stats.opcode_count[DTFS_USAGE]);
 	return 0;
 }
 
@@ -2687,7 +2701,8 @@ static int dts_op_claim(struct dts_conn *conn, const struct dtfs_request *req,
 	mount = dts_mount_get(conn->mount_id, conn->uid);
 	if (IS_ERR(mount))
 		return PTR_ERR(mount);
-	ret = dts_claim(mount, be64_to_cpu(req->ino), be32_to_cpu(req->flags),
+	ret = dts_claim(conn->mount_id, be64_to_cpu(req->ino),
+			be32_to_cpu(req->flags),
 			(struct dtfs_claim_reply *)small);
 	if (!ret) {
 		rp->data = small;
@@ -2730,7 +2745,8 @@ static int dts_op_caps(struct dts_conn *conn, const struct dtfs_request *req,
 	if (be32_to_cpu(req->payload_len) != sizeof(caps))
 		return -EINVAL;
 	memcpy(&caps, payload, sizeof(caps));
-	if (caps.reserved)
+	if (caps.reserved ||
+	    be32_to_cpu(caps.data_min) > be32_to_cpu(caps.data_max))
 		return -EINVAL;
 	/* LOCAL_META（客户端本地元数据权威/单写者快路径）只在服务端真正强制
 	 * exclusive claim 时授予（H12）：关掉 claim_enforce 就不广告该能力。 */
@@ -2740,7 +2756,8 @@ static int dts_op_caps(struct dts_conn *conn, const struct dtfs_request *req,
 	 * 时继续走位置游标的 READDIR(4)。caps_clear 仅供测试注入能力缺失。 */
 	memset(reply, 0, sizeof(*reply));
 	if (!dts_claim_enforce())
-		granted &= ~DTFS_CAP_LOCAL_META;
+		granted &= ~(DTFS_CAP_LOCAL_META | DTFS_CAP_JOURNAL_V2 |
+			     DTFS_CAP_JOURNAL_BIG);
 	reply->granted_caps = cpu_to_be32(granted & ~dts_param_caps_clear);
 	/* W2: remember the grant on this connection; the frame gate only
 	 * admits >1 MiB write frames where the bit was actually granted. */
@@ -2806,6 +2823,8 @@ static int dts_op_fallocate(struct dts_conn *conn, const struct dtfs_request *re
 		dts_digest_xattr_drop(inode);
 	}
 	mutex_unlock(&inode->lock);
+	if (!ret)
+		dts_export_mark(inode);
 	dts_put(inode);
 	if (ret)
 		return ret;
@@ -2822,6 +2841,8 @@ static int dts_op_lseek(struct dts_conn *conn, const struct dtfs_request *req,
 	u64 offset = be64_to_cpu(req->offset);
 	__be64 value;
 
+	if (whence != SEEK_DATA && whence != SEEK_HOLE)
+		return -EINVAL;
 	inode = dts_lookup_ino(be64_to_cpu(req->ino));
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
@@ -3157,12 +3178,6 @@ static int dts_journal_setattr(const u8 *body, u32 body_len, u32 *errc)
 		*errc = -ESTALE;	/* another writer changed it first */
 		return 0;
 	}
-	if (valid & 1)
-		inode->mode = be32_to_cpu(sa.mode) & 07777;
-	if (valid & 2)
-		inode->uid = be32_to_cpu(sa.uid);
-	if (valid & 4)
-		inode->gid = be32_to_cpu(sa.gid);
 	if (valid & 8) {
 		ret = dts_file_truncate(inode, be64_to_cpu(sa.size));
 		if (ret) {
@@ -3174,6 +3189,12 @@ static int dts_journal_setattr(const u8 *body, u32 body_len, u32 *errc)
 		/* PRD digest-xattr: journaled truncate is a content change too. */
 		dts_digest_xattr_drop(inode);
 	}
+	if (valid & 1)
+		inode->mode = be32_to_cpu(sa.mode) & 07777;
+	if (valid & 2)
+		inode->uid = be32_to_cpu(sa.uid);
+	if (valid & 4)
+		inode->gid = be32_to_cpu(sa.gid);
 	if (valid & 16)
 		inode->atime_ns = be64_to_cpu(sa.atime_ns);
 	if (valid & 32)
@@ -3292,7 +3313,11 @@ static int dts_journal_one(u32 type, const u8 *body, u32 blen, bool v2,
 				return -EINVAL;
 			down_write(&dtfs_srv.ns_lock);
 			dir = dts_inode_get_locked(get_unaligned_be64(body)); /* dir */
-			if (dir) {
+			if (!dir) {
+				*errc = -ENOENT;
+			} else if (dir->kind != DTS_KIND_DIR) {
+				*errc = -ENOTDIR;
+			} else {
 				struct dts_dirent *de = dts_dirent_find(dir, name, name_len);
 
 				if (de && de->ino == ino) {
@@ -3309,8 +3334,6 @@ static int dts_journal_one(u32 type, const u8 *body, u32 blen, bool v2,
 					if (IS_ERR(inode))
 						*errc = PTR_ERR(inode);
 				}
-			} else {
-				*errc = -ENOENT;
 			}
 			if (inode && !IS_ERR(inode))
 				dts_inode_put_locked(inode);
@@ -3330,6 +3353,9 @@ static int dts_journal_one(u32 type, const u8 *body, u32 blen, bool v2,
 		dir = dts_inode_get_locked(get_unaligned_be64(body));
 		if (!dir) {
 			*errc = -ENOENT;
+		} else if (dir->kind != DTS_KIND_DIR) {
+			*errc = -ENOTDIR;
+			dts_inode_put_locked(dir);
 		} else {
 			u64 exp_ino = get_unaligned_be64(body + 8);
 			struct dts_dirent *de =
@@ -3365,6 +3391,9 @@ static int dts_journal_one(u32 type, const u8 *body, u32 blen, bool v2,
 			ndir = dts_inode_get_locked(get_unaligned_be64(body + 8));
 			if (!dir || !ndir) {
 				*errc = -ENOENT;
+			} else if (dir->kind != DTS_KIND_DIR ||
+				   ndir->kind != DTS_KIND_DIR) {
+				*errc = -ENOTDIR;
 			} else {
 				const char *oname = (const char *)body + 44;
 				const char *nname = oname + old_len;
@@ -3407,6 +3436,8 @@ static int dts_journal_one(u32 type, const u8 *body, u32 blen, bool v2,
 		dir = dts_inode_get_locked(get_unaligned_be64(body));
 		if (!inode || !dir) {
 			*errc = -ENOENT;
+		} else if (dir->kind != DTS_KIND_DIR) {
+			*errc = -ENOTDIR;
 		} else {
 			struct dts_dirent *de =
 				dts_dirent_find(dir, (const char *)body + 20, name_len);
@@ -3767,7 +3798,7 @@ void dts_epoch_note_request(u16 opcode, u64 request_id, u64 mount_id, int err,
 			atomic64_inc(&blk->errno_class[
 				dts_epoch_errno_class(err)]);
 		}
-		if (opcode <= DTFS_OPCODE_MAX)
+		if (opcode < ARRAY_SIZE(blk->opcode))
 			atomic64_inc(&blk->opcode[opcode]);
 		if (!err) {
 			switch (opcode) {
@@ -4325,8 +4356,10 @@ static int dts_conn_park(struct dts_conn *conn)
 			break;
 		/* The gate conditions win: a detach/stop at the same moment as
 		 * a peer close must still hand the socket over (detached) or
-		 * let dts_server_stop close it, not free it here. */
-		if (dts_sk_rx_closed(sk)) {
+		 * let dts_server_stop close it, not free it here.  During
+		 * handover the socket may already be published to the successor
+		 * slot, so never close it early on peer EOF. */
+		if (!READ_ONCE(dts_slot.handover) && dts_sk_rx_closed(sk)) {
 			if (signal_pending(current))
 				flush_signals(current);
 			atomic_dec(&dtfs_srv.parked_conns);
@@ -4342,7 +4375,8 @@ static int dts_conn_park(struct dts_conn *conn)
 		if (!atomic_read(&dtfs_srv.park_requested) ||
 		    atomic_read(&dtfs_srv.park_stop) ||
 		    atomic_read(&dtfs_srv.park_detach) ||
-		    kthread_should_stop() || dts_sk_rx_closed(sk)) {
+		    kthread_should_stop() ||
+		    (!READ_ONCE(dts_slot.handover) && dts_sk_rx_closed(sk))) {
 			finish_wait(&dtfs_srv.park_wake, &park_wait);
 			finish_wait(wq, &sock_wait);
 			continue;
@@ -4363,18 +4397,20 @@ static int dts_conn_park(struct dts_conn *conn)
 	return 0;
 }
 
-static void dts_conn_release(struct dts_conn *conn)
+static bool dts_conn_release(struct dts_conn *conn)
 {
-	bool pinned;
+	bool pinned, detached;
 	bool last_of_mount = false;
 	u64 mount_id;
+	long live;
 
 	mutex_lock(&dtfs_srv.conn_lock);
 	list_del(&conn->node);
 	pinned = conn->pinned;
 	conn->pinned = false;
+	detached = conn->detached;
 	mount_id = READ_ONCE(conn->mount_id);
-	if (mount_id) {
+	if (mount_id && !detached) {
 		struct dts_conn *other;
 
 		last_of_mount = true;
@@ -4385,7 +4421,6 @@ static void dts_conn_release(struct dts_conn *conn)
 			}
 		}
 	}
-	atomic64_dec(&dtfs_srv.stats.conns_live);
 	mutex_unlock(&dtfs_srv.conn_lock);
 	/* A mount record created by AUTH but never granted a CLAIM has no
 	 * client mount behind it: the client's mount(2) only proceeds past
@@ -4398,10 +4433,8 @@ static void dts_conn_release(struct dts_conn *conn)
 	 * through ENDMOUNT or lease expiry, preserving W7 resurrect. */
 	if (last_of_mount)
 		dts_mount_reclaim_unclaimed(mount_id);
-	if (pinned)
-		module_put(THIS_MODULE);
-	wake_up_all(&dtfs_srv.conn_wait);
 	atomic64_inc(&dtfs_srv.stats.conn_drops);
+	live = atomic64_read(&dtfs_srv.stats.conns_live) - 1;
 	/* Stability-first close census: names every server-initiated close
 	 * with its cause, the last frame in hand and the live count, so a
 	 * window never again shows only a silent peer EOF. */
@@ -4412,19 +4445,19 @@ static void dts_conn_release(struct dts_conn *conn)
 			    conn->close_reason < ARRAY_SIZE(dts_conn_close_names) ?
 			    dts_conn_close_names[conn->close_reason] : "?",
 			    conn->close_errno, conn->last_opcode,
-			    conn->last_plen,
-			    atomic64_read(&dtfs_srv.stats.conns_live),
-			    conn->detached);
-	if (conn->detached) {
-		/* A13 H3 detach-only retire: the successor owns the socket. */
-		vfree(conn->buffer);
-		kfree(conn);
-		return;
+			    conn->last_plen, (long long)live, detached);
+	if (!detached) {
+		kernel_sock_shutdown(conn->sock, SHUT_RDWR);
+		sock_release(conn->sock);
 	}
-	kernel_sock_shutdown(conn->sock, SHUT_RDWR);
-	sock_release(conn->sock);
 	vfree(conn->buffer);
 	kfree(conn);
+	/* Decrement conns_live and wake waiters only after every teardown step
+	 * finishes; caller drops the module pin atomically on kthread exit. */
+	atomic64_dec(&dtfs_srv.stats.conns_live);
+	wake_up_all(&dtfs_srv.conn_wait);
+	wake_up_all(&dtfs_srv.park_wake);
+	return pinned;
 }
 
 /* Connection half of the test-only pin waiver (core.c dts_pins_waive). */
@@ -4719,7 +4752,8 @@ static int dts_conn_loop(void *arg)
 			break;
 		}
 	}
-	dts_conn_release(conn);
+	if (dts_conn_release(conn))
+		module_put_and_kthread_exit(0);
 	return 0;
 }
 
@@ -4788,20 +4822,29 @@ static int dts_accept_loop(void *arg)
 			msecs_to_jiffies(DTS_CONN_SND_TIMEOUT_MS);
 		conn->auth_deadline = jiffies +
 			msecs_to_jiffies(DTS_CONN_AUTH_TIMEOUT_MS);
-		mutex_lock(&dtfs_srv.conn_lock);
-		list_add_tail(&conn->node, &dtfs_srv.conns);
-		/* A13 H1: a live connection pins the module (rmmod -> EBUSY);
-		 * released in dts_conn_release or by the test-only waiver. */
-		__module_get(THIS_MODULE);
-		conn->pinned = true;
-		atomic64_inc(&dtfs_srv.stats.conns_live);
-		atomic64_inc(&dtfs_srv.stats.conns_total);
-		mutex_unlock(&dtfs_srv.conn_lock);
-		conn->task = kthread_run(dts_conn_loop, conn, "dtfs-srv-conn");
-		if (IS_ERR(conn->task)) {
-			pr_warn_ratelimited("dtfs_srv: cannot start connection thread\n");
-			conn->close_reason = DTS_CONN_CLOSE_THREAD_ERR;
-			dts_conn_release(conn);
+		{
+			struct task_struct *t;
+
+			t = kthread_create(dts_conn_loop, conn, "dtfs-srv-conn");
+			if (IS_ERR(t)) {
+				pr_warn_ratelimited("dtfs_srv: cannot start connection thread\n");
+				kernel_sock_shutdown(newsock, SHUT_RDWR);
+				sock_release(newsock);
+				vfree(conn->buffer);
+				kfree(conn);
+				continue;
+			}
+			mutex_lock(&dtfs_srv.conn_lock);
+			conn->task = t;
+			list_add_tail(&conn->node, &dtfs_srv.conns);
+			/* A13 H1: a live connection pins the module (rmmod -> EBUSY);
+			 * released in dts_conn_release or by the test-only waiver. */
+			__module_get(THIS_MODULE);
+			conn->pinned = true;
+			atomic64_inc(&dtfs_srv.stats.conns_live);
+			atomic64_inc(&dtfs_srv.stats.conns_total);
+			mutex_unlock(&dtfs_srv.conn_lock);
+			wake_up_process(t);
 		}
 	}
 	return 0;
@@ -4887,13 +4930,20 @@ int dts_conn_env_snapshot(struct dts_conn_env_snap *out, u32 max,
 			  u32 *out_count, u32 *out_bytes)
 {
 	struct dts_conn *conn;
-	u32 n = 0, bytes = 0;
+	u32 n = 0;
+	u64 bytes = 0;
 
 	if (!out || !out_count || !out_bytes)
 		return -EINVAL;
 	mutex_lock(&dtfs_srv.conn_lock);
 	list_for_each_entry(conn, &dtfs_srv.conns, node) {
-		if (n >= max) {
+		u32 head_have = conn->rx.mid_frame ? conn->rx.head_have : 0;
+		u32 payload_len = conn->rx.mid_frame ? conn->rx.payload_len : 0;
+		u32 payload_have = conn->rx.mid_frame ? conn->rx.payload_have : 0;
+		u64 add = (u64)head_have + (u64)payload_have;
+
+		if (n >= max || check_add_overflow(bytes, add, &bytes) ||
+		    bytes > U32_MAX) {
 			mutex_unlock(&dtfs_srv.conn_lock);
 			return -E2BIG;
 		}
@@ -4901,18 +4951,18 @@ int dts_conn_env_snapshot(struct dts_conn_env_snap *out, u32 max,
 		out[n].mount_id = conn->mount_id;
 		out[n].uid = conn->uid;
 		out[n].authed = conn->authed;
+		out[n].caps_granted = READ_ONCE(conn->caps_granted);
 		out[n].mid_frame = conn->rx.mid_frame;
-		out[n].head_have = conn->rx.head_have;
-		out[n].payload_len = conn->rx.payload_len;
-		out[n].payload_have = conn->rx.payload_have;
+		out[n].head_have = head_have;
+		out[n].payload_len = payload_len;
+		out[n].payload_have = payload_have;
 		out[n].head = conn->rx.head;
 		out[n].payload = conn->buffer;
-		bytes += conn->rx.head_have + conn->rx.payload_have;
 		n++;
 	}
 	mutex_unlock(&dtfs_srv.conn_lock);
 	*out_count = n;
-	*out_bytes = bytes;
+	*out_bytes = (u32)bytes;
 	return 0;
 }
 
@@ -4921,9 +4971,10 @@ int dts_conn_env_snapshot(struct dts_conn_env_snap *out, u32 max,
  * counts come from the frozen 24-byte rx cursor); the thread is started
  * later by dts_server_activate_adopted() with the gate closed. */
 struct dts_conn *dts_conn_adopt(struct socket *sock, u64 mount_id, u32 uid,
-				bool authed, bool mid_frame, u32 head_have,
-				u32 payload_len, u32 payload_have,
-				const u8 *head, const u8 *payload)
+				bool authed, u32 caps_granted, bool mid_frame,
+				u32 head_have, u32 payload_len,
+				u32 payload_have, const u8 *head,
+				const u8 *payload)
 {
 	struct dts_conn *conn;
 	int one = 1;
@@ -4942,9 +4993,11 @@ struct dts_conn *dts_conn_adopt(struct socket *sock, u64 mount_id, u32 uid,
 	conn->sock = sock;
 	sock_setsockopt(sock, IPPROTO_TCP, TCP_NODELAY,
 			KERNEL_SOCKPTR(&one), sizeof(one));
+	sock->sk->sk_sndtimeo = msecs_to_jiffies(DTS_CONN_SND_TIMEOUT_MS);
 	conn->mount_id = mount_id;
 	conn->uid = uid;
 	conn->authed = authed;
+	conn->caps_granted = caps_granted;
 	/* An unauthenticated connection adopted from the old slot gets a fresh
 	 * AUTH window instead of this kernel's jiffies-relative zero. */
 	conn->auth_deadline = jiffies +
@@ -4982,14 +5035,17 @@ int dts_server_activate_adopted(void)
 	wake_up_all(&dtfs_srv.park_wake);
 	mutex_lock(&dtfs_srv.conn_lock);
 	list_for_each_entry(conn, &dtfs_srv.conns, node) {
+		struct task_struct *t;
+
 		if (conn->task)
 			continue;
-		conn->task = kthread_run(dts_conn_loop, conn, "dtfs-srv-conn");
-		if (IS_ERR(conn->task)) {
-			ret = PTR_ERR(conn->task);
-			conn->task = NULL;
+		t = kthread_create(dts_conn_loop, conn, "dtfs-srv-conn");
+		if (IS_ERR(t)) {
+			ret = PTR_ERR(t);
 			break;
 		}
+		conn->task = t;
+		wake_up_process(t);
 	}
 	mutex_unlock(&dtfs_srv.conn_lock);
 	if (!ret && dtfs_srv.listener && !dtfs_srv.accept_task) {
@@ -5016,7 +5072,30 @@ void dts_server_open_gate(void)
  * only the local connection structures for detached conns. */
 void dts_server_detach_all(void)
 {
-	struct dts_conn *conn;
+	LIST_HEAD(orphans);
+	struct dts_conn *conn, *tmp;
+
+	/* Drop any adopted connections whose kthreads were never started
+	 * (e.g. adopt_env/activate rollback) before parking running threads. */
+	mutex_lock(&dtfs_srv.conn_lock);
+	list_for_each_entry_safe(conn, tmp, &dtfs_srv.conns, node) {
+		if (!conn->task) {
+			conn->detached = true;
+			list_move_tail(&conn->node, &orphans);
+		}
+	}
+	mutex_unlock(&dtfs_srv.conn_lock);
+	list_for_each_entry_safe(conn, tmp, &orphans, node) {
+		bool pinned = conn->pinned;
+
+		conn->pinned = false;
+		list_del(&conn->node);
+		vfree(conn->buffer);
+		kfree(conn);
+		atomic64_dec(&dtfs_srv.stats.conns_live);
+		if (pinned)
+			module_put(THIS_MODULE);
+	}
 
 	dts_server_park(5000);
 	mutex_lock(&dts_srv_lifecycle_lock);
@@ -5050,12 +5129,19 @@ int dts_server_start_ex(unsigned int port, const char *bind_addr)
 	int one = 1;
 	int ret;
 
+	mutex_lock(&dts_srv_lifecycle_lock);
+	if (dtfs_srv.listener || dtfs_srv.accept_task) {
+		mutex_unlock(&dts_srv_lifecycle_lock);
+		return -EALREADY;
+	}
 	/* A13 H1: a fresh start is never parked; a prior STOP may have left
 	 * the park-abort flag set. */
 	atomic_set(&dtfs_srv.park_stop, 0);
 	atomic_set(&dtfs_srv.park_requested, 0);
+	atomic_set(&dtfs_srv.park_detach, 0);
 	if (!port) {
 		pr_info("dtfs_srv: listener disabled (port=0)\n");
+		mutex_unlock(&dts_srv_lifecycle_lock);
 		return 0;
 	}
 	memset(&addr, 0, sizeof(addr));
@@ -5064,12 +5150,15 @@ int dts_server_start_ex(unsigned int port, const char *bind_addr)
 	if (in4_pton(bind_addr ? bind_addr : "127.0.0.1",
 		     -1, (u8 *)&addr.sin_addr.s_addr, -1, NULL) != 1) {
 		pr_err("dtfs_srv: invalid bind_addr\n");
+		mutex_unlock(&dts_srv_lifecycle_lock);
 		return -EINVAL;
 	}
 	ret = sock_create_kern(&init_net, AF_INET, SOCK_STREAM, IPPROTO_TCP,
 			       &sock);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&dts_srv_lifecycle_lock);
 		return ret;
+	}
 	sock_setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, KERNEL_SOCKPTR(&one),
 			sizeof(one));
 	ret = kernel_bind(sock, (struct sockaddr *)&addr, sizeof(addr));
@@ -5093,10 +5182,12 @@ int dts_server_start_ex(unsigned int port, const char *bind_addr)
 	}
 	pr_info("dtfs_srv: listening on %s:%u\n",
 		bind_addr ? bind_addr : "127.0.0.1", port);
+	mutex_unlock(&dts_srv_lifecycle_lock);
 	return 0;
 fail:
 	dts_hot_stop();
 	sock_release(sock);
+	mutex_unlock(&dts_srv_lifecycle_lock);
 	return ret;
 }
 

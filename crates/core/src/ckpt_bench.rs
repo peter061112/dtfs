@@ -693,6 +693,7 @@ fn ckpt_encode_micro() {
     for ino in 3..3 + count as u64 {
         map.insert(ino, Arc::new(Inode::new(ino, Kind::File, 0o644, &identity)));
     }
+    let paged_map = crate::model::InodeMap::from(map.clone());
     let first_ino = 0u64;
     let end_ino = 3 + count as u64;
     let started = Instant::now();
@@ -700,7 +701,8 @@ fn ckpt_encode_micro() {
     let json_ms = ms(started.elapsed());
     let started = Instant::now();
     let encoded = checkpoint_codec::encode_raw_v2(&plain, 512 << 20).unwrap();
-    let deflate_ms = ms(started.elapsed());    let segment = checkpoint_segments::TreeSegment {
+    let deflate_ms = ms(started.elapsed());
+    let segment = checkpoint_segments::TreeSegment {
         v: checkpoint_segments::VERSION,
         minor: checkpoint_segments::WRITE_MINOR,
         first_ino,
@@ -715,7 +717,7 @@ fn ckpt_encode_micro() {
             v: checkpoint_segments::VERSION,
             minor: checkpoint_segments::WRITE_MINOR,
             first_ino,
-            inodes: &map,
+            inodes: &paged_map,
             end_ino,
         },
         512 << 20,
@@ -724,10 +726,9 @@ fn ckpt_encode_micro() {
     let view_ms = ms(started.elapsed());
     assert_eq!(owned, view, "streaming view must be byte-identical");
     let segment_json = serde_json::to_vec(&segment).unwrap().len();
-    // `logical_size` only recognizes the v1 magic (`DTFSZ001`); for the v2
-    // envelope it reports the stored length. The per-segment logical bound is
-    // still enforced inside `encode_v2`/`decode_v2` from the DTFSC002 header.
-    assert_eq!(checkpoint_codec::logical_size(&owned).unwrap(), owned.len());
+    // `logical_size` recognizes both v1 (`DTFSZ001`) and v2 (`DTFSC002`)
+    // headers and reports the exact uncompressed logical byte length.
+    assert_eq!(checkpoint_codec::logical_size(&owned).unwrap(), segment_json);
     let decoded: checkpoint_segments::TreeSegment =
         checkpoint_codec::decode_v2(&owned, 512 << 20).unwrap();
     assert_eq!(decoded.inodes.len(), count);

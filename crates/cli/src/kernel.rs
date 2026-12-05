@@ -75,6 +75,14 @@ pub struct MountOptions {
     /// parameters"; every present field is translated to a `cache_disk_*=`
     /// mount option.
     pub cache_disk: CacheDiskOptions,
+    /// DTFS v0.2 split data-plane channel (`data_addr=<ip>,data_port=<port>`),
+    /// pointing at the node-local `dtfs-clientd` direct-BOS daemon (e.g.
+    /// `127.0.0.1:7945`).  When absent, the kernel module's default routing
+    /// applies (`default_remote_data_port` or single-channel metadata server).
+    pub data_server: Option<SocketAddrV4>,
+    /// Optional `statfs_usage` kernel mount option (`path` or `mount_root`) so
+    /// bind-mounted per-PV subtrees report per-PV usage on `statvfs(3)`/`df`.
+    pub statfs_usage: Option<String>,
 }
 
 /// `cache_disk_path`/`bytes`/`percent`/`verify` per-mount overrides.  The
@@ -145,6 +153,8 @@ impl Default for MountOptions {
             report_fstype: None,
             fsync_memory: false,
             cache_disk: CacheDiskOptions::default(),
+            data_server: None,
+            statfs_usage: None,
         }
     }
 }
@@ -221,6 +231,14 @@ impl MountOptions {
                 ));
             }
         }
+        if let Some(usage) = &self.statfs_usage {
+            if !matches!(usage.as_str(), "path" | "mount_root") {
+                return Err(Error::new(
+                    libc::EINVAL,
+                    "--statfs-usage must be path or mount_root",
+                ));
+            }
+        }
         if self.cache_bytes < MIN_PAGE_BUDGET_BYTES {
             return Err(Error::new(
                 libc::EINVAL,
@@ -231,6 +249,18 @@ impl MountOptions {
             ));
         }
         self.cache_disk.validate()?;
+        if let Some(ds) = self.data_server {
+            if ds.port() == 0
+                || ds.ip().is_unspecified()
+                || ds.ip().is_multicast()
+                || *ds.ip() == Ipv4Addr::BROADCAST
+            {
+                return Err(Error::new(
+                    libc::EINVAL,
+                    "kernel data server requires a unicast address and nonzero port",
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -354,6 +384,12 @@ pub fn mount_data(
             ",cache_disk_verify=false"
         });
     }
+    if let Some(ds) = options.data_server {
+        data.push_str(&format!(",data_addr={},data_port={}", ds.ip(), ds.port()));
+    }
+    if let Some(usage) = &options.statfs_usage {
+        data.push_str(&format!(",statfs_usage={usage}"));
+    }
     CString::new(data).map_err(|_| Error::new(libc::EINVAL, "invalid kernel mount options"))
 }
 fn io_error(error: std::io::Error) -> Error {
@@ -448,15 +484,25 @@ fn explain_mount_error(error: Error, root_ino: u64, exclusive: bool) -> Error {
     )
 }
 pub fn unmount(target: &Path) -> Result<()> {
+    unmount_with_flags(target, false)
+}
+pub fn unmount_with_flags(target: &Path, lazy: bool) -> Result<()> {
     let target = CString::new(target.as_os_str().as_bytes())
         .map_err(|_| Error::new(libc::EINVAL, "NUL in unmount target"))?;
-    // SAFETY: target is a live NUL-terminated pathname; no lazy/forced unmount.
-    if unsafe { libc::umount2(target.as_ptr(), 0) } != 0 {
+    let flags = if lazy { libc::MNT_DETACH } else { 0 };
+    // SAFETY: target is a live NUL-terminated pathname; flags is 0 or MNT_DETACH.
+    if unsafe { libc::umount2(target.as_ptr(), flags) } != 0 {
         return Err(io_error(std::io::Error::last_os_error()));
     }
     Ok(())
 }
 pub fn mount_type(text: &str, target: &str) -> Option<String> {
+    let normalized_target = if target.len() > 1 {
+        target.trim_end_matches('/')
+    } else {
+        target
+    };
+    let mut matched = None;
     for line in text.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
         let Some(raw_path) = fields.get(4) else {
@@ -467,12 +513,20 @@ pub fn mount_type(text: &str, target: &str) -> Option<String> {
             .replace("\\011", "\t")
             .replace("\\012", "\n")
             .replace("\\134", "\\");
-        if path == target {
-            let separator = fields.iter().position(|field| *field == "-")?;
-            return fields.get(separator + 1).map(|value| (*value).to_owned());
+        let normalized_path = if path.len() > 1 {
+            path.trim_end_matches('/')
+        } else {
+            path.as_str()
+        };
+        if normalized_path == normalized_target {
+            if let Some(separator) = fields.iter().position(|field| *field == "-") {
+                if let Some(fstype) = fields.get(separator + 1) {
+                    matched = Some((*fstype).to_owned());
+                }
+            }
         }
     }
-    None
+    matched
 }
 
 /// Reference models for the kernel-side state machines, compiled only for
@@ -1482,11 +1536,59 @@ mod tests {
         }
     }
     #[test]
+    fn data_server_is_explicit_and_omitted_by_default() {
+        let srv = endpoint("192.0.2.10:7942").unwrap();
+        let default_opts = MountOptions {
+            cache_bytes: 512 * 1024 * 1024,
+            ..MountOptions::default()
+        };
+        let default_data = mount_data(srv, 7, 42, &default_opts).unwrap();
+        assert!(!default_data.to_str().unwrap().contains("data_addr="));
+        assert!(!default_data.to_str().unwrap().contains("data_port="));
+
+        let split_opts = MountOptions {
+            cache_bytes: 512 * 1024 * 1024,
+            data_server: Some(endpoint("127.0.0.1:7945").unwrap()),
+            ..MountOptions::default()
+        };
+        let split_data = mount_data(srv, 7, 42, &split_opts).unwrap();
+        assert!(split_data
+            .to_str()
+            .unwrap()
+            .ends_with(",data_addr=127.0.0.1,data_port=7945"));
+
+        for bad in [
+            SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 7945),
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+        ] {
+            let bad_opts = MountOptions {
+                cache_bytes: 512 * 1024 * 1024,
+                data_server: Some(bad),
+                ..MountOptions::default()
+            };
+            assert!(mount_data(srv, 7, 42, &bad_opts).is_err());
+        }
+    }
+    #[test]
     fn native_unmount_detection_is_exact_and_decodes_spaces() {
         let text =
             "11 1 0:1 / /mnt/a\\040b rw - dtfs dtfs rw\n12 1 0:2 / /mnt/f rw - fuse.dtfs dtfs rw\n";
         assert_eq!(mount_type(text, "/mnt/a b").as_deref(), Some("dtfs"));
         assert_eq!(mount_type(text, "/mnt/f").as_deref(), Some("fuse.dtfs"));
         assert!(mount_type(text, "/mnt/foreign").is_none());
+    }
+    #[test]
+    fn mount_type_returns_last_topmost_entry_for_stacked_mounts() {
+        // An ext4 mount underneath a stacked fuse.dtfs mount must report fuse.dtfs,
+        // and a foreign tmpfs stacked on top of dtfs must report tmpfs (refusing unmount).
+        let text = concat!(
+            "10 1 8:1 / /mnt/work rw - ext4 /dev/vda1 rw\n",
+            "11 10 0:42 / /mnt/work rw - fuse.dtfs dtfs rw\n",
+            "20 1 0:43 / /mnt/over rw - dtfs dtfs rw\n",
+            "21 20 0:44 / /mnt/over rw - tmpfs tmpfs rw\n",
+        );
+        assert_eq!(mount_type(text, "/mnt/work").as_deref(), Some("fuse.dtfs"));
+        assert_eq!(mount_type(text, "/mnt/work/").as_deref(), Some("fuse.dtfs"));
+        assert_eq!(mount_type(text, "/mnt/over").as_deref(), Some("tmpfs"));
     }
 }

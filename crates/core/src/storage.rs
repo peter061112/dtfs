@@ -1,6 +1,7 @@
 //! Immutable, checksum-verified chunks. Backend failures never publish partial data.
 use crate::{
     budget::{Budget, Reservation},
+    direct::{is_valid_digest, DirectPackCommit, DIRECT_MAX_PACK_BYTES},
     model::{PackedLocation, CHUNK},
     overlay_keys::PAGE_BYTES,
     Error, Result,
@@ -11,7 +12,7 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     ops::Bound::{Excluded, Unbounded},
@@ -45,11 +46,88 @@ pub fn take_dedup_hit_bytes() -> u64 {
     DEDUP_HIT_BYTES.with(|cell| cell.replace(0))
 }
 
-/// Backend proofs from the last full checkpoint and its published page deltas.
+/// Retention grace period (180 s) for recently committed client-direct durable
+/// digests across full-checkpoint `replace_full` sweeps, preventing spurious
+/// `ESTALE` re-uploads for concurrent writers that passed `CheckDigests`.
+pub(crate) const DIRECT_DURABLE_GRACE_NS: u64 = 180 * 1_000_000_000;
+/// Hard cap on retained grace entries in `DurableChunks::direct`.
+pub(crate) const DIRECT_DURABLE_MAX_ENTRIES: usize = 500_000;
+/// Target upper bound on frozen direct epochs so lookups stay O(1) without
+/// stalling `fs.lock()` on large epoch merges.
+const DIRECT_MAX_FROZEN_EPOCHS: usize = 32;
+/// O(1) rotation threshold for `direct_delta`: once active delta reaches this
+/// size, freeze it into an immutable `DirectEpoch` so timestamps stay tight
+/// and cap enforcement always evicts whole epochs in O(1).
+const DIRECT_EPOCH_ROTATE_ENTRIES: usize = 16_384;
+/// Maximum size of an unshared epoch eligible for in-place per-entry filtering.
+/// Larger or shared epochs are never scanned or cloned under `fs.lock()`.
+const DIRECT_FILTER_INLINE_MAX: usize = 1_024;
+/// Maximum size of the smaller epoch merged in-place during coalescing so
+/// `replace_full` stays sub-millisecond under `fs.lock()`.
+const DIRECT_COALESCE_MAX_SMALLER: usize = 4_096;
+/// Minimum cap threshold for O(1) whole-epoch eviction when over capacity.
+/// Below this (e.g. tight unit-test caps), fall back to exact per-entry eviction.
+const DIRECT_WHOLE_EPOCH_EVICT_MIN_CAP: usize = 4_096;
+
+#[derive(Clone)]
+struct DirectEpoch {
+    entries: Arc<HashMap<String, (u64, u64)>>,
+    max_gen: u64,
+    min_ts: u64,
+    max_ts: u64,
+}
+
+impl DirectEpoch {
+    fn from_map(map: HashMap<String, (u64, u64)>) -> Option<Self> {
+        if map.is_empty() {
+            return None;
+        }
+        let (max_gen, min_ts, max_ts) = map_bounds(&map);
+        Some(Self {
+            entries: Arc::new(map),
+            max_gen,
+            min_ts,
+            max_ts,
+        })
+    }
+}
+
+fn map_bounds(map: &HashMap<String, (u64, u64)>) -> (u64, u64, u64) {
+    let mut max_gen = 0u64;
+    let mut min_ts = u64::MAX;
+    let mut max_ts = 0u64;
+    for &(g, ts) in map.values() {
+        max_gen = max_gen.max(g);
+        min_ts = min_ts.min(ts);
+        max_ts = max_ts.max(ts);
+    }
+    if map.is_empty() {
+        (0, 0, 0)
+    } else {
+        (max_gen, min_ts, max_ts)
+    }
+}
+
+/// Backend proofs from the last full checkpoint, its published page deltas,
+/// and client-direct BOS commits not yet folded into a full checkpoint.
 #[derive(Clone, Default)]
 pub(crate) struct DurableChunks {
     full: Arc<BTreeSet<String>>,
     recent: Vec<Arc<BTreeSet<String>>>,
+    /// Immutable frozen epochs of client-direct durable digests from prior
+    /// checkpoint windows (ordered oldest-to-newest). Sharing these `Arc`s
+    /// with an in-flight `PreparedCheckpoint` never triggers a COW deep-clone
+    /// on subsequent `insert_direct` calls, and `replace_full` drops expired
+    /// epochs in O(1) without scanning entries against `full`.
+    direct_frozen: Vec<DirectEpoch>,
+    /// Mutable active delta for client-direct durable digests recorded since
+    /// the last `snapshot_for_checkpoint()`. Rotated to a fresh empty map on
+    /// snapshot so writes during BOS checkpoint uploads always see
+    /// `Arc::strong_count == 1`.
+    direct_delta: Arc<HashMap<String, (u64, u64)>>,
+    direct_delta_max_gen: u64,
+    direct_delta_min_ts: u64,
+    direct_delta_max_ts: u64,
 }
 
 impl DurableChunks {
@@ -57,11 +135,52 @@ impl DurableChunks {
         Self {
             full,
             recent: Vec::new(),
+            direct_frozen: Vec::new(),
+            direct_delta: Arc::new(HashMap::new()),
+            direct_delta_max_gen: 0,
+            direct_delta_min_ts: 0,
+            direct_delta_max_ts: 0,
         }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.full.is_empty()
+            && self.recent.is_empty()
+            && self.direct_delta.is_empty()
+            && self.direct_frozen.is_empty()
+    }
+
+    pub(crate) fn direct_len(&self) -> usize {
+        self.direct_delta.len()
+            + self
+                .direct_frozen
+                .iter()
+                .map(|epoch| epoch.entries.len())
+                .sum::<usize>()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frozen_ptrs(&self) -> Vec<usize> {
+        self.direct_frozen
+            .iter()
+            .map(|epoch| Arc::as_ptr(&epoch.entries) as usize)
+            .collect()
+    }
+
+    fn contains_direct(&self, id: &str) -> bool {
+        if self.direct_delta.contains_key(id) {
+            return true;
+        }
+        self.direct_frozen
+            .iter()
+            .rev()
+            .any(|epoch| epoch.entries.contains_key(id))
+    }
+
     pub(crate) fn contains(&self, id: &str) -> bool {
-        self.full.contains(id) || self.recent.iter().any(|chunks| chunks.contains(id))
+        self.full.contains(id)
+            || self.contains_direct(id)
+            || self.recent.iter().any(|chunks| chunks.contains(id))
     }
 
     pub(crate) fn has_recent(&self) -> bool {
@@ -74,13 +193,636 @@ impl DurableChunks {
         }
     }
 
-    pub(crate) fn replace_recent(&mut self, chunks: Arc<BTreeSet<String>>) {
-        self.recent.clear();
+    pub(crate) fn replace_recent(
+        &mut self,
+        chunks: Arc<BTreeSet<String>>,
+    ) -> Vec<Arc<BTreeSet<String>>> {
+        let old = std::mem::take(&mut self.recent);
         self.append(chunks);
+        old
+    }
+
+    fn freeze_delta(&mut self) {
+        if self.direct_delta.is_empty() {
+            return;
+        }
+        let entries = std::mem::replace(&mut self.direct_delta, Arc::new(HashMap::new()));
+        let max_gen = std::mem::take(&mut self.direct_delta_max_gen);
+        let min_ts = std::mem::take(&mut self.direct_delta_min_ts);
+        let max_ts = std::mem::take(&mut self.direct_delta_max_ts);
+        self.direct_frozen.push(DirectEpoch {
+            entries,
+            max_gen,
+            min_ts,
+            max_ts,
+        });
+    }
+
+    /// Capture an O(1) immutable snapshot for an in-flight `PreparedCheckpoint`.
+    /// Freezes the current `direct_delta` into `direct_frozen` and installs a
+    /// fresh empty `direct_delta` (`Arc::strong_count == 1`), so subsequent
+    /// `insert_direct` calls during BOS checkpoint uploads never trigger a
+    /// COW deep-clone of prior direct entries.
+    pub(crate) fn snapshot_for_checkpoint(&mut self) -> Self {
+        self.freeze_delta();
+        Self {
+            full: Arc::clone(&self.full),
+            recent: self.recent.clone(),
+            direct_frozen: self.direct_frozen.clone(),
+            direct_delta: Arc::new(HashMap::new()),
+            direct_delta_max_gen: 0,
+            direct_delta_min_ts: 0,
+            direct_delta_max_ts: 0,
+        }
+    }
+
+    /// Record client-direct durable digests at `generation`. Returns how many
+    /// unique digests were not previously known durable.
+    pub(crate) fn insert_direct(
+        &mut self,
+        digests: impl IntoIterator<Item = String>,
+        generation: u64,
+    ) -> usize {
+        self.insert_direct_at(digests, generation, crate::now_ns())
+    }
+
+    pub(crate) fn insert_direct_at(
+        &mut self,
+        digests: impl IntoIterator<Item = String>,
+        generation: u64,
+        now_ns: u64,
+    ) -> usize {
+        let mut iter = digests.into_iter().peekable();
+        if iter.peek().is_none() {
+            return 0;
+        }
+        if Arc::strong_count(&self.direct_delta) > 1 {
+            self.freeze_delta();
+        }
+        let mut newly_marked = 0usize;
+        let was_empty = self.direct_delta.is_empty();
+        let full = &self.full;
+        let recent = &self.recent;
+        let frozen = &self.direct_frozen;
+        let delta = Arc::make_mut(&mut self.direct_delta);
+        for id in iter {
+            let was_durable = full.contains(&id)
+                || delta.contains_key(&id)
+                || frozen
+                    .iter()
+                    .rev()
+                    .any(|epoch| epoch.entries.contains_key(&id))
+                || recent.iter().any(|chunks| chunks.contains(&id));
+            if !was_durable {
+                newly_marked += 1;
+            }
+            delta
+                .entry(id)
+                .and_modify(|(existing_gen, existing_ts)| {
+                    *existing_gen = (*existing_gen).max(generation);
+                    *existing_ts = (*existing_ts).max(now_ns);
+                })
+                .or_insert((generation, now_ns));
+        }
+        if !delta.is_empty() {
+            if was_empty {
+                self.direct_delta_max_gen = generation;
+                self.direct_delta_min_ts = now_ns;
+                self.direct_delta_max_ts = now_ns;
+            } else {
+                self.direct_delta_max_gen = self.direct_delta_max_gen.max(generation);
+                self.direct_delta_min_ts = self.direct_delta_min_ts.min(now_ns);
+                self.direct_delta_max_ts = self.direct_delta_max_ts.max(now_ns);
+            }
+        }
+        if self.direct_delta.len() >= DIRECT_EPOCH_ROTATE_ENTRIES {
+            self.freeze_delta();
+        }
+        if self.direct_len() > DIRECT_DURABLE_MAX_ENTRIES {
+            let _dropped = self.trim_direct_cap_inner(
+                generation,
+                now_ns,
+                DIRECT_DURABLE_GRACE_NS,
+                DIRECT_DURABLE_MAX_ENTRIES,
+            );
+        }
+        newly_marked
+    }
+
+    fn filter_direct_map_in_place(
+        mut map: HashMap<String, (u64, u64)>,
+        full: &BTreeSet<String>,
+        cutoff_generation: u64,
+        now_ns: u64,
+        grace_ns: u64,
+    ) -> (HashMap<String, (u64, u64)>, u64, u64, u64) {
+        let mut max_gen = 0u64;
+        let mut min_ts = u64::MAX;
+        let mut max_ts = 0u64;
+        map.retain(|k, &mut (g, ts)| {
+            if full.contains(k) {
+                return false;
+            }
+            if g > cutoff_generation || now_ns.saturating_sub(ts) < grace_ns {
+                max_gen = max_gen.max(g);
+                min_ts = min_ts.min(ts);
+                max_ts = max_ts.max(ts);
+                true
+            } else {
+                false
+            }
+        });
+        if map.is_empty() {
+            (map, 0, 0, 0)
+        } else {
+            (map, max_gen, min_ts, max_ts)
+        }
+    }
+
+    fn trim_direct_cap_inner(
+        &mut self,
+        protect_gen_gt: u64,
+        now_ns: u64,
+        grace_ns: u64,
+        cap: usize,
+    ) -> Vec<DirectEpoch> {
+        let mut dropped = Vec::new();
+        if self.direct_len() <= cap {
+            return dropped;
+        }
+        // 1. First drop any wholly expired frozen epochs in O(1).
+        let mut kept = Vec::with_capacity(self.direct_frozen.len());
+        for epoch in self.direct_frozen.drain(..) {
+            if epoch.max_gen <= protect_gen_gt && now_ns.saturating_sub(epoch.max_ts) >= grace_ns {
+                dropped.push(epoch);
+            } else {
+                kept.push(epoch);
+            }
+        }
+        self.direct_frozen = kept;
+        if self.direct_len() <= cap {
+            return dropped;
+        }
+        // 2. Evict oldest wholly-evictable frozen epochs (`max_gen <= protect_gen_gt`)
+        //    in O(1) when dropping the epoch fits within `excess` or under any
+        //    production cap (never sort/clone 50k–500k entries under fs.lock()).
+        while self.direct_len() > cap {
+            let excess = self.direct_len() - cap;
+            let victim = self
+                .direct_frozen
+                .iter()
+                .enumerate()
+                .filter(|(_, epoch)| epoch.max_gen <= protect_gen_gt)
+                .min_by_key(|(_, epoch)| epoch.min_ts)
+                .map(|(idx, epoch)| (idx, epoch.entries.len()));
+            let Some((idx, len)) = victim else {
+                break;
+            };
+            if len <= excess || cap >= DIRECT_WHOLE_EPOCH_EVICT_MIN_CAP {
+                dropped.push(self.direct_frozen.remove(idx));
+            } else {
+                break;
+            }
+        }
+        if self.direct_len() <= cap {
+            return dropped;
+        }
+        // Under production caps, freeze & evict an evictable `direct_delta` in O(1)
+        // and never fall through to an O(N) all-entry scan/clone under `fs.lock()`.
+        if cap >= DIRECT_WHOLE_EPOCH_EVICT_MIN_CAP {
+            if !self.direct_delta.is_empty() && self.direct_delta_max_gen <= protect_gen_gt {
+                let entries =
+                    std::mem::replace(&mut self.direct_delta, Arc::new(HashMap::new()));
+                let max_gen = std::mem::take(&mut self.direct_delta_max_gen);
+                let min_ts = std::mem::take(&mut self.direct_delta_min_ts);
+                let max_ts = std::mem::take(&mut self.direct_delta_max_ts);
+                dropped.push(DirectEpoch {
+                    entries,
+                    max_gen,
+                    min_ts,
+                    max_ts,
+                });
+            }
+            return dropped;
+        }
+        // 3. Exact oldest-first per-entry eviction for tiny unit-test caps
+        //    (`cap < DIRECT_WHOLE_EPOCH_EVICT_MIN_CAP`), strictly preserving
+        //    `g > protect_gen_gt`.
+        let excess = self.direct_len() - cap;
+        let mut evictable: Vec<(u64, Option<usize>, String)> = Vec::new();
+        for (idx, epoch) in self.direct_frozen.iter().enumerate() {
+            for (k, &(g, ts)) in epoch.entries.iter() {
+                if g <= protect_gen_gt {
+                    evictable.push((ts, Some(idx), k.clone()));
+                }
+            }
+        }
+        for (k, &(g, ts)) in self.direct_delta.iter() {
+            if g <= protect_gen_gt {
+                evictable.push((ts, None, k.clone()));
+            }
+        }
+        if evictable.is_empty() {
+            return dropped;
+        }
+        if evictable.len() > excess {
+            evictable.select_nth_unstable_by_key(excess, |&(ts, _, _)| ts);
+            evictable.truncate(excess);
+        }
+        let mut delta_remove: Vec<String> = Vec::new();
+        let mut frozen_remove: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+        for (_, slot, key) in evictable {
+            match slot {
+                Some(idx) => frozen_remove.entry(idx).or_default().push(key),
+                None => delta_remove.push(key),
+            }
+        }
+        if !delta_remove.is_empty() {
+            let delta = Arc::make_mut(&mut self.direct_delta);
+            for key in delta_remove {
+                delta.remove(&key);
+            }
+            let (max_gen, min_ts, max_ts) = map_bounds(delta);
+            self.direct_delta_max_gen = max_gen;
+            self.direct_delta_min_ts = min_ts;
+            self.direct_delta_max_ts = max_ts;
+        }
+        if !frozen_remove.is_empty() {
+            let mut next_frozen = Vec::with_capacity(self.direct_frozen.len());
+            for (idx, epoch) in self.direct_frozen.drain(..).enumerate() {
+                let Some(keys) = frozen_remove.remove(&idx) else {
+                    next_frozen.push(epoch);
+                    continue;
+                };
+                match Arc::try_unwrap(epoch.entries) {
+                    Ok(mut map) => {
+                        for key in keys {
+                            map.remove(&key);
+                        }
+                        if let Some(updated) = DirectEpoch::from_map(map) {
+                            next_frozen.push(updated);
+                        }
+                    }
+                    Err(shared) => {
+                        let remove_set: HashMap<&str, ()> =
+                            keys.iter().map(|k| (k.as_str(), ())).collect();
+                        let mut map = HashMap::with_capacity(shared.len().saturating_sub(keys.len()));
+                        for (k, &v) in shared.iter() {
+                            if !remove_set.contains_key(k.as_str()) {
+                                map.insert(k.clone(), v);
+                            }
+                        }
+                        dropped.push(DirectEpoch {
+                            entries: shared,
+                            max_gen: epoch.max_gen,
+                            min_ts: epoch.min_ts,
+                            max_ts: epoch.max_ts,
+                        });
+                        if let Some(updated) = DirectEpoch::from_map(map) {
+                            next_frozen.push(updated);
+                        }
+                    }
+                }
+            }
+            self.direct_frozen = next_frozen;
+        }
+        dropped
+    }
+
+    fn coalesce_frozen_epochs(&mut self) {
+        let mut merges = 0usize;
+        while self.direct_frozen.len() > DIRECT_MAX_FROZEN_EPOCHS && merges < 2 {
+            let best = (0..self.direct_frozen.len() - 1)
+                .filter(|&i| {
+                    Arc::strong_count(&self.direct_frozen[i].entries) == 1
+                        && Arc::strong_count(&self.direct_frozen[i + 1].entries) == 1
+                })
+                .map(|i| {
+                    let smaller = self.direct_frozen[i]
+                        .entries
+                        .len()
+                        .min(self.direct_frozen[i + 1].entries.len());
+                    (smaller, i)
+                })
+                .filter(|&(smaller, _)| smaller <= DIRECT_COALESCE_MAX_SMALLER)
+                .min_by_key(|&(smaller, _)| smaller);
+            let Some((_, idx)) = best else {
+                break;
+            };
+            let right = self.direct_frozen.remove(idx + 1);
+            let left = &mut self.direct_frozen[idx];
+            let merged_max_gen = left.max_gen.max(right.max_gen);
+            let merged_min_ts = left.min_ts.min(right.min_ts);
+            let merged_max_ts = left.max_ts.max(right.max_ts);
+            let left_map = Arc::try_unwrap(std::mem::replace(
+                &mut left.entries,
+                Arc::new(HashMap::new()),
+            ))
+            .expect("strong_count == 1 checked above");
+            let right_map =
+                Arc::try_unwrap(right.entries).expect("strong_count == 1 checked above");
+            let (mut big, small) = if left_map.len() >= right_map.len() {
+                (left_map, right_map)
+            } else {
+                (right_map, left_map)
+            };
+            for (k, (g, ts)) in small {
+                big.entry(k)
+                    .and_modify(|(eg, ets)| {
+                        *eg = (*eg).max(g);
+                        *ets = (*ets).max(ts);
+                    })
+                    .or_insert((g, ts));
+            }
+            left.entries = Arc::new(big);
+            left.max_gen = merged_max_gen;
+            left.min_ts = merged_min_ts;
+            left.max_ts = merged_max_ts;
+            merges += 1;
+        }
+    }
+
+    /// Replace the durable full-checkpoint base while retaining any direct-BOS
+    /// commits whose generation is strictly newer than `checkpoint_generation`
+    /// OR whose registration timestamp is still within the bounded 180 s grace
+    /// window (capped at `DIRECT_DURABLE_MAX_ENTRIES` = 500,000 entries).
+    ///
+    /// Runs in O(#epochs) under `fs.lock()` in steady state: wholly expired
+    /// epochs are moved into the returned `Self` for off-lock drop, and epochs
+    /// strictly inside the grace window keep their immutable `Arc` untouched.
+    pub(crate) fn replace_full(
+        &mut self,
+        full: Arc<BTreeSet<String>>,
+        checkpoint_generation: u64,
+    ) -> Self {
+        self.replace_full_at(full, checkpoint_generation, crate::now_ns())
+    }
+
+    pub(crate) fn replace_full_at(
+        &mut self,
+        full: Arc<BTreeSet<String>>,
+        checkpoint_generation: u64,
+        now_ns: u64,
+    ) -> Self {
+        self.replace_full_with_bounds(
+            full,
+            checkpoint_generation,
+            now_ns,
+            DIRECT_DURABLE_GRACE_NS,
+            DIRECT_DURABLE_MAX_ENTRIES,
+        )
+    }
+
+    pub(crate) fn replace_full_with_bounds(
+        &mut self,
+        full: Arc<BTreeSet<String>>,
+        checkpoint_generation: u64,
+        now_ns: u64,
+        grace_ns: u64,
+        max_entries: usize,
+    ) -> Self {
+        let mut dropped_frozen = Vec::new();
+        let mut kept_frozen = Vec::with_capacity(self.direct_frozen.len());
+        let production_cap = max_entries >= DIRECT_WHOLE_EPOCH_EVICT_MIN_CAP;
+        for epoch in self.direct_frozen.drain(..) {
+            if epoch.max_gen <= checkpoint_generation
+                && now_ns.saturating_sub(epoch.max_ts) >= grace_ns
+            {
+                dropped_frozen.push(epoch);
+            } else if now_ns.saturating_sub(epoch.min_ts) < grace_ns
+                || Arc::strong_count(&epoch.entries) > 1
+                || (production_cap && epoch.entries.len() > DIRECT_FILTER_INLINE_MAX)
+            {
+                // Keep untouched in O(1): never clone a shared `Arc` or scan
+                // large frozen epochs against `full` while holding `fs.lock()`.
+                kept_frozen.push(epoch);
+            } else {
+                match Arc::try_unwrap(epoch.entries) {
+                    Ok(map) => {
+                        let (filtered, max_gen, min_ts, max_ts) = Self::filter_direct_map_in_place(
+                            map,
+                            &full,
+                            checkpoint_generation,
+                            now_ns,
+                            grace_ns,
+                        );
+                        if !filtered.is_empty() {
+                            kept_frozen.push(DirectEpoch {
+                                entries: Arc::new(filtered),
+                                max_gen,
+                                min_ts,
+                                max_ts,
+                            });
+                        }
+                    }
+                    Err(shared) => {
+                        kept_frozen.push(DirectEpoch {
+                            entries: shared,
+                            max_gen: epoch.max_gen,
+                            min_ts: epoch.min_ts,
+                            max_ts: epoch.max_ts,
+                        });
+                    }
+                }
+            }
+        }
+        self.direct_frozen = kept_frozen;
+
+        let mut dropped_delta = Arc::new(HashMap::new());
+        let mut dropped_delta_max_gen = 0u64;
+        let mut dropped_delta_min_ts = 0u64;
+        let mut dropped_delta_max_ts = 0u64;
+        if !self.direct_delta.is_empty()
+            && now_ns.saturating_sub(self.direct_delta_min_ts) >= grace_ns
+        {
+            if self.direct_delta_max_gen <= checkpoint_generation
+                && now_ns.saturating_sub(self.direct_delta_max_ts) >= grace_ns
+            {
+                dropped_delta = std::mem::replace(&mut self.direct_delta, Arc::new(HashMap::new()));
+                dropped_delta_max_gen = std::mem::take(&mut self.direct_delta_max_gen);
+                dropped_delta_min_ts = std::mem::take(&mut self.direct_delta_min_ts);
+                dropped_delta_max_ts = std::mem::take(&mut self.direct_delta_max_ts);
+            } else if Arc::strong_count(&self.direct_delta) > 1
+                || (production_cap && self.direct_delta.len() > DIRECT_FILTER_INLINE_MAX)
+            {
+                // Freeze into an immutable epoch in O(1) rather than cloning
+                // or scanning under `fs.lock()`.
+                self.freeze_delta();
+            } else {
+                let old_delta = std::mem::replace(&mut self.direct_delta, Arc::new(HashMap::new()));
+                match Arc::try_unwrap(old_delta) {
+                    Ok(map) => {
+                        let (filtered, max_gen, min_ts, max_ts) = Self::filter_direct_map_in_place(
+                            map,
+                            &full,
+                            checkpoint_generation,
+                            now_ns,
+                            grace_ns,
+                        );
+                        if filtered.is_empty() {
+                            self.direct_delta = Arc::new(HashMap::new());
+                            self.direct_delta_max_gen = 0;
+                            self.direct_delta_min_ts = 0;
+                            self.direct_delta_max_ts = 0;
+                        } else {
+                            self.direct_delta = Arc::new(filtered);
+                            self.direct_delta_max_gen = max_gen;
+                            self.direct_delta_min_ts = min_ts;
+                            self.direct_delta_max_ts = max_ts;
+                        }
+                    }
+                    Err(shared) => {
+                        let max_gen = std::mem::take(&mut self.direct_delta_max_gen);
+                        let min_ts = std::mem::take(&mut self.direct_delta_min_ts);
+                        let max_ts = std::mem::take(&mut self.direct_delta_max_ts);
+                        self.direct_frozen.push(DirectEpoch {
+                            entries: shared,
+                            max_gen,
+                            min_ts,
+                            max_ts,
+                        });
+                    }
+                }
+            }
+        }
+
+        if self.direct_len() > max_entries {
+            dropped_frozen.extend(self.trim_direct_cap_inner(
+                checkpoint_generation,
+                now_ns,
+                grace_ns,
+                max_entries,
+            ));
+        }
+
+        self.coalesce_frozen_epochs();
+
+        let old_full = std::mem::replace(&mut self.full, full);
+        let old_recent = std::mem::take(&mut self.recent);
+        Self {
+            full: old_full,
+            recent: old_recent,
+            direct_frozen: dropped_frozen,
+            direct_delta: dropped_delta,
+            direct_delta_max_gen: dropped_delta_max_gen,
+            direct_delta_min_ts: dropped_delta_min_ts,
+            direct_delta_max_ts: dropped_delta_max_ts,
+        }
+    }
+
+    pub(crate) fn prune_expired_direct(
+        &mut self,
+        durable_generation: u64,
+        now_ns: u64,
+    ) -> Vec<Arc<HashMap<String, (u64, u64)>>> {
+        let mut dropped = Vec::new();
+        if self.direct_frozen.is_empty() && self.direct_delta.is_empty() {
+            return dropped;
+        }
+        let mut kept_frozen = Vec::with_capacity(self.direct_frozen.len());
+        for epoch in self.direct_frozen.drain(..) {
+            if epoch.max_gen <= durable_generation
+                && now_ns.saturating_sub(epoch.max_ts) >= DIRECT_DURABLE_GRACE_NS
+            {
+                dropped.push(epoch.entries);
+            } else if now_ns.saturating_sub(epoch.min_ts) < DIRECT_DURABLE_GRACE_NS
+                || Arc::strong_count(&epoch.entries) > 1
+                || epoch.entries.len() > DIRECT_FILTER_INLINE_MAX
+            {
+                kept_frozen.push(epoch);
+            } else {
+                match Arc::try_unwrap(epoch.entries) {
+                    Ok(map) => {
+                        let (filtered, max_gen, min_ts, max_ts) = Self::filter_direct_map_in_place(
+                            map,
+                            &self.full,
+                            durable_generation,
+                            now_ns,
+                            DIRECT_DURABLE_GRACE_NS,
+                        );
+                        if !filtered.is_empty() {
+                            kept_frozen.push(DirectEpoch {
+                                entries: Arc::new(filtered),
+                                max_gen,
+                                min_ts,
+                                max_ts,
+                            });
+                        }
+                    }
+                    Err(shared) => {
+                        kept_frozen.push(DirectEpoch {
+                            entries: shared,
+                            max_gen: epoch.max_gen,
+                            min_ts: epoch.min_ts,
+                            max_ts: epoch.max_ts,
+                        });
+                    }
+                }
+            }
+        }
+        self.direct_frozen = kept_frozen;
+
+        if !self.direct_delta.is_empty()
+            && now_ns.saturating_sub(self.direct_delta_min_ts) >= DIRECT_DURABLE_GRACE_NS
+        {
+            if self.direct_delta_max_gen <= durable_generation
+                && now_ns.saturating_sub(self.direct_delta_max_ts) >= DIRECT_DURABLE_GRACE_NS
+            {
+                let old = std::mem::replace(&mut self.direct_delta, Arc::new(HashMap::new()));
+                self.direct_delta_max_gen = 0;
+                self.direct_delta_min_ts = 0;
+                self.direct_delta_max_ts = 0;
+                dropped.push(old);
+            } else if Arc::strong_count(&self.direct_delta) > 1
+                || self.direct_delta.len() > DIRECT_FILTER_INLINE_MAX
+            {
+                self.freeze_delta();
+            } else {
+                let old_delta = std::mem::replace(&mut self.direct_delta, Arc::new(HashMap::new()));
+                match Arc::try_unwrap(old_delta) {
+                    Ok(map) => {
+                        let (filtered, max_gen, min_ts, max_ts) = Self::filter_direct_map_in_place(
+                            map,
+                            &self.full,
+                            durable_generation,
+                            now_ns,
+                            DIRECT_DURABLE_GRACE_NS,
+                        );
+                        if filtered.is_empty() {
+                            self.direct_delta = Arc::new(HashMap::new());
+                            self.direct_delta_max_gen = 0;
+                            self.direct_delta_min_ts = 0;
+                            self.direct_delta_max_ts = 0;
+                        } else {
+                            self.direct_delta = Arc::new(filtered);
+                            self.direct_delta_max_gen = max_gen;
+                            self.direct_delta_min_ts = min_ts;
+                            self.direct_delta_max_ts = max_ts;
+                        }
+                    }
+                    Err(shared) => {
+                        let max_gen = std::mem::take(&mut self.direct_delta_max_gen);
+                        let min_ts = std::mem::take(&mut self.direct_delta_min_ts);
+                        let max_ts = std::mem::take(&mut self.direct_delta_max_ts);
+                        self.direct_frozen.push(DirectEpoch {
+                            entries: shared,
+                            max_gen,
+                            min_ts,
+                            max_ts,
+                        });
+                    }
+                }
+            }
+        }
+        dropped
     }
 
     pub(crate) fn extend_into(&self, out: &mut BTreeSet<String>) {
         out.extend(self.full.iter().cloned());
+        out.extend(self.direct_delta.keys().cloned());
+        for epoch in &self.direct_frozen {
+            out.extend(epoch.entries.keys().cloned());
+        }
         for recent in &self.recent {
             out.extend(recent.iter().cloned());
         }
@@ -91,10 +833,11 @@ impl DurableChunks {
         live: &'a BTreeSet<String>,
     ) -> impl Iterator<Item = &'a String> + Clone {
         live.difference(&self.full).filter(move |id| {
-            !self
-                .recent
-                .iter()
-                .any(|chunks| chunks.contains(id.as_str()))
+            !self.contains_direct(id.as_str())
+                && !self
+                    .recent
+                    .iter()
+                    .any(|chunks| chunks.contains(id.as_str()))
         })
     }
 }
@@ -142,8 +885,8 @@ pub trait Backend: Send + Sync {
     fn get(&self, key: &str, max: usize) -> Result<Vec<u8>>;
     fn get_range(&self, key: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
         let end = range_end(offset, len)?;
-        let bytes = self.get(key, CHUNK)?;
-        if bytes.len() > CHUNK || end > bytes.len() as u64 {
+        let bytes = self.get(key, DIRECT_MAX_PACK_BYTES)?;
+        if bytes.len() > DIRECT_MAX_PACK_BYTES || end > bytes.len() as u64 {
             return Err(Error::new(libc::EIO, "pack range outside object"));
         }
         Ok(bytes[offset as usize..end as usize].to_vec())
@@ -309,7 +1052,7 @@ fn parse_iso8601_ns(s: &str) -> u64 {
 fn range_end(offset: u64, len: usize) -> Result<u64> {
     offset
         .checked_add(len as u64)
-        .filter(|end| len != 0 && *end <= CHUNK as u64)
+        .filter(|end| len != 0 && *end <= DIRECT_MAX_PACK_BYTES as u64)
         .ok_or_else(|| Error::new(libc::EINVAL, "invalid pack range"))
 }
 /// Codes minted when the object store transport could not be reached
@@ -345,6 +1088,9 @@ impl Error {
 fn validate_pack_location(id: &str, location: &PackedLocation) -> Result<()> {
     Chunks::key(id)?;
     Chunks::key(&location.pack)?;
+    if location.len == 0 || location.len as usize > CHUNK {
+        return Err(Error::new(libc::EINVAL, "invalid pack member length"));
+    }
     range_end(location.offset as u64, location.len as usize)?;
     Ok(())
 }
@@ -626,7 +1372,7 @@ impl Backend for FileBackend {
         let end = range_end(offset, len)?;
         let mut file = fs::File::open(self.root.join(key))?;
         let size = file.metadata()?.len();
-        if size > CHUNK as u64 || end > size {
+        if size > DIRECT_MAX_PACK_BYTES as u64 || end > size {
             return Err(Error::new(libc::EIO, "pack range outside file"));
         }
         file.seek(SeekFrom::Start(offset))?;
@@ -814,12 +1560,41 @@ pub struct S3Config {
     pub access_key_env: String,
     pub secret_key_env: String,
 }
+const S3_MAX_TRANSIENT_RETRIES: usize = 3;
+const S3_RETRY_BASE_MS: u64 = 50;
+const S3_RETRY_MAX_AFTER_SECS: u64 = 2;
+const S3_DRAIN_MAX_BYTES: u64 = 64 * 1024;
+
+/// Consume a bounded error/empty HTTP body so reqwest can return the TCP
+/// socket to its keep-alive pool instead of closing and re-handshaking TLS.
+fn drain_s3_response(mut response: reqwest::blocking::Response) {
+    let mut sink = std::io::sink();
+    let _ = std::io::copy(&mut response.by_ref().take(S3_DRAIN_MAX_BYTES), &mut sink);
+}
+
+fn is_retryable_s3_status(status: u16, has_precondition: bool) -> bool {
+    status == 429 || ((500..=599).contains(&status) && !(status == 501 && has_precondition))
+}
+
+fn s3_retry_delay(attempt: usize, response: &reqwest::blocking::Response) -> Duration {
+    if let Some(secs) = response
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        return Duration::from_secs(secs.min(S3_RETRY_MAX_AFTER_SECS));
+    }
+    Duration::from_millis(S3_RETRY_BASE_MS.saturating_mul(1u64 << attempt.min(4)))
+}
+
 pub struct S3Backend {
     pub(crate) initializing_layout: bool,
     pub(crate) sharded: bool,
     exact_deletes: AtomicBool,
     put_bytes: AtomicU64,
     puts: AtomicU64,
+    max_retries: usize,
     cfg: S3Config,
     access: String,
     secret: String,
@@ -850,7 +1625,27 @@ fn encode(input: &str) -> String {
     out
 }
 impl S3Backend {
-    pub fn new(cfg: S3Config) -> Result<Self> {
+    /// Return a process-shared pooled blocking HTTP client configured for
+    /// high-throughput keep-alive BOS I/O across all S3 shard backends.
+    pub fn shared_http_client() -> Result<reqwest::blocking::Client> {
+        static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+        if let Some(client) = CLIENT.get() {
+            return Ok(client.clone());
+        }
+        let client = reqwest::blocking::Client::builder()
+            .pool_max_idle_per_host(64)
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
+            .tcp_nodelay(true)
+            .timeout(std::time::Duration::from_secs(30))
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| Error::new(libc::EIO, "S3 HTTP client initialization"))?;
+        let _ = CLIENT.set(client.clone());
+        Ok(CLIENT.get().cloned().unwrap_or(client))
+    }
+
+    fn validate_and_load_creds(cfg: &S3Config) -> Result<(String, String)> {
         if cfg.bucket.is_empty()
             || cfg.bucket.contains('/')
             || cfg.prefix.split('/').any(|x| x == "..")
@@ -861,23 +1656,51 @@ impl S3Backend {
             .map_err(|_| Error::new(libc::EACCES, "missing S3 access key environment"))?;
         let secret = std::env::var(&cfg.secret_key_env)
             .map_err(|_| Error::new(libc::EACCES, "missing S3 secret key environment"))?;
-        let http = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| Error::new(libc::EIO, "S3 HTTP client initialization"))?;
+        Ok((access, secret))
+    }
+
+    pub fn new(cfg: S3Config) -> Result<Self> {
+        let (access, secret) = Self::validate_and_load_creds(&cfg)?;
+        let http = Self::shared_http_client()?;
         Ok(Self {
             initializing_layout: false,
             sharded: false,
             exact_deletes: AtomicBool::new(false),
             put_bytes: AtomicU64::new(0),
             puts: AtomicU64::new(0),
+            max_retries: S3_MAX_TRANSIENT_RETRIES,
             cfg,
             access,
             secret,
             http,
         })
+    }
+
+    pub fn new_with_http(cfg: S3Config, http: reqwest::blocking::Client) -> Result<Self> {
+        let (access, secret) = Self::validate_and_load_creds(&cfg)?;
+        Ok(Self {
+            initializing_layout: false,
+            sharded: false,
+            exact_deletes: AtomicBool::new(false),
+            put_bytes: AtomicU64::new(0),
+            puts: AtomicU64::new(0),
+            max_retries: S3_MAX_TRANSIENT_RETRIES,
+            cfg,
+            access,
+            secret,
+            http,
+        })
+    }
+
+    /// PUT an object using an already-computed SHA-256 hex digest to avoid a
+    /// duplicate full-payload hash during SigV4 signing.
+    pub fn put_prehashed(&self, key: &str, value: Bytes, sha256_hex: &str) -> Result<()> {
+        if !is_valid_digest(sha256_hex) {
+            return Err(Error::new(libc::EINVAL, "invalid prehashed SHA-256 digest"));
+        }
+        let response = self.request("PUT", key, value, None, Some(sha256_hex))?;
+        drain_s3_response(response);
+        Ok(())
     }
     fn request(
         &self,
@@ -928,21 +1751,16 @@ impl S3Backend {
             Some(p) => format!("{}:{p}", parsed.host_str().unwrap_or("")),
             None => parsed.host_str().unwrap_or("").to_owned(),
         };
-        let now = time::OffsetDateTime::now_utc();
-        let date = now
-            .format(time::macros::format_description!("[year][month][day]"))
-            .map_err(|_| Error::new(libc::EIO, "date"))?;
-        let stamp = now
-            .format(time::macros::format_description!(
-                "[year][month][day]T[hour][minute][second]Z"
-            ))
-            .map_err(|_| Error::new(libc::EIO, "date"))?;
         let hash = payload_hash
             .map(Cow::Borrowed)
             .unwrap_or_else(|| Cow::Owned(digest(&body)));
-        let create_only = precondition.is_none() && self.initializing_layout && method == "PUT" && matches!(
-            key, crate::bos::layout::LAYOUT_KEY | crate::bos::layout::READY_KEY | "metadata/current"
-        );
+        let create_only = precondition.is_none()
+            && self.initializing_layout
+            && method == "PUT"
+            && matches!(
+                key,
+                crate::bos::layout::LAYOUT_KEY | crate::bos::layout::READY_KEY | "metadata/current"
+            );
         // Guard headers must be sorted into the SigV4 canonical header block
         // (`host` < `if-*` < `x-amz-*`) and listed in SignedHeaders.
         let guard = match precondition {
@@ -964,77 +1782,110 @@ impl S3Backend {
             ),
             None => (String::new(), "host;x-amz-content-sha256;x-amz-date"),
         };
-        let headers = format!(
-            "host:{host}\n{guard_block}x-amz-content-sha256:{hash}\nx-amz-date:{stamp}\n"
-        );
-        let canonical = format!("{method}\n{}\n\n{headers}\n{signed}\n{hash}", parsed.path());
-        let scope = format!("{date}/{}/s3/aws4_request", self.cfg.region);
-        let text = format!(
-            "AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{}",
-            digest(canonical.as_bytes())
-        );
-        let kd = hmac(format!("AWS4{}", self.secret).as_bytes(), &date);
-        let kr = hmac(&kd, &self.cfg.region);
-        let ks = hmac(&kr, "s3");
-        let k = hmac(&ks, "aws4_request");
-        let signature = hex::encode(hmac(&k, &text));
-        let auth = format!(
-            "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed}, Signature={signature}",
-            self.access
-        );
+        let range_header = match range {
+            Some((offset, len)) => {
+                let end = range_end(offset, len)?;
+                Some(format!("bytes={offset}-{}", end - 1))
+            }
+            None => None,
+        };
         let m = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|_| Error::new(libc::EINVAL, "method"))?;
         let payload_bytes = body.len() as u64;
-        let mut request = self
-            .http
-            .request(m, parsed)
-            .header("host", host)
-            .header("x-amz-date", stamp)
-            .header("x-amz-content-sha256", hash.as_ref())
-            .header("authorization", auth)
-            .body(body);
-        if let Some((name, value)) = &guard {
-            request = request.header(*name, value);
-        }
-        if let Some((offset, len)) = range {
-            let end = range_end(offset, len)?;
-            request = request.header("range", format!("bytes={offset}-{}", end - 1));
-        }
-        let response = request
-            .send()
-            .map_err(|_| Error::new(libc::EHOSTUNREACH, "S3 transport failure"))?;
-        let status = response.status().as_u16();
-        if precondition.is_some() {
-            match status {
-                // Precondition failed: the object is unchanged.
-                409 | 412 => {
-                    return Err(Error::new(libc::EEXIST, "S3 conditional write conflict"))
-                }
-                // Some S3-compatible backends reject the conditional headers
-                // themselves. That is a capability answer, not a transport
-                // fault: the caller falls back to the epoch protocol.
-                400 | 405 | 501 => {
-                    return Err(Error::new(libc::ENOTSUP, "S3 conditional write unsupported"))
-                }
-                _ => {}
+        for attempt in 0..=self.max_retries {
+            let now = time::OffsetDateTime::now_utc();
+            let date = now
+                .format(time::macros::format_description!("[year][month][day]"))
+                .map_err(|_| Error::new(libc::EIO, "date"))?;
+            let stamp = now
+                .format(time::macros::format_description!(
+                    "[year][month][day]T[hour][minute][second]Z"
+                ))
+                .map_err(|_| Error::new(libc::EIO, "date"))?;
+            let headers = format!(
+                "host:{host}\n{guard_block}x-amz-content-sha256:{hash}\nx-amz-date:{stamp}\n"
+            );
+            let canonical = format!("{method}\n{}\n\n{headers}\n{signed}\n{hash}", parsed.path());
+            let scope = format!("{date}/{}/s3/aws4_request", self.cfg.region);
+            let text = format!(
+                "AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{}",
+                digest(canonical.as_bytes())
+            );
+            let kd = hmac(format!("AWS4{}", self.secret).as_bytes(), &date);
+            let kr = hmac(&kd, &self.cfg.region);
+            let ks = hmac(&kr, "s3");
+            let k = hmac(&ks, "aws4_request");
+            let signature = hex::encode(hmac(&k, &text));
+            let auth = format!(
+                "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed}, Signature={signature}",
+                self.access
+            );
+            let mut request = self
+                .http
+                .request(m.clone(), parsed.clone())
+                .header("host", &host)
+                .header("x-amz-date", &stamp)
+                .header("x-amz-content-sha256", hash.as_ref())
+                .header("authorization", auth)
+                .body(body.clone());
+            if let Some((name, value)) = &guard {
+                request = request.header(*name, value);
             }
-        } else if status == 412 {
-            return Err(Error::new(libc::EEXIST, "S3 conditional write conflict"));
+            if let Some(ref range_hdr) = range_header {
+                request = request.header("range", range_hdr);
+            }
+            let response = request
+                .send()
+                .map_err(|_| Error::new(libc::EHOSTUNREACH, "S3 transport failure"))?;
+            let status = response.status().as_u16();
+            if precondition.is_some() {
+                match status {
+                    // Precondition failed: the object is unchanged.
+                    409 | 412 => {
+                        drain_s3_response(response);
+                        return Err(Error::new(libc::EEXIST, "S3 conditional write conflict"));
+                    }
+                    // Some S3-compatible backends reject the conditional headers
+                    // themselves. That is a capability answer, not a transport
+                    // fault: the caller falls back to the epoch protocol.
+                    400 | 405 | 501 => {
+                        drain_s3_response(response);
+                        return Err(Error::new(
+                            libc::ENOTSUP,
+                            "S3 conditional write unsupported",
+                        ));
+                    }
+                    _ => {}
+                }
+            } else if status == 412 {
+                drain_s3_response(response);
+                return Err(Error::new(libc::EEXIST, "S3 conditional write conflict"));
+            }
+            if status == 404 {
+                drain_s3_response(response);
+                return Err(Error::new(libc::ENOENT, "S3 object missing"));
+            }
+            if !response.status().is_success() {
+                let retryable = is_retryable_s3_status(status, precondition.is_some());
+                let delay = if retryable && attempt < self.max_retries {
+                    Some(s3_retry_delay(attempt, &response))
+                } else {
+                    None
+                };
+                drain_s3_response(response);
+                if let Some(wait) = delay {
+                    thread::sleep(wait);
+                    continue;
+                }
+                return Err(Error::new(libc::EIO, format!("S3 returned {status}")));
+            }
+            if method == "PUT" {
+                self.put_bytes.fetch_add(payload_bytes, Ordering::Relaxed);
+                self.puts.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(response);
         }
-        if status == 404 {
-            return Err(Error::new(libc::ENOENT, "S3 object missing"));
-        }
-        if !response.status().is_success() {
-            return Err(Error::new(
-                libc::EIO,
-                format!("S3 returned {}", response.status().as_u16()),
-            ));
-        }
-        if method == "PUT" {
-            self.put_bytes.fetch_add(payload_bytes, Ordering::Relaxed);
-            self.puts.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(response)
+        Err(Error::new(libc::EIO, "S3 retry loop exhausted"))
     }
 }
 
@@ -1145,65 +1996,84 @@ impl S3Backend {
             Some(p) => format!("{}:{p}", parsed.host_str().unwrap_or("")),
             None => parsed.host_str().unwrap_or("").to_owned(),
         };
-        let now = time::OffsetDateTime::now_utc();
-        let date = now
-            .format(time::macros::format_description!("[year][month][day]"))
-            .map_err(|_| Error::new(libc::EIO, "date"))?;
-        let stamp = now
-            .format(time::macros::format_description!(
-                "[year][month][day]T[hour][minute][second]Z"
-            ))
-            .map_err(|_| Error::new(libc::EIO, "date"))?;
         let hash = digest(&body);
-        let mut headers = format!("host:{host}\nx-amz-content-sha256:{hash}\nx-amz-date:{stamp}\n");
-        let mut signed = "host;x-amz-content-sha256;x-amz-date";
-        let content_md5 = (method == "POST").then(|| base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(&body)));
-        if let Some(checksum) = &content_md5 {
-            headers.insert_str(0, &format!("content-md5:{checksum}\n"));
-            signed = "content-md5;host;x-amz-content-sha256;x-amz-date";
-        }
-        let canonical = format!("{method}\n{uri}\n{cq}\n{headers}\n{signed}\n{hash}");
-        let scope = format!("{date}/{}/s3/aws4_request", self.cfg.region);
-        let text = format!(
-            "AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{}",
-            digest(canonical.as_bytes())
-        );
-        let kd = hmac(format!("AWS4{}", self.secret).as_bytes(), &date);
-        let kr = hmac(&kd, &self.cfg.region);
-        let ks = hmac(&kr, "s3");
-        let k = hmac(&ks, "aws4_request");
-        let signature = hex::encode(hmac(&k, &text));
-        let auth = format!(
-            "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed}, Signature={signature}",
-            self.access
-        );
+        let content_md5 = (method == "POST")
+            .then(|| base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(&body)));
         let m = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|_| Error::new(libc::EINVAL, "method"))?;
-        let mut request = self
-            .http
-            .request(m, parsed)
-            .header("host", host)
-            .header("x-amz-date", stamp)
-            .header("x-amz-content-sha256", hash)
-            .header("authorization", auth)
-            .body(body);
-        if let Some(checksum) = content_md5 { request = request.header("content-md5", checksum); }
-        let response = request
-            .send()
-            .map_err(|_| Error::new(libc::EHOSTUNREACH, "S3 transport failure"))?;
-        if !response.status().is_success() {
-            return Err(Error::new(
-                if response.status().as_u16() == 403 { libc::EACCES } else { libc::EIO },
-                format!("S3 returned {}", response.status().as_u16()),
-            ));
+        for attempt in 0..=self.max_retries {
+            let now = time::OffsetDateTime::now_utc();
+            let date = now
+                .format(time::macros::format_description!("[year][month][day]"))
+                .map_err(|_| Error::new(libc::EIO, "date"))?;
+            let stamp = now
+                .format(time::macros::format_description!(
+                    "[year][month][day]T[hour][minute][second]Z"
+                ))
+                .map_err(|_| Error::new(libc::EIO, "date"))?;
+            let mut headers = format!("host:{host}\nx-amz-content-sha256:{hash}\nx-amz-date:{stamp}\n");
+            let mut signed = "host;x-amz-content-sha256;x-amz-date";
+            if let Some(checksum) = &content_md5 {
+                headers.insert_str(0, &format!("content-md5:{checksum}\n"));
+                signed = "content-md5;host;x-amz-content-sha256;x-amz-date";
+            }
+            let canonical = format!("{method}\n{uri}\n{cq}\n{headers}\n{signed}\n{hash}");
+            let scope = format!("{date}/{}/s3/aws4_request", self.cfg.region);
+            let text = format!(
+                "AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{}",
+                digest(canonical.as_bytes())
+            );
+            let kd = hmac(format!("AWS4{}", self.secret).as_bytes(), &date);
+            let kr = hmac(&kd, &self.cfg.region);
+            let ks = hmac(&kr, "s3");
+            let k = hmac(&ks, "aws4_request");
+            let signature = hex::encode(hmac(&k, &text));
+            let auth = format!(
+                "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed}, Signature={signature}",
+                self.access
+            );
+            let mut request = self
+                .http
+                .request(m.clone(), parsed.clone())
+                .header("host", &host)
+                .header("x-amz-date", &stamp)
+                .header("x-amz-content-sha256", &hash)
+                .header("authorization", auth)
+                .body(body.clone());
+            if let Some(checksum) = &content_md5 {
+                request = request.header("content-md5", checksum);
+            }
+            let response = request
+                .send()
+                .map_err(|_| Error::new(libc::EHOSTUNREACH, "S3 transport failure"))?;
+            let status = response.status().as_u16();
+            if !response.status().is_success() {
+                let retryable = is_retryable_s3_status(status, false);
+                let delay = if retryable && attempt < self.max_retries {
+                    Some(s3_retry_delay(attempt, &response))
+                } else {
+                    None
+                };
+                drain_s3_response(response);
+                if let Some(wait) = delay {
+                    thread::sleep(wait);
+                    continue;
+                }
+                return Err(Error::new(
+                    if status == 403 { libc::EACCES } else { libc::EIO },
+                    format!("S3 returned {status}"),
+                ));
+            }
+            let bytes = read_bounded(response, 4 << 20, None)?;
+            return String::from_utf8(bytes)
+                .map_err(|_| Error::new(libc::EIO, "non-utf8 S3 response"));
         }
-        let bytes = read_bounded(response, 4 << 20, None)?;
-        String::from_utf8(bytes).map_err(|_| Error::new(libc::EIO, "non-utf8 S3 response"))
+        Err(Error::new(libc::EIO, "S3 bucket retry loop exhausted"))
     }
     fn delete_exact(&self, keys: &[String]) -> Result<()> {
         for key in keys {
             match self.request("DELETE", key, Bytes::new(), None, None) {
-                Ok(_) => {}
+                Ok(resp) => drain_s3_response(resp),
                 Err(e) if e.code == libc::ENOENT => {}
                 Err(e) => return Err(e),
             }
@@ -1292,6 +2162,7 @@ impl Backend for S3Backend {
             .get("etag")
             .and_then(|value| value.to_str().ok())
             .map(ObjectVersion::new);
+        drain_s3_response(response);
         Ok(ConditionalPut::Stored(version))
     }
     fn get_range(&self, key: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
@@ -1307,9 +2178,10 @@ impl Backend for S3Backend {
             .strip_prefix(&prefix)
             .and_then(|n| n.parse::<u64>().ok());
         if response.status().as_u16() != 206
-            || total.is_none_or(|total| total < end || total > CHUNK as u64)
+            || total.is_none_or(|total| total < end || total > DIRECT_MAX_PACK_BYTES as u64)
             || response.content_length() != Some(len as u64)
         {
+            drain_s3_response(response);
             return Err(Error::new(libc::EIO, "invalid pack range response"));
         }
         let bytes = read_bounded(response, len, Some(len as u64))?;
@@ -1321,37 +2193,42 @@ impl Backend for S3Backend {
     fn get_prefix(&self, key: &str, len: usize) -> Result<Vec<u8>> {
         let response = self.request("GET", key, Bytes::new(), Some((0, len)), None)?;
         if response.status().as_u16() != 206 {
+            drain_s3_response(response);
             return Err(Error::new(libc::EIO, "invalid prefix range response"));
         }
         Ok(read_bounded(response, len, None)?)
     }
     fn put(&self, key: &str, value: &[u8]) -> Result<()> {
-        self.request("PUT", key, Bytes::copy_from_slice(value), None, None)?;
+        let response = self.request("PUT", key, Bytes::copy_from_slice(value), None, None)?;
+        drain_s3_response(response);
         Ok(())
     }
     fn put_owned(&self, key: &str, value: Vec<u8>) -> Result<()> {
-        self.request("PUT", key, Bytes::from(value), None, None)?;
+        let response = self.request("PUT", key, Bytes::from(value), None, None)?;
+        drain_s3_response(response);
         Ok(())
     }
     fn put_content_addressed(&self, prefix: &str, value: Vec<u8>) -> Result<String> {
         let hash = digest(&value);
-        self.request(
+        let response = self.request(
             "PUT",
             &format!("{prefix}/{hash}"),
             Bytes::from(value),
             None,
             Some(&hash),
         )?;
+        drain_s3_response(response);
         Ok(hash)
     }
     fn put_shared(&self, key: &str, value: Arc<Vec<u8>>) -> Result<()> {
-        self.request(
+        let response = self.request(
             "PUT",
             key,
             Bytes::from_owner(SharedUpload(value)),
             None,
             None,
         )?;
+        drain_s3_response(response);
         Ok(())
     }
     fn append_metrics(&self, out: &mut String) {
@@ -1458,6 +2335,11 @@ struct Cached {
     _reservation: Reservation,
     tick: u64,
     volatile: bool,
+    /// True only while a verified copy of this digest is known to exist in the
+    /// local disk cache (`self.root.join(id)`). Clean RAM-only entries
+    /// (loaded from BOS or marked durable after a volatile upload) have
+    /// `on_disk == false` and must not bypass disk staging when non-durable.
+    on_disk: bool,
     preupload: Option<Arc<Mutex<bool>>>,
 }
 impl Cached {
@@ -1514,7 +2396,14 @@ impl Cache {
         Some(entry)
     }
 
-    fn insert(&mut self, id: &str, bytes: Arc<Vec<u8>>, reservation: Reservation, volatile: bool) {
+    fn insert(
+        &mut self,
+        id: &str,
+        bytes: Arc<Vec<u8>>,
+        reservation: Reservation,
+        volatile: bool,
+        on_disk: bool,
+    ) {
         let tick = self.next_tick();
         let key = Arc::<str>::from(id);
         if volatile {
@@ -1529,10 +2418,36 @@ impl Cache {
                 _reservation: reservation,
                 tick,
                 volatile,
+                on_disk,
                 preupload: None,
             },
         );
         debug_assert!(previous.is_none(), "cache insertion requires a miss");
+    }
+
+    /// Re-pin a clean RAM-only entry back to volatile when a non-durable write
+    /// matches its digest and it fits within `volatile_cap`. Prevents clean
+    /// eviction from losing the only copy of an uncheckpointed chunk.
+    fn try_promote_volatile(&mut self, id: &str, volatile_cap: u64) -> bool {
+        let Some(entry) = self.items.get_mut(id) else {
+            return false;
+        };
+        if entry.volatile {
+            return true;
+        }
+        let charge = entry.bytes.capacity() as u64;
+        if self
+            .volatile_bytes
+            .checked_add(charge)
+            .is_none_or(|total| total > volatile_cap)
+        {
+            return false;
+        }
+        self.clean_by_age.remove(&entry.tick);
+        self.volatile_bytes += charge;
+        entry.volatile = true;
+        entry.preupload = None;
+        true
     }
 
     fn remove(&mut self, id: &str) {
@@ -1966,6 +2881,37 @@ impl DataGcDeleteGuard<'_> {
     pub fn keys(&self) -> &[String] {
         &self.keys
     }
+
+    /// Filter the pre-registered candidate delete keys against the final live
+    /// + lease recheck (S-P0-1): any key where `keep(key)` is false is
+    /// immediately removed from `inflight_deletes` (waking any waiting
+    /// `upload_lease` / `begin_data_put`), while surviving dead keys have
+    /// their local `pack_index` and RAM `cache` entries invalidated before
+    /// backend deletion runs.
+    pub fn retain_and_invalidate(&mut self, keep: impl Fn(&str) -> bool) -> Result<()> {
+        let mut kept = Vec::with_capacity(self.keys.len());
+        let mut released = Vec::new();
+        for key in self.keys.drain(..) {
+            if keep(&key) {
+                kept.push(key);
+            } else {
+                released.push(key);
+            }
+        }
+        self.keys = kept;
+        if !released.is_empty() {
+            let mut sync = self
+                .chunks
+                .data_gc_sync
+                .lock()
+                .map_err(|_| Error::new(libc::EIO, "data-gc sync poisoned"))?;
+            for key in &released {
+                sync.inflight_deletes.remove(key);
+            }
+            self.chunks.data_gc_done.notify_all();
+        }
+        self.chunks.invalidate_deleted_keys(&self.keys)
+    }
 }
 
 impl Drop for DataGcDeleteGuard<'_> {
@@ -1982,6 +2928,12 @@ impl Drop for DataGcDeleteGuard<'_> {
     }
 }
 
+#[derive(Clone)]
+struct PackIndexEntry {
+    location: PackedLocation,
+    seq: u64,
+}
+
 pub struct Chunks {
     root: PathBuf,
     backend: Arc<dyn Backend>,
@@ -1989,12 +2941,14 @@ pub struct Chunks {
     data_gc_sync: Mutex<DataGcSync>,
     data_gc_done: Condvar,
     volatile_extent_preupload: AtomicBool,
+    metadata_only: AtomicBool,
     /// Read-time chunk verification policy. `true` keeps the historical
     /// full-chunk SHA-256 check on every local-disk read; `false` (performance
     /// profile) trusts already-materialized local objects. Remote (BOS) reads
     /// are always verified when materialized, independent of this flag.
     verify_reads: AtomicBool,
-    pack_index: Mutex<BTreeMap<String, PackedLocation>>,
+    pack_index: Mutex<BTreeMap<String, PackIndexEntry>>,
+    pack_seq: AtomicU64,
     pack_slots_reserved: AtomicUsize,
     pack_read_pool: Mutex<Option<Arc<PackReadPool>>>,
     peer_page_flights: PeerPageFlights,
@@ -2177,8 +3131,10 @@ impl Chunks {
             data_gc_sync: Mutex::new(DataGcSync::default()),
             data_gc_done: Condvar::new(),
             volatile_extent_preupload: AtomicBool::new(false),
+            metadata_only: AtomicBool::new(false),
             verify_reads: AtomicBool::new(true),
             pack_index: Mutex::new(BTreeMap::new()),
+            pack_seq: AtomicU64::new(0),
             pack_slots_reserved: AtomicUsize::new(0),
             pack_read_pool: Mutex::new(None),
             peer_page_flights: Mutex::new(Vec::with_capacity(MAX_PEER_PAGE_FLIGHTS)),
@@ -2218,6 +3174,31 @@ impl Chunks {
         self.verify_reads.store(verify, Ordering::Relaxed);
     }
 
+    pub fn set_metadata_only(&self, metadata_only: bool) {
+        self.metadata_only.store(metadata_only, Ordering::Relaxed);
+    }
+
+    pub fn is_metadata_only(&self) -> bool {
+        self.metadata_only.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` when any local disk chunk file, in-flight disk staging
+    /// write, or volatile/cached RAM chunk entry exists. Returns `false`
+    /// immediately (zero syscalls) in pure `metadata_only` Direct-BOS mode
+    /// when no local/volatile data is present so `gc_local` skips unnecessary
+    /// `fs::read_dir` and live-set scans.
+    pub fn has_local_or_volatile_data(&self) -> bool {
+        if self.disk_used.load(Ordering::Acquire) > 0
+            || self.stage_reserved.load(Ordering::Acquire) > 0
+        {
+            return true;
+        }
+        match self.cache.lock() {
+            Ok(cache) => cache.volatile_bytes > 0 || !cache.items.is_empty(),
+            Err(_) => true,
+        }
+    }
+
     fn verify_reads(&self) -> bool {
         self.verify_reads.load(Ordering::Relaxed)
     }
@@ -2244,17 +3225,36 @@ impl Chunks {
         })
     }
 
-    /// Reserve verified-unreachable backend data keys (`chunks/<id>` and
-    /// `group-packs/<pack>`) for lock-free deletion by data-gc.
-    ///
-    /// Callers MUST invoke this while holding `Fs`'s read lock right after
-    /// re-checking `Fs::live_backend_data_keys()`:
-    /// 1. Any key currently in `inflight_puts` is skipped (not deleted).
-    /// 2. Remaining keys enter `inflight_deletes`, serializing any later PUT
-    ///    of the exact same content-addressed digest until deletion finishes.
-    /// 3. Any cached orphan `preupload` flag for a reserved `chunks/<id>` is
-    ///    cleared so a subsequent re-write cannot skip re-uploading.
-    pub fn reserve_data_gc_deletes(&self, candidates: Vec<String>) -> Result<DataGcDeleteGuard<'_>> {
+    /// Block until none of `keys` are currently in `inflight_deletes` (S-P0-1).
+    /// Callers MUST insert `keys` into the direct upload lease table FIRST so
+    /// any concurrent `data_gc_once` that has not yet entered `inflight_deletes`
+    /// observes the lease, while any `data_gc_once` that already entered
+    /// `inflight_deletes` finishes deleting from BOS before this returns.
+    pub fn wait_inflight_deletes(&self, keys: &[String]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut sync = self
+            .data_gc_sync
+            .lock()
+            .map_err(|_| Error::new(libc::EIO, "data-gc sync poisoned"))?;
+        while keys.iter().any(|key| sync.inflight_deletes.contains(key)) {
+            sync = self
+                .data_gc_done
+                .wait(sync)
+                .map_err(|_| Error::new(libc::EIO, "data-gc sync poisoned"))?;
+        }
+        Ok(())
+    }
+
+    /// Phase-1 registration for lock-free data-gc (S-P0-1): insert candidate
+    /// delete keys (skipping keys currently in `inflight_puts`) into
+    /// `inflight_deletes` BEFORE acquiring `Fs::read()` and re-checking live
+    /// keys + direct upload leases. Call [`DataGcDeleteGuard::retain_and_invalidate`]
+    /// after the recheck to drop newly-live/leased keys and invalidate caches
+    /// for the confirmed dead keys. Dropping the guard on error or completion
+    /// always cleans up `inflight_deletes` and notifies all waiters.
+    pub fn begin_data_gc_deletes(&self, candidates: Vec<String>) -> Result<DataGcDeleteGuard<'_>> {
         let mut reserved = Vec::with_capacity(candidates.len());
         {
             let mut sync = self
@@ -2270,23 +3270,66 @@ impl Chunks {
                 }
             }
         }
-        let guard = DataGcDeleteGuard {
+        Ok(DataGcDeleteGuard {
             chunks: self,
             keys: reserved,
-        };
-        if !guard.keys.is_empty() {
-            let mut cache = self
-                .cache
+        })
+    }
+
+    fn invalidate_deleted_keys(&self, keys: &[String]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        // Lock order matches register_durable_page / persist_group_batch:
+        // pack_index first (drop), then cache.
+        let deleted_packs: BTreeSet<&str> = keys
+            .iter()
+            .filter_map(|key| key.strip_prefix("group-packs/"))
+            .collect();
+        if !deleted_packs.is_empty() {
+            let mut index = self
+                .pack_index
                 .lock()
-                .map_err(|_| Error::new(libc::EIO, "cache poisoned"))?;
-            for key in &guard.keys {
-                if let Some(id) = key.strip_prefix("chunks/") {
-                    if let Some(entry) = cache.items.get_mut(id) {
+                .map_err(|_| Error::new(libc::EIO, "pack index poisoned"))?;
+            index.retain(|_, entry| !deleted_packs.contains(entry.location.pack.as_str()));
+        }
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| Error::new(libc::EIO, "cache poisoned"))?;
+        for key in keys {
+            if let Some(id) = key.strip_prefix("chunks/") {
+                let remove_clean = match cache.items.get_mut(id) {
+                    Some(entry) if entry.volatile => {
                         entry.preupload = None;
+                        false
                     }
+                    Some(_) => true,
+                    None => false,
+                };
+                if remove_clean {
+                    // A clean RAM entry whose backend object is being deleted
+                    // must not remain as a ghost dedup hit for future writes.
+                    cache.remove(id);
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Reserve verified-unreachable backend data keys (`chunks/<id>` and
+    /// `group-packs/<pack>`) for lock-free deletion by data-gc.
+    ///
+    /// Callers MUST invoke this while holding `Fs`'s read lock right after
+    /// re-checking `Fs::live_backend_data_keys()`:
+    /// 1. Any key currently in `inflight_puts` is skipped (not deleted).
+    /// 2. Remaining keys enter `inflight_deletes`, serializing any later PUT
+    ///    of the exact same content-addressed digest until deletion finishes.
+    /// 3. Any cached orphan `preupload` flag for a reserved `chunks/<id>` is
+    ///    cleared so a subsequent re-write cannot skip re-uploading.
+    pub fn reserve_data_gc_deletes(&self, candidates: Vec<String>) -> Result<DataGcDeleteGuard<'_>> {
+        let guard = self.begin_data_gc_deletes(candidates)?;
+        self.invalidate_deleted_keys(&guard.keys)?;
         Ok(guard)
     }
     pub fn hot_used(&self) -> u64 {
@@ -2327,16 +3370,28 @@ impl Chunks {
         Ok(format!("chunks/{id}"))
     }
     fn cache(&self, id: &str, bytes: Vec<u8>) -> Result<Arc<Vec<u8>>> {
+        self.cache_with_backing(id, bytes, false)
+    }
+
+    fn cache_on_disk(&self, id: &str, bytes: Vec<u8>) -> Result<Arc<Vec<u8>>> {
+        self.cache_with_backing(id, bytes, true)
+    }
+
+    fn cache_with_backing(&self, id: &str, bytes: Vec<u8>, on_disk: bool) -> Result<Arc<Vec<u8>>> {
         let mut c = self
             .cache
             .lock()
             .map_err(|_| Error::new(libc::EIO, "cache poisoned"))?;
-        if let Some(v) = c.touch(id) {
-            return Ok(v.bytes.clone());
+        if c.touch(id).is_some() {
+            let entry = c.items.get_mut(id).expect("touched cache entry");
+            if on_disk {
+                entry.on_disk = true;
+            }
+            return Ok(entry.bytes.clone());
         }
         let reservation = self.reserve_cache(&mut c, bytes.capacity() as u64)?;
         let bytes = Arc::new(bytes);
-        c.insert(id, bytes.clone(), reservation, false);
+        c.insert(id, bytes.clone(), reservation, false, on_disk);
         Ok(bytes)
     }
     fn reserve_cache(&self, cache: &mut Cache, bytes: u64) -> Result<Reservation> {
@@ -2416,11 +3471,25 @@ impl Chunks {
                 .cache
                 .lock()
                 .map_err(|_| Error::new(libc::EIO, "cache poisoned"))?;
-            let Some(entry) = cache.touch(id) else {
-                return Ok(Some(cache));
+            let (matched, needs_promote) = match cache.touch(id) {
+                None => return Ok(Some(cache)),
+                Some(entry) => {
+                    if entry.bytes.as_slice() != bytes {
+                        return Err(Error::new(libc::EIO, "digest collision"));
+                    }
+                    (true, !entry.volatile && !entry.on_disk)
+                }
             };
-            if entry.bytes.as_slice() != bytes {
-                return Err(Error::new(libc::EIO, "digest collision"));
+            debug_assert!(matched);
+            if needs_promote {
+                // Clean RAM-only entry for a non-durable write: re-pin volatile
+                // so hot-cache eviction cannot lose the chunk before checkpoint.
+                // If volatile budget is full, drop the clean RAM-only entry so
+                // the caller falls through to local disk staging.
+                if !cache.try_promote_volatile(id, self.volatile_cap()) {
+                    cache.remove(id);
+                    return Ok(Some(cache));
+                }
             }
         }
         let bytes = bytes.len() as u64;
@@ -2450,7 +3519,7 @@ impl Chunks {
             return Ok(None);
         };
         copy.extend_from_slice(bytes);
-        cache.insert(&id, Arc::new(copy), reservation, true);
+        cache.insert(&id, Arc::new(copy), reservation, true, false);
         Ok(Some(id))
     }
 
@@ -2473,7 +3542,7 @@ impl Chunks {
         else {
             return Ok(false);
         };
-        cache.insert(id, bytes.clone(), reservation, true);
+        cache.insert(id, bytes.clone(), reservation, true, false);
         Ok(true)
     }
 
@@ -2496,7 +3565,7 @@ impl Chunks {
                 },
             );
         };
-        cache.insert(&id, Arc::new(bytes), reservation, true);
+        cache.insert(&id, Arc::new(bytes), reservation, true, false);
         Ok(VolatilePut::Stored(id))
     }
 
@@ -2940,7 +4009,7 @@ impl Chunks {
                 .map_err(|_| Error::new(libc::EIO, "pack index poisoned"))?;
             misses
                 .iter()
-                .map(|(_, id, _)| index.get(*id).cloned())
+                .map(|(_, id, _)| index.get(*id).map(|entry| entry.location.clone()))
                 .collect()
         };
         let mut packed = Vec::new();
@@ -2979,7 +4048,10 @@ impl Chunks {
                 let next_end = next_offset + location.len as u64;
                 let new_covered = covered + next_end.saturating_sub(end.max(next_offset));
                 let new_end = end.max(next_end);
-                if location.pack != first.pack || new_end - offset > 2 * new_covered {
+                if location.pack != first.pack
+                    || new_end - offset > 2 * new_covered
+                    || new_end - offset > CHUNK as u64
+                {
                     break;
                 }
                 end = new_end;
@@ -3204,7 +4276,10 @@ impl Chunks {
                 return error.clone();
             }
             if error.code == libc::ENOENT {
-                Error::new(libc::EIO, "referenced chunk is unavailable")
+                Error::new(
+                    libc::EIO,
+                    format!("referenced chunk {} is unavailable", &id[..id.len().min(16)]),
+                )
             } else {
                 error
             }
@@ -3259,7 +4334,7 @@ impl Chunks {
                 if copy.try_reserve_exact(bytes.len()).is_ok() {
                     if let Ok(reservation) = self.budget.reserve(copy.capacity() as u64) {
                         copy.extend_from_slice(bytes);
-                        cache.insert(id, Arc::new(copy), reservation, false);
+                        cache.insert(id, Arc::new(copy), reservation, false, false);
                     }
                 }
             }
@@ -3367,17 +4442,18 @@ impl Chunks {
         }
     }
 
-    /// Memory-only dedup probe for the staged path. Clean (non-volatile)
-    /// entries were staged to local disk or published to the durable backend
-    /// before they became clean, so they can stand in for the disk dedup
-    /// read. Volatile entries fall through: only the worker stages them.
+    /// Memory-only dedup probe for the staged path. Only clean entries backed
+    /// by local disk (`on_disk == true`) can stand in for the disk dedup read
+    /// without foreground disk I/O; clean RAM-only entries (loaded from BOS or
+    /// previously marked durable) must not skip disk staging for non-durable
+    /// writes because they may be evicted before checkpoint or deleted by GC.
     fn staged_cache_hit(&self, id: &str, bytes: &[u8]) -> Result<Option<bool>> {
         let mut cache = self
             .cache
             .lock()
             .map_err(|_| Error::new(libc::EIO, "cache poisoned"))?;
         Ok(match cache.touch(id) {
-            Some(entry) if !entry.volatile => Some(entry.bytes.as_slice() == bytes),
+            Some(entry) if !entry.volatile && entry.on_disk => Some(entry.bytes.as_slice() == bytes),
             _ => None,
         })
     }
@@ -3434,7 +4510,7 @@ impl Chunks {
                     let n = bytes.len() as u64;
                     self.dedup.fetch_add(n, Ordering::Relaxed);
                     record_dedup_hit(n);
-                    let _ = self.cache(id, existing);
+                    let _ = self.cache_on_disk(id, existing);
                     return Ok(());
                 }
                 if digest(&existing) == id {
@@ -3484,7 +4560,7 @@ impl Chunks {
         }
         self.disk_used.store(committed, Ordering::Release);
         self.written.fetch_add(n, Ordering::Relaxed);
-        let _ = self.cache(id, bytes.to_vec());
+        let _ = self.cache_on_disk(id, bytes.to_vec());
         Ok(())
     }
 
@@ -3674,6 +4750,61 @@ impl Chunks {
         let path = self.root.join("metadata").join(hex64);
         let _ = fs::remove_file(path);
     }
+
+    /// Reclaim obsolete staged metadata blobs (`cache_dir/metadata/<64hex>`)
+    /// older than `grace_secs` whose digest is not referenced by `live_keys`.
+    /// Runs lock-free outside `state.publish` during metadata-gc to keep local
+    /// disk usage bounded even across days of continuous checkpoints.
+    pub fn prune_staged_metadata(
+        &self,
+        live_keys: &std::collections::BTreeSet<String>,
+        grace_secs: u64,
+    ) -> u64 {
+        let meta_dir = self.root.join("metadata");
+        let Ok(entries) = fs::read_dir(&meta_dir) else {
+            return 0;
+        };
+        let live_digests: std::collections::BTreeSet<&str> = live_keys
+            .iter()
+            .filter_map(|key| key.rsplit('/').next())
+            .filter(|name| name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect();
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(Duration::from_secs(grace_secs))
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let mut reclaimed = 0u64;
+        for entry in entries.flatten() {
+            let Ok(ftype) = entry.file_type() else {
+                continue;
+            };
+            if !ftype.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(hex) = name.to_str() else {
+                continue;
+            };
+            if hex.len() != 64
+                || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+                || live_digests.contains(hex)
+            {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            if modified > cutoff {
+                continue;
+            }
+            if fs::remove_file(entry.path()).is_ok() {
+                reclaimed = reclaimed.saturating_add(meta.len());
+            }
+        }
+        reclaimed
+    }
     pub(crate) fn has_pack_locations(&self) -> Result<bool> {
         Ok(self.pack_location_count()? != 0)
     }
@@ -3721,7 +4852,13 @@ impl Chunks {
             .pack_index
             .lock()
             .map_err(|_| Error::new(libc::EIO, "pack index poisoned"))?;
-        if !index.contains_key(id) {
+        let next_seq = self.pack_seq.load(Ordering::Relaxed).saturating_add(1);
+        if let Some(existing) = index.get_mut(id) {
+            // Refresh sequence stamp so a concurrently running deferred pack
+            // prune with `cutoff_seq < next_seq` never evicts a re-registered page.
+            existing.seq = next_seq;
+            self.pack_seq.store(next_seq, Ordering::Release);
+        } else {
             // Checkpoint workers reserve their maximum additions before uploading.
             let occupied = index
                 .len()
@@ -3729,7 +4866,14 @@ impl Chunks {
             if occupied >= limit {
                 return Ok(false);
             }
-            index.insert(id.to_owned(), location);
+            index.insert(
+                id.to_owned(),
+                PackIndexEntry {
+                    location,
+                    seq: next_seq,
+                },
+            );
+            self.pack_seq.store(next_seq, Ordering::Release);
         }
         drop(index);
         self.cache
@@ -3737,6 +4881,90 @@ impl Chunks {
             .map_err(|_| Error::new(libc::EIO, "cache poisoned"))?
             .mark_durable(id);
         Ok(true)
+    }
+    /// Register all chunk members of a client-uploaded immutable pack blob
+    /// (`group-packs/<pack>`) into `pack_index` without moving chunk bytes
+    /// through the server. Existing valid entries are preserved. Returns the
+    /// number of newly registered member digests.
+    pub fn register_direct_pack(&self, pack: &DirectPackCommit) -> Result<usize> {
+        self.register_direct_pack_bounded(pack, usize::MAX)
+    }
+
+    /// Bounded variant enforcing `pack_index.len() + reserved + new_members <= limit`
+    /// atomically (all-or-nothing) so direct packs cannot grow `pack_index`
+    /// beyond the checkpoint metadata budget and cause an OOM / recovery loop
+    /// (S-P0-5).
+    pub fn register_direct_pack_bounded(
+        &self,
+        pack: &DirectPackCommit,
+        limit: usize,
+    ) -> Result<usize> {
+        pack.validate()?;
+        self.register_direct_pack_bounded_validated(pack, limit)
+    }
+
+    /// Variant of `register_direct_pack_bounded` for callers that have already
+    /// run `pack.validate()` outside `fs.lock()`.
+    pub fn register_direct_pack_bounded_validated(
+        &self,
+        pack: &DirectPackCommit,
+        limit: usize,
+    ) -> Result<usize> {
+        let mut added = 0usize;
+        if !pack.members.is_empty() {
+            let mut index = self
+                .pack_index
+                .lock()
+                .map_err(|_| Error::new(libc::EIO, "pack index poisoned"))?;
+            let mut pending_new = BTreeSet::new();
+            for member in &pack.members {
+                if !index.contains_key(&member.id) {
+                    pending_new.insert(member.id.as_str());
+                }
+            }
+            let occupied = index
+                .len()
+                .saturating_add(self.pack_slots_reserved.load(Ordering::Relaxed));
+            if occupied.saturating_add(pending_new.len()) > limit {
+                return Err(Error::new(
+                    libc::ENOSPC,
+                    "pack location index exceeds metadata budget",
+                ));
+            }
+            let next_seq = self.pack_seq.load(Ordering::Relaxed).saturating_add(1);
+            for member in &pack.members {
+                if let Some(existing) = index.get_mut(&member.id) {
+                    // Refresh seq on existing entries too so a concurrent
+                    // deferred checkpoint prune with `cutoff_seq < next_seq`
+                    // cannot evict a chunk re-referenced after capture.
+                    existing.seq = next_seq;
+                } else {
+                    index.insert(
+                        member.id.clone(),
+                        PackIndexEntry {
+                            location: PackedLocation {
+                                pack: pack.pack.clone(),
+                                offset: member.offset,
+                                len: member.len,
+                            },
+                            seq: next_seq,
+                        },
+                    );
+                    added += 1;
+                }
+            }
+            self.pack_seq.store(next_seq, Ordering::Release);
+        }
+        {
+            let mut cache = self
+                .cache
+                .lock()
+                .map_err(|_| Error::new(libc::EIO, "cache poisoned"))?;
+            for member in &pack.members {
+                cache.mark_durable(&member.id);
+            }
+        }
+        Ok(added)
     }
     pub(crate) fn has_pack_location(&self, id: &str) -> Result<bool> {
         Ok(self
@@ -3760,7 +4988,7 @@ impl Chunks {
             .lock()
             .map_err(|_| Error::new(libc::EIO, "pack index poisoned"))?
             .get(id)
-            .cloned())
+            .map(|entry| entry.location.clone()))
     }
     pub(crate) fn pack_locations(
         &self,
@@ -3773,8 +5001,27 @@ impl Chunks {
         Ok(index
             .iter()
             .filter(|(id, _)| live.contains(*id))
-            .map(|(id, location)| (id.clone(), location.clone()))
+            .map(|(id, entry)| (id.clone(), entry.location.clone()))
             .collect())
+    }
+    pub(crate) fn extend_pack_keys_for_live(
+        &self,
+        live: &BTreeSet<String>,
+        out: &mut BTreeSet<String>,
+    ) {
+        let index = self
+            .pack_index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut seen_packs: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (id, entry) in index.iter() {
+            if live.contains(id) && seen_packs.insert(entry.location.pack.as_str()) {
+                out.insert(format!("group-packs/{}", entry.location.pack));
+            }
+        }
+    }
+    pub(crate) fn current_pack_seq(&self) -> u64 {
+        self.pack_seq.load(Ordering::Acquire)
     }
     pub(crate) fn retain_pack_locations(&self, keep: impl Fn(&str) -> bool) -> Result<()> {
         self.pack_index
@@ -3783,6 +5030,34 @@ impl Chunks {
             .retain(|id, _| keep(id));
         Ok(())
     }
+    /// Remove pack-index entries whose digest is not in `live` AND whose
+    /// registration sequence is `<= cutoff_seq`. Entries registered or refreshed
+    /// concurrently after `cutoff_seq` are never evicted, making this safe to
+    /// execute completely outside `Fs`'s exclusive write lock.
+    #[allow(dead_code)]
+    pub(crate) fn retain_pack_locations_before_seq(
+        &self,
+        live: &BTreeSet<String>,
+        cutoff_seq: u64,
+    ) -> Result<usize> {
+        self.retain_pack_locations_before_seq_with(cutoff_seq, |id| live.contains(id))
+    }
+    /// Closure variant of `retain_pack_locations_before_seq` that avoids
+    /// cloning multi-million-entry `live` sets when callers combine `live`,
+    /// `durable`, and snapshot pins.
+    pub(crate) fn retain_pack_locations_before_seq_with(
+        &self,
+        cutoff_seq: u64,
+        keep: impl Fn(&str) -> bool,
+    ) -> Result<usize> {
+        let mut index = self
+            .pack_index
+            .lock()
+            .map_err(|_| Error::new(libc::EIO, "pack index poisoned"))?;
+        let before = index.len();
+        index.retain(|id, entry| entry.seq > cutoff_seq || keep(id));
+        Ok(before - index.len())
+    }
     pub(crate) fn restore_pack_locations(
         &self,
         index: BTreeMap<String, PackedLocation>,
@@ -3790,10 +5065,24 @@ impl Chunks {
         for (id, location) in &index {
             validate_pack_location(id, location)?;
         }
-        *self
+        let mut guard = self
             .pack_index
             .lock()
-            .map_err(|_| Error::new(libc::EIO, "pack index poisoned"))? = index;
+            .map_err(|_| Error::new(libc::EIO, "pack index poisoned"))?;
+        let next_seq = self.pack_seq.load(Ordering::Relaxed).saturating_add(1);
+        *guard = index
+            .into_iter()
+            .map(|(id, location)| {
+                (
+                    id,
+                    PackIndexEntry {
+                        location,
+                        seq: next_seq,
+                    },
+                )
+            })
+            .collect();
+        self.pack_seq.store(next_seq, Ordering::Release);
         Ok(())
     }
     pub(crate) fn persist_group_batch(&self, ids: &[&str], max_object_bytes: usize) -> Result<()> {
@@ -3874,10 +5163,18 @@ impl Chunks {
                 .pack_index
                 .lock()
                 .map_err(|_| Error::new(libc::EIO, "pack index poisoned"))?;
+            let next_seq = self.pack_seq.load(Ordering::Relaxed).saturating_add(1);
             for (id, location) in &mut entries {
                 location.pack = pack.clone();
-                index.insert(id.clone(), location.clone());
+                index.insert(
+                    id.clone(),
+                    PackIndexEntry {
+                        location: location.clone(),
+                        seq: next_seq,
+                    },
+                );
             }
+            self.pack_seq.store(next_seq, Ordering::Release);
         }
         drop(_put_guard);
         let mut cache = self
@@ -4056,7 +5353,7 @@ impl Chunks {
         let Some(physical) = &self.physical else {
             return Ok(false);
         };
-        if durable.full.is_empty() && !durable.has_recent() {
+        if durable.is_empty() {
             return Ok(false);
         }
         let _disk = self
@@ -4103,6 +5400,7 @@ impl Chunks {
         }
         self.disk_pressure_reclaims.fetch_add(1, Ordering::Relaxed);
         let mut removed = false;
+        let mut evicted_ids: Vec<String> = Vec::new();
         let result = (|| -> Result<()> {
             for entry in fs::read_dir(&self.root)? {
                 if logical <= self.disk_limit - logical_headroom
@@ -4124,16 +5422,29 @@ impl Chunks {
                 self.disk_pressure_reclaimed_bytes
                     .fetch_add(meta.len(), Ordering::Relaxed);
                 self.disk_used.store(logical, Ordering::Release);
+                evicted_ids.push(id);
                 // Preserve RAM copies and reservations, including borrowed reads.
                 // Missing local copies reload through read_verified's backend path.
             }
             Ok(())
         })();
+        if !evicted_ids.is_empty() {
+            if let Ok(mut cache) = self.cache.lock() {
+                for id in &evicted_ids {
+                    if let Some(entry) = cache.items.get_mut(id.as_str()) {
+                        entry.on_disk = false;
+                    }
+                }
+            }
+        }
         // Account actual directory allocation even after a partial unlink error.
         let refreshed = physical.refresh(&self.root);
         result.and(refreshed).map(|()| removed)
     }
     pub fn gc_local(&self, live: &std::collections::BTreeSet<String>) -> Result<u64> {
+        if !self.has_local_or_volatile_data() {
+            return Ok(0);
+        }
         let _disk = self
             .disk_mutation
             .lock()
@@ -4174,6 +5485,27 @@ impl Chunks {
                 self.disk_used.store(remaining, Ordering::Release);
                 cache.remove(&id);
             }
+        }
+        // Also prune dead clean RAM-only entries (no local disk file, not live,
+        // unborrowed) so obsolete chunks uploaded from RAM or evicted from disk
+        // never remain as ghost dedup entries after backend data-gc.
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| Error::new(libc::EIO, "cache lock"))?;
+        let stale: Vec<Arc<str>> = cache
+            .items
+            .iter()
+            .filter(|(id, entry)| {
+                !entry.volatile
+                    && !entry.on_disk
+                    && Arc::strong_count(&entry.bytes) == 1
+                    && !live.contains(id.as_ref())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale {
+            cache.remove(id.as_ref());
         }
         Ok(reclaimed)
     }
@@ -4810,7 +6142,7 @@ mod tests {
                 ..location.clone()
             },
             PackedLocation {
-                offset: CHUNK as u32,
+                offset: DIRECT_MAX_PACK_BYTES as u32,
                 ..location.clone()
             },
         ] {
@@ -5191,7 +6523,7 @@ mod tests {
         assert_eq!(backend.get_range(&key, 4096, 8192).unwrap(), second);
         assert!(backend.get_range(&key, 12000, 1000).is_err());
         let mut invalid = locations.clone();
-        invalid.get_mut(&a).unwrap().offset = CHUNK as u32;
+        invalid.get_mut(&a).unwrap().offset = DIRECT_MAX_PACK_BYTES as u32;
         assert!(cold.restore_pack_locations(invalid).is_err());
         assert_eq!(cold.pack_locations(&live).unwrap(), locations);
         cold.retain_pack_locations(|id| id == a).unwrap();
@@ -5433,6 +6765,7 @@ mod tests {
             exact_deletes: AtomicBool::new(false),
             put_bytes: AtomicU64::new(0),
             puts: AtomicU64::new(0),
+            max_retries: 0,
             cfg: S3Config {
                 endpoint: format!("http://{}", listener.local_addr().unwrap()),
                 bucket: "test".into(),
@@ -6114,5 +7447,852 @@ mod tests {
             backend.exists(&key).unwrap(),
             "re-persist after data-gc must re-upload cleared preupload extent"
         );
+    }
+
+    #[test]
+    fn data_gc_evicts_clean_ghost_ram_entry_and_stale_pack_index_so_rewrite_survives_eviction() {
+        let root = TempDir::new();
+        let backend: Arc<dyn Backend> = Arc::new(FileBackend::new(root.0.join("objects")).unwrap());
+        let chunks = Arc::new(
+            Chunks::new(
+                root.0.join("cache"),
+                backend.clone(),
+                (2 * CHUNK) as u64,
+                (4 * CHUNK) as u64,
+            )
+            .unwrap(),
+        );
+        chunks.start_stage_worker().unwrap();
+
+        // 1. Write a volatile extent (RAM-only, no local disk file), persist it
+        //    so it becomes clean (!volatile, !on_disk), then simulate data-gc
+        //    deleting chunks/<hash> from the backend.
+        let payload = vec![0xA5u8; CHUNK];
+        let hash = digest(&payload);
+        let key = format!("chunks/{hash}");
+        let VolatilePut::Stored(_) = chunks.put_volatile(payload.clone()).unwrap() else {
+            panic!("volatile extent must fit");
+        };
+        chunks.persist(&hash).unwrap();
+        assert!(backend.exists(&key).unwrap());
+        assert!(!root.0.join("cache").join(&hash).exists());
+
+        let gc_guard = chunks.reserve_data_gc_deletes(vec![key.clone()]).unwrap();
+        backend.delete_batch(gc_guard.keys()).unwrap();
+        drop(gc_guard);
+        assert!(!backend.exists(&key).unwrap());
+
+        // 2. Re-write the exact same non-durable payload through the staged
+        //    disk path, then churn the hot RAM cache so any clean RAM entry is
+        //    evicted. Because reserve_data_gc_deletes + on_disk gating never
+        //    leave a ghost dedup hit, local disk must hold the chunk and a
+        //    subsequent persist() must succeed (not EIO).
+        chunks
+            .put_for_write_known_durable(&payload, &hash, false)
+            .unwrap();
+        assert!(
+            root.0.join("cache").join(&hash).is_file(),
+            "non-durable rewrite after data-gc must materialize on local disk"
+        );
+        for fill in 0u8..4 {
+            let other = vec![fill.wrapping_add(1); CHUNK];
+            let other_id = digest(&other);
+            let _ = chunks.cache(&other_id, other);
+        }
+        chunks.persist(&hash).unwrap();
+        assert!(
+            backend.exists(&key).unwrap(),
+            "persist after RAM eviction must recover from local disk"
+        );
+
+        // 3. Stale group-pack index entries are purged when data-gc reserves
+        //    group-packs/<pack> for deletion.
+        let page = vec![0x3Cu8; 4096];
+        let page_id = digest(&page);
+        let VolatilePut::Stored(_) = chunks.put_volatile(page.clone()).unwrap() else {
+            panic!("page must fit");
+        };
+        chunks.persist_group_batch(&[page_id.as_str()], 4096).unwrap();
+        let loc = chunks.pack_location(&page_id).unwrap().expect("packed");
+        let pack_key = format!("group-packs/{}", loc.pack);
+        let gc_guard = chunks
+            .reserve_data_gc_deletes(vec![pack_key.clone()])
+            .unwrap();
+        backend.delete_batch(gc_guard.keys()).unwrap();
+        drop(gc_guard);
+        assert!(
+            !chunks.has_pack_location(&page_id).unwrap(),
+            "deleted pack must be removed from pack_index"
+        );
+    }
+
+    #[test]
+    fn clean_ram_only_entry_does_not_bypass_disk_staging_or_evict_before_checkpoint() {
+        let root = TempDir::new();
+        let backend: Arc<dyn Backend> = Arc::new(FileBackend::new(root.0.join("objects")).unwrap());
+        let chunks = Arc::new(
+            Chunks::new(
+                root.0.join("cache"),
+                backend.clone(),
+                (2 * CHUNK) as u64,
+                (4 * CHUNK) as u64,
+            )
+            .unwrap(),
+        );
+        chunks.start_stage_worker().unwrap();
+
+        // Populate a clean RAM-only entry (!volatile, !on_disk) with no disk
+        // file and no backend object (simulating worst-case stale RAM state).
+        let payload = vec![0x77u8; CHUNK];
+        let hash = digest(&payload);
+        let _ = chunks.cache(&hash, payload.clone()).unwrap();
+        assert!(!root.0.join("cache").join(&hash).exists());
+
+        // Staged non-durable write must NOT skip disk staging on !on_disk hit.
+        chunks
+            .put_for_write_known_durable(&payload, &hash, false)
+            .unwrap();
+        assert!(root.0.join("cache").join(&hash).is_file());
+
+        // Volatile write path must re-pin a clean RAM-only entry to volatile so
+        // hot-cache eviction cannot drop it before persist().
+        let small = vec![0x88u8; 4096];
+        let small_id = digest(&small);
+        let _ = chunks.cache(&small_id, small.clone()).unwrap();
+        let VolatilePut::Stored(_) = chunks.put_volatile(small.clone()).unwrap() else {
+            panic!("small volatile promotion must succeed");
+        };
+        for fill in 0u8..4 {
+            let other = vec![fill.wrapping_add(10); CHUNK];
+            let other_id = digest(&other);
+            let _ = chunks.cache(&other_id, other);
+        }
+        chunks.persist(&small_id).unwrap();
+        assert!(backend.exists(&format!("chunks/{small_id}")).unwrap());
+    }
+
+    #[test]
+    fn prune_staged_metadata_reclaims_obsolete_blobs_only() {
+        let root = TempDir::new();
+        let backend: Arc<dyn Backend> = Arc::new(FileBackend::new(root.0.join("objects")).unwrap());
+        let chunks = Chunks::new(
+            root.0.join("cache"),
+            backend,
+            (2 * CHUNK) as u64,
+            (2 * CHUNK) as u64,
+        )
+        .unwrap();
+        let meta_dir = root.0.join("cache").join("metadata");
+        fs::create_dir_all(&meta_dir).unwrap();
+        let live_hex = "a".repeat(64);
+        let dead_hex = "b".repeat(64);
+        fs::write(meta_dir.join(&live_hex), b"live-blob").unwrap();
+        fs::write(meta_dir.join(&dead_hex), b"dead-blob-payload").unwrap();
+
+        let live = std::collections::BTreeSet::from([format!("tree/segments/{live_hex}")]);
+        // Grace window protects freshly staged files.
+        assert_eq!(chunks.prune_staged_metadata(&live, 300), 0);
+        assert!(meta_dir.join(&dead_hex).is_file());
+
+        // With 0s grace, obsolete blob is reclaimed while live blob stays.
+        let reclaimed = chunks.prune_staged_metadata(&live, 0);
+        assert_eq!(reclaimed, b"dead-blob-payload".len() as u64);
+        assert!(meta_dir.join(&live_hex).is_file());
+        assert!(!meta_dir.join(&dead_hex).exists());
+    }
+
+    #[test]
+    fn direct_pack_range_end_and_validate_pack_location_support_16mib() {
+        let id = "a".repeat(64);
+        let pack = "b".repeat(64);
+        // Up to 16 MiB total pack size is valid.
+        assert_eq!(
+            range_end((DIRECT_MAX_PACK_BYTES - CHUNK) as u64, CHUNK).unwrap(),
+            DIRECT_MAX_PACK_BYTES as u64
+        );
+        assert_eq!(
+            range_end(0, DIRECT_MAX_PACK_BYTES).unwrap(),
+            DIRECT_MAX_PACK_BYTES as u64
+        );
+        // Beyond 16 MiB or zero len is rejected.
+        assert_eq!(
+            range_end((DIRECT_MAX_PACK_BYTES - CHUNK + 1) as u64, CHUNK)
+                .unwrap_err()
+                .code,
+            libc::EINVAL
+        );
+        assert_eq!(range_end(0, 0).unwrap_err().code, libc::EINVAL);
+
+        // Valid 1 MiB member at 15 MiB offset inside a 16 MiB pack.
+        let at_tail = PackedLocation {
+            pack: pack.clone(),
+            offset: (DIRECT_MAX_PACK_BYTES - CHUNK) as u32,
+            len: CHUNK as u32,
+        };
+        validate_pack_location(&id, &at_tail).unwrap();
+
+        // Member length > CHUNK (1 MiB) is rejected even within 16 MiB total.
+        let oversized_member = PackedLocation {
+            pack: pack.clone(),
+            offset: 0,
+            len: (CHUNK + 1) as u32,
+        };
+        assert_eq!(
+            validate_pack_location(&id, &oversized_member)
+                .unwrap_err()
+                .code,
+            libc::EINVAL
+        );
+
+        // Member crossing 16 MiB boundary is rejected.
+        let past_pack = PackedLocation {
+            pack,
+            offset: (DIRECT_MAX_PACK_BYTES - 4096) as u32,
+            len: 8192,
+        };
+        assert_eq!(
+            validate_pack_location(&id, &past_pack).unwrap_err().code,
+            libc::EINVAL
+        );
+    }
+
+    #[test]
+    fn direct_register_pack_and_multi_mib_range_reads_roundtrip() {
+        use crate::direct::DirectPackMember;
+
+        let root = TempDir::new();
+        let backend = Arc::new(FileBackend::new(root.0.join("objects")).unwrap());
+        let chunks = Chunks::new(
+            root.0.join("cache"),
+            backend.clone(),
+            4 * CHUNK as u64,
+            16 * CHUNK as u64,
+        )
+        .unwrap();
+
+        // Build a 3 MiB pack containing three full 1 MiB chunks at offsets 0, 1 MiB, 2 MiB.
+        let c0 = vec![0x11u8; CHUNK];
+        let c1 = vec![0x22u8; CHUNK];
+        let c2 = vec![0x33u8; CHUNK];
+        let id0 = digest(&c0);
+        let id1 = digest(&c1);
+        let id2 = digest(&c2);
+
+        let mut pack_bytes = Vec::with_capacity(3 * CHUNK);
+        pack_bytes.extend_from_slice(&c0);
+        pack_bytes.extend_from_slice(&c1);
+        pack_bytes.extend_from_slice(&c2);
+        let pack_digest = digest(&pack_bytes);
+        let pack_key = format!("group-packs/{pack_digest}");
+        backend.put(&pack_key, &pack_bytes).unwrap();
+
+        // Put c1 into volatile RAM cache first so register_direct_pack must mark it durable.
+        let VolatilePut::Stored(vol_id) = chunks.put_volatile(c1.clone()).unwrap() else {
+            panic!("volatile insert should succeed");
+        };
+        assert_eq!(vol_id, id1);
+        assert_eq!(chunks.volatile_used().unwrap(), CHUNK as u64);
+
+        let commit = DirectPackCommit {
+            pack: pack_digest.clone(),
+            members: vec![
+                DirectPackMember {
+                    id: id0.clone(),
+                    offset: 0,
+                    len: CHUNK as u32,
+                },
+                DirectPackMember {
+                    id: id1.clone(),
+                    offset: CHUNK as u32,
+                    len: CHUNK as u32,
+                },
+                DirectPackMember {
+                    id: id2.clone(),
+                    offset: (2 * CHUNK) as u32,
+                    len: CHUNK as u32,
+                },
+            ],
+        };
+        assert_eq!(chunks.register_direct_pack(&commit).unwrap(), 3);
+        // Second registration is idempotent and does not overwrite existing entries.
+        assert_eq!(chunks.register_direct_pack(&commit).unwrap(), 0);
+        assert_eq!(chunks.volatile_used().unwrap(), 0);
+
+        // Cold Chunks instance recovers pack_locations with >1 MiB offsets and reads c2 via Range GET.
+        let live = BTreeSet::from([id0.clone(), id1.clone(), id2.clone()]);
+        let locs = chunks.pack_locations(&live).unwrap();
+        assert_eq!(locs.len(), 3);
+        assert_eq!(locs[&id2].offset, (2 * CHUNK) as u32);
+        assert_eq!(locs[&id2].len, CHUNK as u32);
+
+        let cold = Chunks::new(
+            root.0.join("cold"),
+            backend.clone(),
+            4 * CHUNK as u64,
+            16 * CHUNK as u64,
+        )
+        .unwrap();
+        cold.restore_pack_locations(locs).unwrap();
+        assert_eq!(cold.get(&id0).unwrap().as_slice(), c0.as_slice());
+        assert_eq!(cold.get(&id2).unwrap().as_slice(), c2.as_slice());
+        // Direct backend get_range across >1 MiB offset also succeeds.
+        assert_eq!(backend.get_range(&pack_key, (2 * CHUNK) as u64, CHUNK).unwrap(), c2);
+    }
+
+    #[test]
+    fn s3_direct_range_get_supports_multi_mib_pack_and_put_prehashed() {
+        let slice = vec![0x7au8; 8192];
+        let offset = (4 * CHUNK) as u64;
+        let total = DIRECT_MAX_PACK_BYTES as u64;
+        let got = loopback_s3(
+            |mut stream| {
+                let headers = loopback_headers(&mut stream);
+                let expected_range = format!("range: bytes={offset}-{}", offset + slice.len() as u64 - 1);
+                assert!(
+                    headers
+                        .lines()
+                        .any(|line| line.eq_ignore_ascii_case(&expected_range)),
+                    "{headers}"
+                );
+                write!(
+                    stream,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {offset}-{}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    offset + slice.len() as u64 - 1,
+                    slice.len()
+                )
+                .unwrap();
+                stream.write_all(&slice).unwrap();
+            },
+            |backend| backend.get_range("group-packs/testpack", offset, slice.len()),
+        )
+        .unwrap();
+        assert_eq!(got, slice);
+
+        // Prehashed PUT signs the supplied digest and rejects invalid hex.
+        let body = vec![0x42u8; 4096];
+        let hash = digest(&body);
+        loopback_s3(
+            |mut stream| {
+                let headers = loopback_headers(&mut stream);
+                assert!(headers
+                    .lines()
+                    .any(|line| line == format!("x-amz-content-sha256: {hash}")));
+                let mut received = vec![0u8; body.len()];
+                stream.read_exact(&mut received).unwrap();
+                assert_eq!(received, body);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            },
+            |backend| {
+                assert_eq!(
+                    backend
+                        .put_prehashed("chunks/bad", Bytes::from_static(b"x"), "not-hex")
+                        .unwrap_err()
+                        .code,
+                    libc::EINVAL
+                );
+                backend.put_prehashed(
+                    &format!("chunks/{hash}"),
+                    Bytes::from(body.clone()),
+                    &hash,
+                )
+            },
+        )
+        .unwrap();
+
+        // shared_http_client succeeds and can be passed into S3Backend::new_with_http.
+        let http = S3Backend::shared_http_client().unwrap();
+        std::env::set_var("DTFS_LANE_A_TEST_AK", "ak");
+        std::env::set_var("DTFS_LANE_A_TEST_SK", "sk");
+        let s3 = S3Backend::new_with_http(
+            S3Config {
+                endpoint: "http://127.0.0.1:9".into(),
+                bucket: "b".into(),
+                prefix: "dtfs/test".into(),
+                region: "bj".into(),
+                access_key_env: "DTFS_LANE_A_TEST_AK".into(),
+                secret_key_env: "DTFS_LANE_A_TEST_SK".into(),
+            },
+            http,
+        )
+        .unwrap();
+        assert_eq!(s3.name(), "s3");
+    }
+
+    #[test]
+    fn s_p1_1_durable_chunks_replace_full_retains_grace_and_enforces_cap() {
+        let mut dc = DurableChunks::default();
+        let t0 = 1_000_000_000_000u64;
+        let grace_ns = 180 * 1_000_000_000u64;
+        dc.insert_direct_at(
+            BTreeSet::from(["d_old_1".into(), "d_old_2".into()]),
+            1,
+            t0,
+        );
+        dc.insert_direct_at(BTreeSet::from(["d_newer_gen".into()]), 5, t0);
+
+        // At t0 + 60s (within 180s grace), replace_full(gen=2) retains d_old_* AND d_newer_gen!
+        let _old = dc.replace_full_with_bounds(
+            Arc::new(BTreeSet::from(["in_full".into()])),
+            2,
+            t0 + 60 * 1_000_000_000,
+            grace_ns,
+            100,
+        );
+        assert!(dc.contains("in_full"));
+        assert!(dc.contains("d_old_1"));
+        assert!(dc.contains("d_old_2"));
+        assert!(dc.contains("d_newer_gen"));
+
+        // Cap enforcement evicts oldest grace entries (g <= checkpoint_gen) first while keeping newer-gen entries.
+        dc.insert_direct_at(BTreeSet::from(["d_mid".into()]), 2, t0 + 10_000);
+        dc.insert_direct_at(BTreeSet::from(["d_fresh".into()]), 2, t0 + 20_000);
+        let _old2 = dc.replace_full_with_bounds(
+            Arc::new(BTreeSet::from(["in_full".into()])),
+            2,
+            t0 + 60 * 1_000_000_000,
+            grace_ns,
+            3, // cap=3: d_newer_gen (protected) + d_fresh + d_mid survive; oldest d_old_* evicted
+        );
+        assert!(dc.contains("d_newer_gen"));
+        assert!(dc.contains("d_fresh"));
+        assert_eq!(dc.direct_len(), 3);
+
+        // After 180s grace expires, g <= checkpoint_gen entries drop while g > checkpoint_gen survives.
+        let _old3 = dc.replace_full_with_bounds(
+            Arc::new(BTreeSet::from(["in_full".into()])),
+            2,
+            t0 + 200 * 1_000_000_000,
+            grace_ns,
+            100,
+        );
+        assert!(!dc.contains("d_fresh"));
+        assert!(!dc.contains("d_mid"));
+        assert!(dc.contains("d_newer_gen"));
+    }
+
+    #[test]
+    fn s_p0_5_register_direct_pack_bounded_rejects_over_limit_atomically() {
+        use crate::direct::DirectPackMember;
+        let dir = std::env::temp_dir().join(format!(
+            "dtfs-pack-bounded-{}-{}",
+            std::process::id(),
+            crate::now_ns()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend: Arc<dyn Backend> = Arc::new(FileBackend::new(dir.join("objects")).unwrap());
+        let chunks = Chunks::new(dir.join("cache"), backend, 8 << 20, 16 << 20).unwrap();
+        let pack_id = digest(b"bounded-pack");
+        let m1 = digest(b"member-1");
+        let m2 = digest(b"member-2");
+        let m3 = digest(b"member-3");
+        let commit = DirectPackCommit {
+            pack: pack_id.clone(),
+            members: vec![
+                DirectPackMember { id: m1.clone(), offset: 0, len: 100 },
+                DirectPackMember { id: m2.clone(), offset: 100, len: 100 },
+                DirectPackMember { id: m3.clone(), offset: 200, len: 100 },
+            ],
+        };
+        // Limit 2 rejects a 3-member pack atomically with ENOSPC, registering 0 members.
+        assert_eq!(
+            chunks.register_direct_pack_bounded(&commit, 2).unwrap_err().code,
+            libc::ENOSPC
+        );
+        assert!(chunks.pack_location(&m1).unwrap().is_none());
+        assert!(chunks.pack_location(&m2).unwrap().is_none());
+        // Limit 3 accepts all 3 members.
+        assert_eq!(chunks.register_direct_pack_bounded(&commit, 3).unwrap(), 3);
+        assert!(chunks.pack_location(&m1).unwrap().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s_p1_3_s3_backend_retries_transient_5xx_429_and_drains_keepalive_body() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let requests_srv = Arc::clone(&requests);
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::Relaxed);
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            // Handle 3 sequential requests on ONE keep-alive TCP connection:
+            // 1) 503 with error XML body
+            // 2) 429 with error XML body
+            // 3) 200 OK with payload
+            for attempt in 0..3 {
+                let mut buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while !buf.ends_with(b"\r\n\r\n") {
+                    if stream.read(&mut byte).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    buf.push(byte[0]);
+                }
+                requests_srv.fetch_add(1, Ordering::Relaxed);
+                match attempt {
+                    0 => {
+                        let body = b"<Error><Code>ServiceUnavailable</Code></Error>";
+                        write!(
+                            stream,
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                            body.len()
+                        )
+                        .unwrap();
+                        stream.write_all(body).unwrap();
+                    }
+                    1 => {
+                        let body = b"<Error><Code>SlowDown</Code></Error>";
+                        write!(
+                            stream,
+                            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                            body.len()
+                        )
+                        .unwrap();
+                        stream.write_all(body).unwrap();
+                    }
+                    _ => {
+                        let body = b"recovered-payload";
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .unwrap();
+                        stream.write_all(body).unwrap();
+                    }
+                }
+                stream.flush().unwrap();
+            }
+        });
+
+        std::env::set_var("DTFS_RETRY_TEST_AK", "ak");
+        std::env::set_var("DTFS_RETRY_TEST_SK", "sk");
+        let s3 = S3Backend::new(S3Config {
+            endpoint: format!("http://{addr}"),
+            bucket: "b".into(),
+            prefix: "p".into(),
+            region: "r".into(),
+            access_key_env: "DTFS_RETRY_TEST_AK".into(),
+            secret_key_env: "DTFS_RETRY_TEST_SK".into(),
+        })
+        .unwrap();
+
+        let got = s3.get("chunks/retrykey", 1024).unwrap();
+        server.join().unwrap();
+        assert_eq!(got, b"recovered-payload");
+        assert_eq!(requests.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            1,
+            "drained error bodies must keep HTTP/1.1 keep-alive connection reusable"
+        );
+    }
+
+    #[test]
+    fn retain_pack_locations_before_seq_prunes_stale_and_preserves_concurrent_and_refreshed() {
+        use crate::direct::DirectPackMember;
+        let dir = std::env::temp_dir().join(format!(
+            "dtfs-pack-seq-prune-{}-{}",
+            std::process::id(),
+            crate::now_ns()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend: Arc<dyn Backend> = Arc::new(FileBackend::new(dir.join("objects")).unwrap());
+        let chunks = Chunks::new(dir.join("cache"), backend, 8 << 20, 16 << 20).unwrap();
+
+        assert_eq!(chunks.current_pack_seq(), 0);
+        let pack1 = digest(b"pack-1");
+        let m_live = digest(b"live-member");
+        let m_stale = digest(b"stale-member");
+        let m_refreshed = digest(b"refreshed-member");
+        let commit1 = DirectPackCommit {
+            pack: pack1.clone(),
+            members: vec![
+                DirectPackMember {
+                    id: m_live.clone(),
+                    offset: 0,
+                    len: 64,
+                },
+                DirectPackMember {
+                    id: m_stale.clone(),
+                    offset: 64,
+                    len: 64,
+                },
+                DirectPackMember {
+                    id: m_refreshed.clone(),
+                    offset: 128,
+                    len: 64,
+                },
+            ],
+        };
+        assert_eq!(chunks.register_direct_pack(&commit1).unwrap(), 3);
+        let cutoff = chunks.current_pack_seq();
+        assert!(cutoff > 0);
+
+        // Concurrent post-cutoff registration: one brand-new digest plus one
+        // pre-cutoff digest re-referenced by a new upload (must refresh seq).
+        let pack2 = digest(b"pack-2");
+        let m_concurrent = digest(b"concurrent-member");
+        let commit2 = DirectPackCommit {
+            pack: pack2.clone(),
+            members: vec![
+                DirectPackMember {
+                    id: m_concurrent.clone(),
+                    offset: 0,
+                    len: 64,
+                },
+                DirectPackMember {
+                    id: m_refreshed.clone(),
+                    offset: 64,
+                    len: 64,
+                },
+            ],
+        };
+        assert_eq!(chunks.register_direct_pack(&commit2).unwrap(), 1);
+        assert!(chunks.current_pack_seq() > cutoff);
+
+        let live = BTreeSet::from([m_live.clone()]);
+        let removed = chunks
+            .retain_pack_locations_before_seq(&live, cutoff)
+            .unwrap();
+        assert_eq!(removed, 1, "only stale pre-cutoff digest should be pruned");
+        assert!(chunks.has_pack_location(&m_live).unwrap());
+        assert!(!chunks.has_pack_location(&m_stale).unwrap());
+        assert!(
+            chunks.has_pack_location(&m_concurrent).unwrap(),
+            "post-cutoff registration must never be evicted"
+        );
+        assert!(
+            chunks.has_pack_location(&m_refreshed).unwrap(),
+            "existing entry refreshed after cutoff must not be evicted"
+        );
+        // Existing location for `m_refreshed` stays pointing at its original pack1.
+        assert_eq!(
+            chunks.pack_location(&m_refreshed).unwrap().unwrap().pack,
+            pack1
+        );
+
+        // Verify `register_durable_page` also advances pack_seq and protects post-cutoff pages.
+        let cutoff2 = chunks.current_pack_seq();
+        let p_new = digest(b"durable-page-post-cutoff");
+        assert!(chunks
+            .register_durable_page(
+                &p_new,
+                PackedLocation {
+                    pack: pack2.clone(),
+                    offset: 0,
+                    len: 64,
+                },
+                100,
+            )
+            .unwrap());
+        assert!(chunks.current_pack_seq() > cutoff2);
+        let removed2 = chunks
+            .retain_pack_locations_before_seq(&BTreeSet::new(), cutoff2)
+            .unwrap();
+        assert_eq!(removed2, 3);
+        assert!(chunks.has_pack_location(&p_new).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn durable_chunks_snapshot_avoids_base_clone_and_replace_full_preserves_post_snapshot() {
+        let mut dc = DurableChunks::default();
+        let t0 = 1_000_000_000_000u64;
+        let grace_ns = DIRECT_DURABLE_GRACE_NS;
+
+        let base_keys: Vec<String> = (0..1_024).map(|i| format!("base-{i:04}")).collect();
+        assert_eq!(dc.insert_direct_at(base_keys.clone(), 1, t0), 1_024);
+
+        // Snapshot freezes base into an immutable Arc epoch and resets active delta.
+        let snap = dc.snapshot_for_checkpoint();
+        let ptrs_after_snap = dc.frozen_ptrs();
+        assert_eq!(ptrs_after_snap.len(), 1);
+        assert_eq!(snap.frozen_ptrs(), ptrs_after_snap);
+        assert_eq!(dc.direct_delta.len(), 0);
+
+        // Concurrent insert during checkpoint upload must NOT clone the frozen base map.
+        let post_keys = vec!["post-1".to_string(), "post-2".to_string()];
+        assert_eq!(
+            dc.insert_direct_at(post_keys.clone(), 2, t0 + 10 * 1_000_000_000),
+            2
+        );
+        assert_eq!(
+            dc.frozen_ptrs(),
+            ptrs_after_snap,
+            "insert_direct during in-flight checkpoint must not clone frozen base"
+        );
+        assert!(dc.contains("base-0000"));
+        assert!(dc.contains("post-1"));
+        assert!(!snap.contains("post-1"));
+        drop(snap);
+
+        // Within grace window: replace_full keeps frozen base Arc untouched in O(1).
+        let _old_within_grace = dc.replace_full_with_bounds(
+            Arc::new(BTreeSet::from(["in-full".into()])),
+            1,
+            t0 + 60 * 1_000_000_000,
+            grace_ns,
+            100_000,
+        );
+        assert_eq!(
+            dc.frozen_ptrs(),
+            ptrs_after_snap,
+            "replace_full inside grace window must retain frozen Arc without cloning"
+        );
+        assert!(dc.contains("in-full"));
+        assert!(dc.contains("base-0512"));
+        assert!(dc.contains("post-1"));
+        assert!(dc.contains("post-2"));
+
+        // Past grace window for gen=1: base epoch drops in O(1) (returned in old),
+        // while gen=2 post-snapshot entries survive.
+        let old_expired = dc.replace_full_with_bounds(
+            Arc::new(BTreeSet::from(["in-full".into()])),
+            1,
+            t0 + 200 * 1_000_000_000,
+            grace_ns,
+            100_000,
+        );
+        assert_eq!(old_expired.frozen_ptrs(), ptrs_after_snap);
+        assert!(dc.frozen_ptrs().is_empty());
+        assert!(!dc.contains("base-0000"));
+        assert!(!dc.contains("base-1023"));
+        assert!(dc.contains("in-full"));
+        assert!(dc.contains("post-1"));
+        assert!(dc.contains("post-2"));
+
+        // Verify O(1) whole-epoch eviction under large cap drops oldest covered
+        // epoch while preserving newer-gen epochs.
+        let mut cap_dc = DurableChunks::default();
+        let epoch1: Vec<String> = (0..3_000).map(|i| format!("e1-{i:04}")).collect();
+        let epoch2: Vec<String> = (0..3_000).map(|i| format!("e2-{i:04}")).collect();
+        cap_dc.insert_direct_at(epoch1, 1, t0);
+        let _snap1 = cap_dc.snapshot_for_checkpoint();
+        cap_dc.insert_direct_at(epoch2, 2, t0 + 1_000_000_000);
+        let _snap2 = cap_dc.snapshot_for_checkpoint();
+        let e2_ptr = cap_dc.frozen_ptrs()[1];
+        drop(_snap1);
+        drop(_snap2);
+        let evicted = cap_dc.replace_full_with_bounds(
+            Arc::new(BTreeSet::new()),
+            1,
+            t0 + 10 * 1_000_000_000,
+            grace_ns,
+            4_500,
+        );
+        assert_eq!(evicted.frozen_ptrs().len(), 1);
+        assert_eq!(cap_dc.frozen_ptrs(), vec![e2_ptr]);
+        assert!(!cap_dc.contains("e1-0000"));
+        assert!(cap_dc.contains("e2-0000"));
+        assert_eq!(cap_dc.direct_len(), 3_000);
+    }
+
+    #[test]
+    fn wave4_durable_chunks_shared_arc_50k_no_clone_and_o1_epoch_eviction() {
+        let mut dc = DurableChunks::default();
+        let t0 = 1_000_000_000_000u64;
+        let grace_ns = DIRECT_DURABLE_GRACE_NS;
+
+        // Seed 50,000 entries spanning t0..t0+10s; auto-rotation creates bounded frozen epochs.
+        let batch_a: Vec<String> = (0..25_000).map(|i| format!("a-{i:06}")).collect();
+        let batch_b: Vec<String> = (0..25_000).map(|i| format!("b-{i:06}")).collect();
+        dc.insert_direct_at(batch_a, 1, t0);
+        dc.insert_direct_at(batch_b, 5, t0 + 10 * 1_000_000_000);
+
+        // Concurrent GC / checkpoint snapshot holds a second `Arc` ref to every frozen epoch.
+        let gc_snap = dc.snapshot_for_checkpoint();
+        let ptrs_before = dc.frozen_ptrs();
+        assert!(ptrs_before.len() >= 2);
+        assert_eq!(gc_snap.frozen_ptrs(), ptrs_before);
+
+        // Advance time so the epochs are past grace (`t0 + 200s`), while `checkpoint_gen = 2`:
+        // - batch_a (max_gen = 1 <= 2, max_ts expired) drops in O(1) into `old`!
+        // - batch_b (max_gen = 5 > 2, shared Arc strong_count == 2) MUST NOT clone its 25k HashMap!
+        let old = dc.replace_full_with_bounds(
+            Arc::new(BTreeSet::from(["in-full".into()])),
+            2,
+            t0 + 200 * 1_000_000_000,
+            grace_ns,
+            DIRECT_DURABLE_MAX_ENTRIES,
+        );
+        assert!(
+            !old.frozen_ptrs().is_empty(),
+            "wholly-expired shared epoch must move into deferred_drop in O(1)"
+        );
+        assert!(!dc.contains("a-000000"));
+        assert!(dc.contains("b-000000"));
+        assert!(dc.contains("b-024999"));
+        assert!(dc.contains("in-full"));
+        // Surviving shared epoch pointer MUST be identical (zero clone under fs.lock()!).
+        for ptr in dc.frozen_ptrs() {
+            assert!(
+                ptrs_before.contains(&ptr),
+                "shared frozen epoch must keep its original Arc without cloning"
+            );
+        }
+        // Snapshot still sees all 50,000 entries cleanly while alive.
+        assert!(gc_snap.contains("a-000000"));
+        assert!(gc_snap.contains("b-024999"));
+
+        // Now once checkpoint_gen reaches 5 and grace is expired (even with gc_snap STILL held!),
+        // batch_b moves wholly into `old2` in O(1) without cloning.
+        let ptrs_b = dc.frozen_ptrs();
+        let old2 = dc.replace_full_with_bounds(
+            Arc::new(BTreeSet::from(["in-full".into()])),
+            5,
+            t0 + 220 * 1_000_000_000,
+            grace_ns,
+            DIRECT_DURABLE_MAX_ENTRIES,
+        );
+        assert_eq!(old2.frozen_ptrs(), ptrs_b);
+        assert!(dc.frozen_ptrs().is_empty());
+        assert!(!dc.contains("b-000000"));
+        drop(gc_snap);
+        drop(old);
+        drop(old2);
+
+        // Verify O(1) whole-epoch eviction under production cap even when oldest epoch is <= 1024.
+        let mut cap_dc = DurableChunks::default();
+        let tiny_old: Vec<String> = (0..500).map(|i| format!("tiny-{i:04}")).collect();
+        let big_mid: Vec<String> = (0..4_500).map(|i| format!("mid-{i:04}")).collect();
+        let big_new: Vec<String> = (0..2_000).map(|i| format!("new-{i:04}")).collect();
+        cap_dc.insert_direct_at(tiny_old, 1, t0);
+        let _s1 = cap_dc.snapshot_for_checkpoint();
+        cap_dc.insert_direct_at(big_mid, 2, t0 + 1_000_000_000);
+        let _s2 = cap_dc.snapshot_for_checkpoint();
+        cap_dc.insert_direct_at(big_new, 10, t0 + 2_000_000_000);
+        let _s3 = cap_dc.snapshot_for_checkpoint();
+        let new_ptr = *cap_dc.frozen_ptrs().last().unwrap();
+        // Production cap 5_000: must evict `tiny_old` (500) AND `big_mid` (4_500) whole-epoch in O(1),
+        // never falling through to O(N) scan/clone even though `tiny_old.len() <= 1024`.
+        let evicted = cap_dc.replace_full_with_bounds(
+            Arc::new(BTreeSet::new()),
+            2,
+            t0 + 5 * 1_000_000_000,
+            grace_ns,
+            5_000,
+        );
+        assert_eq!(evicted.frozen_ptrs().len(), 2);
+        assert_eq!(cap_dc.frozen_ptrs(), vec![new_ptr]);
+        assert!(!cap_dc.contains("tiny-0000"));
+        assert!(!cap_dc.contains("mid-0000"));
+        assert!(cap_dc.contains("new-0000"));
+        assert_eq!(cap_dc.direct_len(), 2_000);
     }
 }

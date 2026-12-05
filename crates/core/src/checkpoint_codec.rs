@@ -258,7 +258,13 @@ fn zlib_header_with<'a>(magic: &[u8; 8], bytes: &'a [u8]) -> Result<Option<(usiz
 }
 
 pub(crate) fn logical_size(bytes: &[u8]) -> Result<usize> {
-    Ok(zlib_header(bytes)?.map_or(bytes.len(), |(length, _)| length))
+    if let Some((length, _)) = zlib_header_with(MAGIC, bytes)? {
+        return Ok(length);
+    }
+    if let Some((length, _)) = zlib_header_with(MAGIC_V2, bytes)? {
+        return Ok(length);
+    }
+    Ok(bytes.len())
 }
 
 pub(crate) fn is_v2(bytes: &[u8]) -> bool {
@@ -408,5 +414,19 @@ mod tests {
             wrong_length[MAGIC.len()..HEADER_BYTES].copy_from_slice(&(length as u64).to_le_bytes());
             assert!(decode::<String>(&wrong_length, length).is_err());
         }
+    }
+
+    #[test]
+    fn logical_size_supports_v1_and_v2_headers() {
+        let payload = "dtfs-v021-checkpoint-payload".repeat(64);
+        let plain = serde_json::to_vec(&payload).unwrap();
+        let v1 = encode(&payload, plain.len()).unwrap();
+        let v2 = encode_with_magic(MAGIC_V2, &payload, plain.len()).unwrap();
+        assert!(v1.starts_with(MAGIC));
+        assert!(v2.starts_with(MAGIC_V2));
+        assert_eq!(logical_size(&v1).unwrap(), plain.len());
+        assert_eq!(logical_size(&v2).unwrap(), plain.len());
+        assert!(logical_size(&v2[..HEADER_BYTES - 1]).is_err());
+        assert_eq!(logical_size(b"NOTAMAGIC12345678").unwrap(), 17);
     }
 }

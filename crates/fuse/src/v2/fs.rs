@@ -1,0 +1,11210 @@
+//! Production-grade Linux 6.0–6.18+ Direct-BOS FUSE v2 Filesystem Adapter (`DtfsFuseV2`).
+//!
+//! Architecture invariants:
+//! - **Zero data bytes through `dtfs-server`**: all reads/writes/digests execute
+//!   directly against `DirectDataPlane` (embedded `dtfs_clientd::write_buf::DataEngine`
+//!   or optional shared external `dtfs-clientd` over DTF1 loopback).
+//! - **Async HTTP/2 gRPC metadata only**: uses `dtfs_client::FuseClient` native
+//!   async RPCs on the shared Tokio runtime (starts at 1 HTTP/2 connection, scales
+//!   on demand up to `rpc_max_connections`).
+//! - **64-shard metadata & handle tables**: zero global mutexes; no `std::sync::RwLock`
+//!   guard is ever held across `.await`.
+//! - **Red-Line #2 compliance**: `FUSE_PASSTHROUGH` (6.9+) is strictly gated to
+//!   `O_RDONLY`, non-`O_DIRECT`, zero active writers, zero dirty/pending chunks,
+//!   and complete single-chunk Tier-3 NVMe CAS files; `setattr(size|mtime)`,
+//!   `fallocate`, `fsync`, and `copy_file_range` enforce strict per-inode ordering
+//!   barriers.
+//! - **Adaptive coherence (`CoherenceMode`)**: supports runtime `SingleWriter` ↔
+//!   `SharedCoherent` transitions (`recall_to_shared`, `promote_single_writer`,
+//!   `apply_remote_invalidation`, `apply_full_resync`).
+
+use super::abi::{
+    mode_to_dtype, DirentBuf, FuseAccessIn, FuseAttr, FuseAttrOut, FuseCopyFileRangeIn,
+    FuseCreateIn, FuseCreateOut, FuseDirentPlus, FuseEntryOut, FuseFallocateIn, FuseFlushIn,
+    FuseForgetOne, FuseFsyncIn, FuseGetattrIn, FuseInitConfig, FuseIoctlIn, FuseKstatfs,
+    FuseLseekIn, FuseMkdirIn, FuseMknodIn, FuseOpenIn, FuseOpenOut, FuseReadIn, FuseReleaseIn,
+    FuseSetattrIn, FuseSetxattrIn, FuseStatx, FuseStatxIn, FuseStatxOut, FuseSxTime, FuseWriteIn,
+    NegotiatedCaps, FATTR_ATIME, FATTR_ATIME_NOW, FATTR_CTIME, FATTR_FH, FATTR_GID,
+    FATTR_KILL_SUIDGID, FATTR_LOCKOWNER, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE,
+    FATTR_UID, FICLONE, FICLONERANGE, FOPEN_CACHE_DIR, FOPEN_DIRECT_IO, FOPEN_KEEP_CACHE,
+    FOPEN_NOFLUSH, FOPEN_PARALLEL_DIRECT_WRITES, FOPEN_PASSTHROUGH, FUSE_FSYNC_FDATASYNC,
+    FUSE_OPEN_KILL_SUIDGID, FUSE_RENAME_EXCHANGE, FUSE_ROOT_ID, FUSE_WRITE_KILL_SUIDGID,
+    STATX_BASIC_STATS,
+};
+use super::coherence::{
+    extract_coherence_listen_from_status, resolve_coherence_endpoints, spawn_coherence_tasks,
+    wire_to_local_mode, CoherenceClient, CoherenceClientConfig, CoherenceTarget,
+    RegisterLeaseOutcome,
+};
+use super::data_plane::{DataPlaneMode, DirectDataPlane};
+use super::dev_fuse::{
+    BoxFuture, FuseHandler, FuseNotifier, FuseSession, FuseSessionConfig, IoctlReply, ReadReply,
+    RequestContext, XattrReply,
+};
+use super::dtf1_client::Dtf1DataClient;
+use super::http_obs::{serve_http_obs, CapsSnapshot, HttpObsState};
+use super::meta_cache::{
+    CompactDirEntry, CompactStat, DirLookupResult, InodeMeta, MetaCache, MetaCacheConfig,
+    OpenIoMode, META_CACHE_SHARDS,
+};
+use super::metrics::FuseV2Metrics;
+use super::mount::{FuseMount, MountConfig};
+use super::passthrough::{can_use_passthrough, PassthroughManager, DEFAULT_MAX_PASSTHROUGH_FDS};
+use bytes::Bytes;
+use dtfs_client::{
+    AsyncMetaBatcher, ClaimGrant, CookieEntry, FileStat, FuseClient, MetaOp, MetaOutcome,
+    CLAIM_RENEW_INTERVAL,
+};
+use dtfs_clientd::bos_pool::BosPool;
+use dtfs_clientd::cache::CacheManager;
+use dtfs_clientd::config::Config as ClientdConfig;
+use dtfs_clientd::meta_client::MetaClient;
+use dtfs_clientd::metrics::Metrics as ClientdMetrics;
+use dtfs_clientd::write_buf::DataEngine;
+use dtfs_core::direct::DirectMtimeMode;
+use dtfs_core::model::{CHUNK, DIGEST_XATTR};
+use dtfs_core::{now_ns, Error, Result};
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::net::TcpListener;
+use tokio::sync::{oneshot, watch, Notify};
+
+const DEFAULT_BLKSIZE: u32 = 4096;
+const SPLICE_MIN_READ_BYTES: u32 = 32 * 1024;
+const LIST_COOKIE_PAGE_LIMIT: u32 = 1024;
+const RECALL_TOTAL_BUDGET: Duration = Duration::from_millis(1_100);
+const RECALL_SYNCFS_TIMEOUT: Duration = Duration::from_millis(450);
+const RECALL_INFLIGHT_DRAIN_TIMEOUT: Duration = Duration::from_millis(150);
+const FULL_RESYNC_KERNEL_INVAL_CAP: usize = 4096;
+const NOTIFY_QUEUE_CAP: usize = 4096;
+const BG_TASK_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const CLAIM_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_COHERENCE_LEASE_TTL_SECS: u64 = 60;
+const SHARED_COHERENT_MAX_TTL: Duration = Duration::from_millis(50);
+const SINGLE_WRITER_MAX_TTL: Duration = Duration::from_secs(30);
+const CLOSE_BATCH_MAX_ITEMS: usize = 64;
+const CLOSE_BATCH_FLUSH_WINDOW: Duration = Duration::from_millis(2);
+/// Constant kernel `FuseEntryOut.generation` (DTFS never reuses inode numbers;
+/// changing `FuseEntryOut.generation` for a live inode causes Linux `fuse_iget`
+/// to mark the inode stale). Content version tracking lives in `MetaCache`.
+const FUSE_INODE_INCARNATION: u64 = 1;
+
+/// Runtime cache-coherence mode for [`DtfsFuseV2`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CoherenceMode {
+    /// Single-writer / exclusive fast mode: full `metadata_ttl` (up to 30s),
+    /// directory & negative caching, `FOPEN_KEEP_CACHE`, `FOPEN_CACHE_DIR`,
+    /// `FUSE_PASSTHROUGH`, and `ReadPlanCache` hits.
+    SingleWriter = 0,
+    /// Multi-client coherent mode: short TTL (<= 200ms), flush on `FLUSH`/`RELEASE`,
+    /// generation-verified reads (`min_generation = Some(u64::MAX)`), no negative
+    /// dentry caching, no `FOPEN_CACHE_DIR`, and no stale `FOPEN_KEEP_CACHE` on clean RO opens.
+    SharedCoherent = 1,
+}
+
+impl CoherenceMode {
+    #[inline]
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::SingleWriter,
+            _ => Self::SharedCoherent,
+        }
+    }
+
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SingleWriter => "single_writer",
+            Self::SharedCoherent => "shared_coherent",
+        }
+    }
+}
+
+/// Complete runtime configuration for mounting [`DtfsFuseV2`].
+#[derive(Debug, Clone)]
+pub struct FuseV2Config {
+    /// HTTP endpoint for `/api/v1/direct/*` metadata calls (e.g. `http://127.0.0.1:7940`).
+    pub meta_http_endpoint: String,
+    /// gRPC endpoint for `dtfs.fuse.v1.Fuse` metadata calls (e.g. `http://127.0.0.1:7941`).
+    pub meta_grpc_endpoint: String,
+    /// Bearer token for authenticating against both gRPC and `/api/v1/direct/*`.
+    pub token: String,
+    /// Remote subtree path to mount (default `"/"`).
+    pub root_path: String,
+    /// Local host mountpoint directory.
+    pub mountpoint: PathBuf,
+    /// Pass `allow_other` to `mount(2)` / `fusermount3`.
+    pub allow_other: bool,
+    /// Mount filesystem read-only (`MS_RDONLY` / `ro`).
+    pub read_only: bool,
+    /// Acquire exclusive mount claim lease and fence `DirectCommitBatchRequest` via `(mount_id, claim_epoch)`.
+    pub exclusive: bool,
+    /// When `true` (server configured with `fsync=memory` & `--allow-weakened-fsync`),
+    /// `FSYNC`/`SYNCFS` completes BOS PUT + `commit-batch` durability via `DirectDataPlane::flush`
+    /// and skips the server `Fsync` RPC.
+    pub fsync_memory: bool,
+    /// Embedded in-process `DataEngine` (default) or external `dtfs-clientd` loopback address.
+    pub data_plane_mode: DataPlaneMode,
+    /// Configuration for the embedded `dtfs_clientd::write_buf::DataEngine`.
+    pub clientd_config: ClientdConfig,
+    /// Base metadata entry/attr TTL (capped at 30s in `SingleWriter`, 200ms in `SharedCoherent`).
+    pub metadata_ttl: Duration,
+    /// Maximum cached inodes across the 64 `MetaCache` shards.
+    pub max_inodes: usize,
+    /// Maximum cached directory entries across the 64 `MetaCache` shards.
+    pub max_dir_entries: usize,
+    /// Number of cloned `/dev/fuse` worker threads (default `available_parallelism().clamp(4, 16)`).
+    pub fuse_workers: usize,
+    /// Kernel `max_background` pending async FUSE requests (default 128).
+    pub max_background: u16,
+    /// Kernel `congestion_threshold` (default 96).
+    pub congestion_threshold: u16,
+    /// Request `FUSE_WRITEBACK_CACHE` when kernel supports it (default true).
+    pub writeback_cache: bool,
+    /// Request `FUSE_SPLICE_READ | FUSE_SPLICE_WRITE | FUSE_SPLICE_MOVE` (default true).
+    pub splice: bool,
+    /// Request Linux 6.9+ `FUSE_PASSTHROUGH` (auto-negotiated, active on 6.9+ only).
+    pub passthrough: bool,
+    /// Request Linux 6.14+ `FUSE_OVER_IO_URING` (auto-negotiated, active on 6.14+ only).
+    pub io_uring: bool,
+    /// Kernel request timeout in seconds on Linux 6.13+ (`FUSE_REQUEST_TIMEOUT`, default 300).
+    pub request_timeout_secs: u16,
+    /// Maximum pooled HTTP/2 gRPC connections (starts at 1, scales on demand; default 4).
+    pub rpc_max_connections: usize,
+    /// Maximum concurrent in-flight gRPC metadata RPCs (default 64).
+    pub rpc_concurrency: usize,
+    /// Per-RPC timeout for gRPC metadata calls (default 30s).
+    pub rpc_timeout: Duration,
+    /// Optional embedded HTTP observability listener (`GET /healthz`, `/metrics`, `/debug/*`).
+    pub metrics_listen: Option<SocketAddr>,
+    /// Optional explicit adaptive coherence endpoint (`http://ip:port`, or `"off"` to disable).
+    /// When `None`, auto-discovers `coherence_listen` from gRPC `Status.extras_json` and falls
+    /// back to `meta_http_endpoint` (gracefully disabling on legacy v0.2 404/405/501 servers).
+    pub coherence_endpoint: Option<String>,
+    /// Requested coherence lease TTL in seconds (`15..=300`, default `60`).
+    pub coherence_lease_ttl_secs: u64,
+    /// Initial cache coherence mode (`SingleWriter` when `exclusive`, else `SharedCoherent`).
+    pub initial_coherence_mode: CoherenceMode,
+}
+
+impl Default for FuseV2Config {
+    fn default() -> Self {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(4, 16);
+        Self {
+            meta_http_endpoint: "http://127.0.0.1:7940".to_owned(),
+            meta_grpc_endpoint: "http://127.0.0.1:7941".to_owned(),
+            token: String::new(),
+            root_path: "/".to_owned(),
+            mountpoint: PathBuf::new(),
+            allow_other: false,
+            read_only: false,
+            exclusive: false,
+            fsync_memory: false,
+            data_plane_mode: DataPlaneMode::Embedded,
+            clientd_config: ClientdConfig::default().with_compact_embedded_ram_defaults(),
+            metadata_ttl: Duration::from_secs(1),
+            max_inodes: 262_144,
+            max_dir_entries: 524_288,
+            fuse_workers: workers,
+            max_background: 128,
+            congestion_threshold: 96,
+            writeback_cache: false,
+            splice: true,
+            passthrough: false,
+            io_uring: false,
+            request_timeout_secs: 300,
+            rpc_max_connections: 4,
+            rpc_concurrency: 64,
+            rpc_timeout: Duration::from_secs(30),
+            metrics_listen: None,
+            coherence_endpoint: None,
+            coherence_lease_ttl_secs: DEFAULT_COHERENCE_LEASE_TTL_SECS,
+            initial_coherence_mode: CoherenceMode::SharedCoherent,
+        }
+    }
+}
+
+impl FuseV2Config {
+    /// Construct a `FuseV2Config` with sensible defaults for the given endpoints and mountpoint.
+    pub fn new(
+        meta_http_endpoint: impl Into<String>,
+        meta_grpc_endpoint: impl Into<String>,
+        token: impl Into<String>,
+        mountpoint: impl Into<PathBuf>,
+        cache_dir: impl Into<String>,
+    ) -> Self {
+        let http = meta_http_endpoint.into();
+        let tok = token.into();
+        let clientd_config =
+            ClientdConfig::for_embedded_compact(http.clone(), tok.clone(), cache_dir);
+        Self {
+            meta_http_endpoint: http,
+            meta_grpc_endpoint: meta_grpc_endpoint.into(),
+            token: tok,
+            mountpoint: mountpoint.into(),
+            clientd_config,
+            ..Self::default()
+        }
+    }
+}
+
+struct InflightWriteGuard<'a> {
+    fs: &'a DtfsFuseV2,
+}
+
+impl<'a> InflightWriteGuard<'a> {
+    fn enter(fs: &'a DtfsFuseV2) -> Self {
+        fs.inflight_writes.fetch_add(1, Ordering::AcqRel);
+        fs.inflight_writes_seq.fetch_add(1, Ordering::Relaxed);
+        Self { fs }
+    }
+}
+
+impl Drop for InflightWriteGuard<'_> {
+    fn drop(&mut self) {
+        if self.fs.inflight_writes.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.fs.inflight_writes_zero.notify_waiters();
+        }
+    }
+}
+
+impl CoherenceTarget for DtfsFuseV2 {
+    fn coherence_mode(&self) -> CoherenceMode {
+        DtfsFuseV2::coherence_mode(self)
+    }
+
+    fn metrics(&self) -> &Arc<FuseV2Metrics> {
+        DtfsFuseV2::metrics(self)
+    }
+
+    fn set_coherence_epoch(&self, epoch: u64) {
+        DtfsFuseV2::set_coherence_epoch(self, epoch);
+    }
+
+    fn recall_to_shared(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(DtfsFuseV2::recall_to_shared(self))
+    }
+
+    fn promote_single_writer(&self) {
+        DtfsFuseV2::promote_single_writer(self);
+    }
+
+    fn apply_remote_invalidation(&self, ino: u64, parent_ino: Option<u64>, name: Option<&str>) {
+        DtfsFuseV2::apply_remote_invalidation(self, ino, parent_ino, name);
+    }
+
+    fn apply_full_resync(&self) {
+        DtfsFuseV2::apply_full_resync(self);
+        // When coherence detects a server restart or lost lease, wake the
+        // exclusive claim renewal loop immediately so the mount re-claims its
+        // exclusive root within milliseconds rather than waiting up to 30s.
+        self.claim_renew_notify.notify_one();
+    }
+}
+
+#[derive(Debug, Clone)]
+struct OpenHandle {
+    remote_ino: u64,
+    remote_fh: u64,
+    flags: u32,
+    write_opened: bool,
+    direct_io: bool,
+    io_mode: OpenIoMode,
+    dirty_written: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone)]
+struct BufferedDirPage {
+    after_cookie: u64,
+    next_cookie: u64,
+    eof: bool,
+    entries: Arc<Vec<CompactDirEntry>>,
+}
+
+#[derive(Debug, Clone)]
+struct DirHandle {
+    remote_ino: u64,
+    cached_page: Arc<Mutex<Option<BufferedDirPage>>>,
+}
+
+struct CloseBatchState {
+    queue: Vec<u64>,
+    inflight_batches: usize,
+    drain_requested: bool,
+    closed: bool,
+}
+
+/// Background coalescing close batcher that packs up to 64 `MetaOp::Close { fh }`
+/// operations (or a 2ms aggregation window) into a single `MetadataBatch` gRPC RPC.
+struct CloseBatcher {
+    meta: Arc<FuseClient>,
+    state: Mutex<CloseBatchState>,
+    active: AtomicBool,
+    /// Wakes the worker from idle when the first item arrives or drain/stop is requested.
+    wakeup: Notify,
+    /// Wakes the worker early out of the 2ms aggregation window ONLY when batch size hits
+    /// `CLOSE_BATCH_MAX_ITEMS` or `drain()` / `stop_and_drain()` is requested.
+    flush_now: Notify,
+    drained: Notify,
+}
+
+impl CloseBatcher {
+    fn new(meta: Arc<FuseClient>) -> Arc<Self> {
+        Arc::new(Self {
+            meta,
+            state: Mutex::new(CloseBatchState {
+                queue: Vec::new(),
+                inflight_batches: 0,
+                drain_requested: false,
+                closed: false,
+            }),
+            active: AtomicBool::new(false),
+            wakeup: Notify::new(),
+            flush_now: Notify::new(),
+            drained: Notify::new(),
+        })
+    }
+
+    #[inline]
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// Idempotently start the single background worker task on `handle`.
+    fn start(self: &Arc<Self>, handle: &tokio::runtime::Handle) {
+        if self.active.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let this = Arc::clone(self);
+        handle.spawn(async move {
+            this.run_loop().await;
+        });
+    }
+
+    /// Enqueue a `remote_fh` for batched closing. Returns `false` if the batcher is not active
+    /// or has already been stopped.
+    fn enqueue(&self, remote_fh: u64) -> bool {
+        if remote_fh == 0 {
+            return true;
+        }
+        if !self.is_active() {
+            return false;
+        }
+        let (wake_idle, wake_window) = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.closed {
+                return false;
+            }
+            let was_empty = st.queue.is_empty();
+            st.queue.push(remote_fh);
+            let len = st.queue.len();
+            (
+                was_empty || st.drain_requested,
+                len == CLOSE_BATCH_MAX_ITEMS || st.drain_requested,
+            )
+        };
+        if wake_idle {
+            self.wakeup.notify_one();
+        }
+        if wake_window {
+            self.flush_now.notify_one();
+        }
+        true
+    }
+
+    #[inline]
+    fn is_drained(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.queue.is_empty() && st.inflight_batches == 0
+    }
+
+    /// Immediately flush all queued closes and wait until every in-flight batch completes.
+    async fn drain(&self) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.queue.is_empty() && st.inflight_batches == 0 {
+                return;
+            }
+            st.drain_requested = true;
+        }
+        self.wakeup.notify_one();
+        self.flush_now.notify_one();
+
+        loop {
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let fallback_batch = {
+                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if st.queue.is_empty() && st.inflight_batches == 0 {
+                    st.drain_requested = false;
+                    return;
+                }
+                if !self.is_active() && !st.queue.is_empty() {
+                    let take = st.queue.len().min(CLOSE_BATCH_MAX_ITEMS);
+                    let batch: Vec<u64> = st.queue.drain(..take).collect();
+                    st.inflight_batches += 1;
+                    Some(batch)
+                } else {
+                    None
+                }
+            };
+
+            if let Some(batch) = fallback_batch {
+                self.flush_batch(batch).await;
+                continue;
+            }
+
+            self.wakeup.notify_one();
+            self.flush_now.notify_one();
+            notified.await;
+        }
+    }
+
+    /// Stop accepting new enqueues, drain all queued & in-flight batches, and terminate the worker.
+    async fn stop_and_drain(&self) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.closed = true;
+            st.drain_requested = true;
+        }
+        self.wakeup.notify_one();
+        self.flush_now.notify_one();
+        self.drain().await;
+    }
+
+    async fn run_loop(self: Arc<Self>) {
+        loop {
+            let idle_wait = self.wakeup.notified();
+            tokio::pin!(idle_wait);
+            idle_wait.as_mut().enable();
+
+            let window_wait = self.flush_now.notified();
+            tokio::pin!(window_wait);
+            window_wait.as_mut().enable();
+
+            let (batch, should_wait_window, is_closed) = {
+                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if !st.queue.is_empty()
+                    && (st.queue.len() >= CLOSE_BATCH_MAX_ITEMS || st.drain_requested || st.closed)
+                {
+                    let take = st.queue.len().min(CLOSE_BATCH_MAX_ITEMS);
+                    let batch: Vec<u64> = st.queue.drain(..take).collect();
+                    st.inflight_batches += 1;
+                    (Some(batch), false, st.closed)
+                } else if !st.queue.is_empty() {
+                    (None, true, st.closed)
+                } else {
+                    if st.inflight_batches == 0 && st.drain_requested {
+                        st.drain_requested = false;
+                        self.drained.notify_waiters();
+                    }
+                    (None, false, st.closed)
+                }
+            };
+
+            if let Some(batch) = batch {
+                self.flush_batch(batch).await;
+                continue;
+            }
+
+            if is_closed {
+                self.active.store(false, Ordering::Release);
+                self.drained.notify_waiters();
+                break;
+            }
+
+            if should_wait_window {
+                let _ = tokio::time::timeout(CLOSE_BATCH_FLUSH_WINDOW, window_wait).await;
+                let batch = {
+                    let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    if st.queue.is_empty() {
+                        None
+                    } else {
+                        let take = st.queue.len().min(CLOSE_BATCH_MAX_ITEMS);
+                        let batch: Vec<u64> = st.queue.drain(..take).collect();
+                        st.inflight_batches += 1;
+                        Some(batch)
+                    }
+                };
+                if let Some(batch) = batch {
+                    self.flush_batch(batch).await;
+                }
+            } else {
+                idle_wait.await;
+            }
+        }
+    }
+
+    async fn flush_batch(&self, fhs: Vec<u64>) {
+        if !fhs.is_empty() {
+            let ops: Vec<MetaOp> = fhs.iter().map(|&fh| MetaOp::Close { fh }).collect();
+            if self.meta.async_metadata_batch(ops).await.is_err() {
+                for fh in fhs {
+                    let _ = self.meta.async_close(fh).await;
+                }
+            }
+        }
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.inflight_batches = st.inflight_batches.saturating_sub(1);
+        if st.queue.is_empty() && st.inflight_batches == 0 {
+            st.drain_requested = false;
+            self.drained.notify_waiters();
+        }
+    }
+}
+
+/// Commands executed sequentially by the single dedicated `dtfs-fuse-notify` OS thread.
+enum NotifyCmd {
+    InvalInode {
+        notifier: FuseNotifier,
+        fuse_ino: u64,
+        off: i64,
+        len: i64,
+    },
+    InvalEntry {
+        notifier: FuseNotifier,
+        parent_fuse_ino: u64,
+        name: Vec<u8>,
+        force_unhash: bool,
+    },
+    InvalInodeBatch {
+        notifier: FuseNotifier,
+        fuse_inos: Vec<u64>,
+    },
+}
+
+#[derive(Default)]
+struct NotifyWorkerState {
+    tx: Option<mpsc::SyncSender<NotifyCmd>>,
+    join: Option<std::thread::JoinHandle<()>>,
+    stopped: bool,
+}
+
+/// Bounded, non-blocking dispatcher backed by ONE dedicated `dtfs-fuse-notify` OS thread
+/// (`sync_channel(4096)`). Eliminates Tokio `spawn_blocking` thread storms during coherence
+/// invalidation bursts while guaranteeing coherence event consumption never deadlocks.
+#[derive(Default)]
+struct NotifyDispatcher {
+    state: Mutex<NotifyWorkerState>,
+}
+
+impl NotifyDispatcher {
+    fn send(&self, cmd: NotifyCmd, metrics: &FuseV2Metrics) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.stopped {
+            return;
+        }
+        if st.tx.is_none() {
+            let (tx, rx) = mpsc::sync_channel::<NotifyCmd>(NOTIFY_QUEUE_CAP);
+            match std::thread::Builder::new()
+                .name("dtfs-fuse-notify".to_owned())
+                .spawn(move || {
+                    while let Ok(cmd) = rx.recv() {
+                        match cmd {
+                            NotifyCmd::InvalInode {
+                                notifier,
+                                fuse_ino,
+                                off,
+                                len,
+                            } => {
+                                let _ = notifier.inval_inode(fuse_ino, off, len);
+                            }
+                            NotifyCmd::InvalEntry {
+                                notifier,
+                                parent_fuse_ino,
+                                name,
+                                force_unhash,
+                            } => {
+                                let _ = notifier.inval_entry(parent_fuse_ino, &name, force_unhash);
+                            }
+                            NotifyCmd::InvalInodeBatch {
+                                notifier,
+                                fuse_inos,
+                            } => {
+                                for fuse_ino in fuse_inos {
+                                    if let Err(e) = notifier.inval_inode(fuse_ino, 0, 0) {
+                                        if matches!(
+                                            e.raw_os_error(),
+                                            Some(libc::ENODEV | libc::ESHUTDOWN)
+                                        ) {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }) {
+                Ok(jh) => {
+                    st.tx = Some(tx);
+                    st.join = Some(jh);
+                }
+                Err(_) => {
+                    metrics.notify_inval_dropped.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+        if let Some(ref tx) = st.tx {
+            match tx.try_send(cmd) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(_)) => {
+                    metrics.notify_inval_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    st.tx = None;
+                    metrics.notify_inval_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    fn take_for_shutdown(&self) -> Option<std::thread::JoinHandle<()>> {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.stopped = true;
+        // Dropping `tx` closes the bounded channel so `dtfs-fuse-notify` exits cleanly.
+        st.tx = None;
+        st.join.take()
+    }
+
+    fn stop_blocking(&self) {
+        if let Some(jh) = self.take_for_shutdown() {
+            let _ = jh.join();
+        }
+    }
+
+    async fn stop_async(&self) {
+        if let Some(jh) = self.take_for_shutdown() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = jh.join();
+            })
+            .await;
+        }
+    }
+
+    #[cfg(test)]
+    fn is_running(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.tx.is_some() && st.join.is_some()
+    }
+}
+
+/// High-performance Linux 6.0–6.18+ Direct-BOS FUSE v2 filesystem handler.
+pub struct DtfsFuseV2 {
+    cfg: FuseV2Config,
+    meta: Arc<FuseClient>,
+    meta_batcher: AsyncMetaBatcher,
+    data_plane: Arc<DirectDataPlane>,
+    meta_cache: Arc<MetaCache>,
+    passthrough: Arc<PassthroughManager>,
+    metrics: Arc<FuseV2Metrics>,
+    remote_root_ino: u64,
+    mount_id: u64,
+    coherence_mode: AtomicU8,
+    coherence_lease_epoch: AtomicU64,
+    coherence_endpoint: RwLock<Option<String>>,
+    coherence_epoch_cb: RwLock<Option<Arc<dyn Fn(u64) + Send + Sync>>>,
+    inflight_writes: AtomicU64,
+    inflight_writes_seq: AtomicU64,
+    inflight_writes_zero: Notify,
+    claim_degraded: Arc<AtomicBool>,
+    claim_renew_notify: Arc<Notify>,
+    caps: RwLock<Option<NegotiatedCaps>>,
+    notifier: RwLock<Option<FuseNotifier>>,
+    notify_worker: NotifyDispatcher,
+    endmount_done: AtomicBool,
+    init_tx: Mutex<Option<oneshot::Sender<NegotiatedCaps>>>,
+    next_fh: AtomicU64,
+    handles: [RwLock<HashMap<u64, OpenHandle>>; META_CACHE_SHARDS],
+    dir_handles: [RwLock<HashMap<u64, DirHandle>>; META_CACHE_SHARDS],
+    known_dirs: [RwLock<HashSet<u64>>; META_CACHE_SHARDS],
+    parent_map: [RwLock<HashMap<u64, u64>>; META_CACHE_SHARDS],
+    /// Lazily opened server pin handles (`remote_ino -> pin_remote_fh`) for files opened
+    /// via zero-RPC `try_open_sync` that are unlinked/overwritten or recalled to `SharedCoherent`.
+    pinned_remote_fhs: [RwLock<HashMap<u64, u64>>; META_CACHE_SHARDS],
+    /// Background coalescing close batcher (`MetadataBatch(Close)`).
+    close_batcher: Arc<CloseBatcher>,
+    /// Staged `O_TMPFILE` inodes not yet published via `FUSE_LINK`.
+    unlinked_tmpfiles: RwLock<HashSet<u64>>,
+    /// Exact count of `unlinked_tmpfiles` enabling zero-lock skip on normal `link`/`release`.
+    unlinked_tmpfiles_count: AtomicUsize,
+}
+
+impl Drop for DtfsFuseV2 {
+    fn drop(&mut self) {
+        self.notify_worker.stop_blocking();
+    }
+}
+
+impl DtfsFuseV2 {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        cfg: FuseV2Config,
+        meta: Arc<FuseClient>,
+        data_plane: Arc<DirectDataPlane>,
+        passthrough: Arc<PassthroughManager>,
+        metrics: Arc<FuseV2Metrics>,
+        remote_root_ino: u64,
+        mount_id: u64,
+        claim_degraded: Arc<AtomicBool>,
+        init_tx: Option<oneshot::Sender<NegotiatedCaps>>,
+    ) -> Self {
+        let meta_cache = Arc::new(MetaCache::new(MetaCacheConfig {
+            max_inodes: cfg.max_inodes.max(256),
+            max_dir_entries: cfg.max_dir_entries.max(512),
+            default_ttl: cfg.metadata_ttl,
+            ..MetaCacheConfig::default()
+        }));
+        let initial_mode = cfg.initial_coherence_mode;
+        metrics.coherence_mode_shared.store(
+            u64::from(initial_mode == CoherenceMode::SharedCoherent),
+            Ordering::Relaxed,
+        );
+        let close_batcher = CloseBatcher::new(Arc::clone(&meta));
+        let meta_batcher = AsyncMetaBatcher::with_default_inflight(Arc::clone(&meta));
+        Self {
+            cfg,
+            meta,
+            meta_batcher,
+            data_plane,
+            meta_cache,
+            passthrough,
+            metrics,
+            remote_root_ino,
+            mount_id,
+            coherence_mode: AtomicU8::new(initial_mode as u8),
+            coherence_lease_epoch: AtomicU64::new(0),
+            coherence_endpoint: RwLock::new(None),
+            coherence_epoch_cb: RwLock::new(None),
+            inflight_writes: AtomicU64::new(0),
+            inflight_writes_seq: AtomicU64::new(0),
+            inflight_writes_zero: Notify::new(),
+            claim_degraded,
+            claim_renew_notify: Arc::new(Notify::new()),
+            caps: RwLock::new(None),
+            notifier: RwLock::new(None),
+            notify_worker: NotifyDispatcher::default(),
+            endmount_done: AtomicBool::new(false),
+            init_tx: Mutex::new(init_tx),
+            next_fh: AtomicU64::new(1),
+            handles: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            dir_handles: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            known_dirs: std::array::from_fn(|_| RwLock::new(HashSet::new())),
+            parent_map: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            pinned_remote_fhs: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            close_batcher,
+            unlinked_tmpfiles: RwLock::new(HashSet::new()),
+            unlinked_tmpfiles_count: AtomicUsize::new(0),
+        }
+    }
+
+    /// Start the background `CloseBatcher` task on `handle` (idempotent).
+    pub fn start_close_batcher(&self, handle: &tokio::runtime::Handle) {
+        self.close_batcher.start(handle);
+    }
+
+    pub fn meta_batcher(&self) -> &AsyncMetaBatcher {
+        &self.meta_batcher
+    }
+
+    #[inline]
+    fn endmount_done(&self) -> bool {
+        self.endmount_done.load(Ordering::Acquire)
+    }
+
+    pub fn metrics(&self) -> &Arc<FuseV2Metrics> {
+        &self.metrics
+    }
+
+    pub fn data_plane(&self) -> &Arc<DirectDataPlane> {
+        &self.data_plane
+    }
+
+    pub fn meta_cache(&self) -> &Arc<MetaCache> {
+        &self.meta_cache
+    }
+
+    pub fn remote_root_ino(&self) -> u64 {
+        self.remote_root_ino
+    }
+
+    pub fn mount_id(&self) -> u64 {
+        self.mount_id
+    }
+
+    /// Current runtime coherence mode (`SingleWriter` or `SharedCoherent`).
+    #[inline]
+    pub fn coherence_mode(&self) -> CoherenceMode {
+        CoherenceMode::from_u8(self.coherence_mode.load(Ordering::Acquire))
+    }
+
+    pub fn set_coherence_endpoint(&self, endpoint: Option<String>) {
+        *self
+            .coherence_endpoint
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = endpoint;
+    }
+
+    pub fn set_coherence_epoch_cb(&self, cb: Arc<dyn Fn(u64) + Send + Sync>) {
+        *self
+            .coherence_epoch_cb
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(cb);
+    }
+
+    pub fn set_coherence_epoch(&self, epoch: u64) {
+        self.coherence_lease_epoch.store(epoch, Ordering::Release);
+        self.metrics
+            .coherence_lease_epoch
+            .store(epoch, Ordering::Release);
+        let cb = self
+            .coherence_epoch_cb
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(f) = cb {
+            f(epoch);
+        }
+    }
+
+    pub fn coherence_lease_epoch(&self) -> u64 {
+        self.coherence_lease_epoch.load(Ordering::Acquire)
+    }
+
+    async fn drain_inflight_writes(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let notified = self.inflight_writes_zero.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.inflight_writes.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let _ = tokio::time::timeout(deadline - now, notified).await;
+        }
+    }
+
+    /// Spawn `data_plane.flush(0, true)` on a dedicated Tokio task and await its completion
+    /// up to `deadline`. If the recall budget expires first, the spawned task is detached so
+    /// it continues safely to completion in the background without ever dropping popped dirty
+    /// buffers or leaving `DataEngine::state.inflight` stuck.
+    async fn flush_data_plane_bounded(&self, deadline: Instant) -> Result<()> {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(Error::new(libc::ETIMEDOUT, "recall flush exceeded budget"));
+        }
+        let dp = Arc::clone(&self.data_plane);
+        let (done_tx, mut done_rx) = oneshot::channel::<Result<()>>();
+        tokio::spawn(async move {
+            let res = dp.flush(0, true).await;
+            if let Err(Err(e)) = done_tx.send(res) {
+                eprintln!(
+                    "dtfs-fuse v2 detached recall flush error (errno {}): {}",
+                    e.code, e.message
+                );
+            }
+        });
+        match tokio::time::timeout(rem, &mut done_rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(Error::new(libc::EIO, "recall flush task aborted")),
+            Err(_) => Err(Error::new(libc::ETIMEDOUT, "recall flush exceeded budget")),
+        }
+    }
+
+    /// Demote to `SharedCoherent`, clear `complete_dirs` / `no_security_xattrs` / negative
+    /// dentries, lazily pin open unpinned FDs, drain `CloseBatcher`, trigger a bounded
+    /// best-effort `syncfs(2)` on the mountpoint so kernel `FUSE_WRITEBACK_CACHE` dirty pages
+    /// flush down to userspace, drain in-flight `FUSE_WRITE` handlers, and run a bounded
+    /// cancel-safe `data_plane.flush(0, true)` barrier within [`RECALL_TOTAL_BUDGET`].
+    pub async fn recall_to_shared(&self) -> Result<()> {
+        let deadline = Instant::now() + RECALL_TOTAL_BUDGET;
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+
+        self.coherence_mode
+            .store(CoherenceMode::SharedCoherent as u8, Ordering::Release);
+        self.metrics
+            .coherence_mode_shared
+            .store(1, Ordering::Release);
+        self.passthrough.set_enabled(false);
+        self.meta_cache.clear_all_complete_dirs();
+        self.meta_cache.clear_all_no_security_xattrs();
+        self.meta_cache.clear_all_negatives();
+
+        // Pin any zero-RPC `try_open_sync` handles so server open-unlink / lease tracking
+        // observes every live descriptor before transitioning to SharedCoherent.
+        for ino in self.meta_cache.unpinned_open_inodes() {
+            let rem = remaining();
+            if rem.is_zero() {
+                return Err(Error::new(libc::ETIMEDOUT, "recall flush exceeded budget"));
+            }
+            if tokio::time::timeout(rem, self.ensure_open_inode_pinned(ino))
+                .await
+                .is_err()
+            {
+                return Err(Error::new(libc::ETIMEDOUT, "recall flush exceeded budget"));
+            }
+        }
+
+        // Drain queued batched closes before flushing data (spawned for cancel-safety).
+        if !self.close_batcher.is_drained() {
+            let rem = remaining();
+            if rem.is_zero() {
+                return Err(Error::new(libc::ETIMEDOUT, "recall flush exceeded budget"));
+            }
+            let cb = Arc::clone(&self.close_batcher);
+            let mut drain_task = tokio::spawn(async move { cb.drain().await });
+            if tokio::time::timeout(rem, &mut drain_task).await.is_err() {
+                return Err(Error::new(libc::ETIMEDOUT, "recall flush exceeded budget"));
+            }
+        }
+
+        // Best-effort bounded kernel syncfs so FUSE_WRITEBACK_CACHE dirty pages
+        // reach our userspace DataEngine before the durable flush barrier runs.
+        let mut syncfs_timed_out = false;
+        let mp = self.cfg.mountpoint.clone();
+        if !mp.as_os_str().is_empty() {
+            let rem = remaining();
+            if rem.is_zero() {
+                return Err(Error::new(libc::ETIMEDOUT, "recall flush exceeded budget"));
+            }
+            let sync_budget = RECALL_SYNCFS_TIMEOUT.min(rem);
+            let sync_task = tokio::task::spawn_blocking(move || {
+                if let Ok(file) = std::fs::File::open(&mp) {
+                    unsafe {
+                        let _ = libc::syncfs(file.as_raw_fd());
+                    }
+                }
+            });
+            if tokio::time::timeout(sync_budget, sync_task).await.is_err() {
+                syncfs_timed_out = true;
+            }
+        }
+
+        // Wait for bounce-copied FUSE_WRITE handlers dispatched by syncfs to enter DataEngine.
+        let rem = remaining();
+        if rem.is_zero() {
+            return Err(Error::new(libc::ETIMEDOUT, "recall flush exceeded budget"));
+        }
+        self.drain_inflight_writes(RECALL_INFLIGHT_DRAIN_TIMEOUT.min(rem))
+            .await;
+
+        let seq_before = self.inflight_writes_seq.load(Ordering::Acquire);
+        self.flush_data_plane_bounded(deadline).await?;
+        if self.inflight_writes_seq.load(Ordering::Acquire) != seq_before {
+            let rem = remaining();
+            if rem.is_zero() {
+                return Err(Error::new(libc::ETIMEDOUT, "recall flush exceeded budget"));
+            }
+            self.drain_inflight_writes(Duration::from_millis(50).min(rem))
+                .await;
+            self.flush_data_plane_bounded(deadline).await?;
+        }
+
+        // Final fast drain catches any racing `try_release_sync` that entered just before recall.
+        if !self.close_batcher.is_drained() {
+            let rem = remaining();
+            if rem.is_zero() {
+                return Err(Error::new(libc::ETIMEDOUT, "recall flush exceeded budget"));
+            }
+            let cb = Arc::clone(&self.close_batcher);
+            let mut final_drain = tokio::spawn(async move { cb.drain().await });
+            if tokio::time::timeout(rem, &mut final_drain).await.is_err() {
+                return Err(Error::new(libc::ETIMEDOUT, "recall flush exceeded budget"));
+            }
+        }
+        if syncfs_timed_out {
+            // Do not falsely ACK `flushed: true` to the server when kernel syncfs timed out.
+            return Err(Error::new(libc::ETIMEDOUT, "recall syncfs timed out"));
+        }
+        Ok(())
+    }
+
+    /// Promote back to `SingleWriter` fast mode (restoring negotiated `FUSE_PASSTHROUGH`
+    /// only on read-only mounts where writeback cache is inactive).
+    pub fn promote_single_writer(&self) {
+        self.coherence_mode
+            .store(CoherenceMode::SingleWriter as u8, Ordering::Release);
+        self.metrics
+            .coherence_mode_shared
+            .store(0, Ordering::Release);
+        let enable_pt = self.caps_snapshot_raw().is_some_and(|c| {
+            c.passthrough
+                && self.cfg.passthrough
+                && self.cfg.read_only
+                && !c.writeback_cache
+                && matches!(self.cfg.data_plane_mode, DataPlaneMode::Embedded)
+        });
+        self.passthrough.set_enabled(enable_pt);
+    }
+
+    /// Apply a targeted remote invalidation for `ino` (and optional `(parent_ino, name)`):
+    /// skips foreign / untracked inodes and directories (eliminating multi-tenant foreign-PVC
+    /// `FUSE_NOTIFY_INVAL_*` storms), and for tracked entries invalidates `MetaCache` (including
+    /// negative dentries & parent dir snapshots), drops `ReadPlanCache` via
+    /// `data_plane.invalidate`, and notifies the Linux kernel via `FUSE_NOTIFY_INVAL_INODE` +
+    /// optional `FUSE_NOTIFY_INVAL_ENTRY`.
+    pub fn apply_remote_invalidation(
+        &self,
+        ino: u64,
+        parent_ino: Option<u64>,
+        name: Option<&str>,
+    ) {
+        if ino != 0 {
+            let is_dirty = self.data_plane.has_dirty_inode(ino);
+            let tracked = ino == self.remote_root_ino
+                || self.meta_cache.has_inode(ino)
+                || self.is_known_dir(ino)
+                || is_dirty;
+            if tracked {
+                self.meta_cache.invalidate_inode(ino);
+                if !is_dirty && !self.data_plane.has_dirty_inode(ino) {
+                    self.meta_cache.clear_local_overrides(ino, None);
+                }
+                self.data_plane.invalidate(ino);
+                if let Some(fuse_ino) = self.to_fuse_ino(ino) {
+                    self.notify_inval_inode_async(fuse_ino, 0, 0);
+                }
+            }
+        }
+        if let Some(p) = parent_ino {
+            if p != 0 {
+                let parent_tracked = p == self.remote_root_ino
+                    || self.is_known_dir(p)
+                    || self.meta_cache.has_inode(p)
+                    || self.meta_cache.is_dir_complete(p)
+                    || self.meta_cache.get_dir_snapshot(p).is_some()
+                    || name.is_some_and(|n| {
+                        self.meta_cache.lookup_child_any(p, n).is_some()
+                            || matches!(
+                                self.meta_cache.lookup_child(p, n),
+                                DirLookupResult::Negative
+                            )
+                    });
+                if parent_tracked {
+                    self.meta_cache.invalidate_inode(p);
+                    if let Some(n) = name {
+                        self.meta_cache.remove_child(p, n, false);
+                    } else {
+                        self.meta_cache.invalidate_dir(p);
+                    }
+                    // Evict Linux FOPEN_CACHE_DIR readdir cache and refresh dir mtime/nlink.
+                    if let Some(parent_fuse) = self.to_fuse_ino(p) {
+                        self.notify_inval_inode_async(parent_fuse, 0, 0);
+                        if let Some(n) = name {
+                            self.notify_inval_entry_async(
+                                parent_fuse,
+                                n.as_bytes().to_vec(),
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Full clean cache resynchronization: invalidates all clean `MetaCache` inodes and
+    /// cached directories while preserving open handles/barriers/dirty writes, clears
+    /// all `ReadPlanCache` entries via `data_plane.invalidate(0)`, and pushes bounded
+    /// `FUSE_NOTIFY_INVAL_INODE` notifications to drop kernel page/attr/dir caches.
+    pub fn apply_full_resync(&self) {
+        let mut to_notify: Vec<u64> = Vec::new();
+        for ino in self
+            .meta_cache
+            .collect_inodes_up_to(FULL_RESYNC_KERNEL_INVAL_CAP, |ino| {
+                !self.data_plane.has_dirty_inode(ino)
+            })
+        {
+            if to_notify.len() >= FULL_RESYNC_KERNEL_INVAL_CAP {
+                break;
+            }
+            if let Some(fuse_ino) = self.to_fuse_ino(ino) {
+                to_notify.push(fuse_ino);
+            }
+        }
+        for shard in &self.known_dirs {
+            if to_notify.len() >= FULL_RESYNC_KERNEL_INVAL_CAP {
+                break;
+            }
+            let g = shard.read().unwrap_or_else(|p| p.into_inner());
+            for &dir_ino in g.iter() {
+                if to_notify.len() >= FULL_RESYNC_KERNEL_INVAL_CAP {
+                    break;
+                }
+                if let Some(fuse_ino) = self.to_fuse_ino(dir_ino) {
+                    to_notify.push(fuse_ino);
+                }
+            }
+        }
+        to_notify.sort_unstable();
+        to_notify.dedup();
+
+        self.clear_clean_meta();
+        self.data_plane.invalidate(0);
+
+        if !to_notify.is_empty() {
+            if let Some(notifier) = self.notifier() {
+                self.notify_worker.send(
+                    NotifyCmd::InvalInodeBatch {
+                        notifier,
+                        fuse_inos: to_notify,
+                    },
+                    &self.metrics,
+                );
+            }
+        }
+    }
+
+    /// Invalidate all clean cached inode metadata and directory caches without
+    /// disturbing open file handles, per-inode barriers, or dirty writeback state.
+    pub fn clear_clean_meta(&self) {
+        self.meta_cache.clear_all_complete_dirs();
+        self.meta_cache.clear_all_no_security_xattrs();
+        self.meta_cache.clear_all_negatives();
+        self.meta_cache
+            .invalidate_clean_inodes(|ino| !self.data_plane.has_dirty_inode(ino));
+        for shard in &self.known_dirs {
+            let dirs: Vec<u64> = {
+                let mut g = shard.write().unwrap_or_else(|p| p.into_inner());
+                g.drain().collect()
+            };
+            for dir_ino in dirs {
+                self.meta_cache.invalidate_dir(dir_ino);
+            }
+        }
+    }
+
+    /// Synchronous inline `FUSE_WRITE` fast path (zero `BufPool` swap, zero `rt.spawn`,
+    /// zero `Box::pin`).
+    ///
+    /// Executes ONLY when all durability, coherence, privilege-clearing, and ordering
+    /// invariants hold without blocking:
+    /// - writable mount & healthy claim lease,
+    /// - `FUSE_WRITEBACK_CACHE` active (kernel resolves `O_APPEND` offsets locally and buffered
+    ///   writes do not require immediate BOS flush),
+    /// - `CoherenceMode::SingleWriter` (re-checked after entering `InflightWriteGuard` so
+    ///   `recall_to_shared` strictly drains & flushes any concurrent inline write),
+    /// - non-`O_DIRECT`, non-`O_SYNC`, non-`O_DSYNC` (both `req.flags` and open-time `handle.flags`),
+    /// - `(req.write_flags & FUSE_WRITE_KILL_SUIDGID) == 0`,
+    /// - if `FUSE_HANDLE_KILLPRIV_V2` is active and `!data.is_empty()`, `security.capability`
+    ///   is already proven absent in `SingleWriter` `MetaCache`,
+    /// - non-blocking per-inode `inode_barrier(remote_ino).try_read()` succeeds,
+    /// - `DirectDataPlane::try_write_sync` completes synchronously (`Some(...)`).
+    pub fn try_write_sync(
+        &self,
+        ctx: RequestContext,
+        req: FuseWriteIn,
+        data: &[u8],
+    ) -> Option<std::result::Result<u32, i32>> {
+        if let Err(errno) = self.check_writable() {
+            return Some(Err(errno));
+        }
+        if !self.is_writeback_active() || self.coherence_mode() != CoherenceMode::SingleWriter {
+            return None;
+        }
+        if (req.write_flags & FUSE_WRITE_KILL_SUIDGID) != 0 {
+            return None;
+        }
+        let handle = self.get_handle(req.fh);
+        let effective_flags = if req.flags != 0 {
+            req.flags as i32
+        } else {
+            handle.as_ref().map_or(0, |h| h.flags) as i32
+        };
+        let direct_io = handle.as_ref().is_some_and(|h| h.direct_io)
+            || (effective_flags & libc::O_DIRECT) != 0;
+        let sync_flags = (effective_flags & (libc::O_SYNC | libc::O_DSYNC)) != 0
+            || handle
+                .as_ref()
+                .is_some_and(|h| (h.flags as i32 & (libc::O_SYNC | libc::O_DSYNC)) != 0);
+        if direct_io || sync_flags {
+            return None;
+        }
+
+        let remote_ino = self.to_remote_ino(ctx.nodeid);
+        if !data.is_empty()
+            && self.is_handle_killpriv_v2_active()
+            && !self.has_cached_no_security_capability(remote_ino)
+        {
+            return None;
+        }
+
+        // Linearize against `recall_to_shared`: enter `InflightWriteGuard` (bumping both
+        // `inflight_writes` and `inflight_writes_seq`) BEFORE re-checking `SingleWriter` so
+        // recall either waits for this write or we observe `SharedCoherent` and bail cleanly.
+        let _inflight_write = InflightWriteGuard::enter(self);
+        if self.coherence_mode() != CoherenceMode::SingleWriter {
+            return None;
+        }
+
+        let barrier = self.meta_cache.inode_barrier(remote_ino);
+        let _write_shared_guard = barrier.try_read().ok()?;
+
+        let now = now_ns();
+        let res = self.data_plane.try_write_sync(
+            remote_ino,
+            req.offset,
+            data,
+            DirectMtimeMode::Set,
+            now,
+            self.mount_id,
+        )?;
+        match res {
+            Ok(written) => {
+                if let Some(h) = &handle {
+                    h.dirty_written.store(true, Ordering::Release);
+                }
+                self.meta_cache.note_local_write(
+                    remote_ino,
+                    req.offset.saturating_add(written as u64),
+                    now,
+                );
+                Some(Ok(written as u32))
+            }
+            Err(e) => Some(Err(errno_from_core(&e))),
+        }
+    }
+
+    /// Build a JSON-serializable snapshot of negotiated Linux 6.x capabilities for `/debug/caps`.
+    pub fn caps_snapshot(&self) -> CapsSnapshot {
+        let caps_opt = self.caps_snapshot_raw();
+        let cloned_queues = self.metrics.fuse_cloned_queues.load(Ordering::Relaxed);
+        let coherence_mode = self.coherence_mode().as_str().to_owned();
+        let coherence_lease_epoch = self.coherence_lease_epoch.load(Ordering::Acquire);
+        let coherence_stream_connected = self
+            .metrics
+            .coherence_stream_connected
+            .load(Ordering::Acquire)
+            != 0;
+        let coherence_endpoint = self
+            .coherence_endpoint
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let data_plane_mode = self.data_plane.mode_name().to_owned();
+        match caps_opt {
+            Some(c) => {
+                let flags = (c.negotiated_flags & 0xFFFF_FFFF) as u32;
+                let flags2 = (c.negotiated_flags >> 32) as u32;
+                let transport = if c.over_io_uring
+                    && self.cfg.io_uring
+                    && self.metrics.fuse_cap_io_uring.load(Ordering::Relaxed) != 0
+                {
+                    "io_uring"
+                } else {
+                    "cloned_dev_fuse"
+                };
+                CapsSnapshot {
+                    abi_major: c.kernel_major,
+                    abi_minor: c.negotiated_minor,
+                    kernel_minor: c.kernel_minor,
+                    flags,
+                    flags2,
+                    negotiated_flags_hex: format!("0x{:016x}", c.negotiated_flags),
+                    init_ext: c.init_ext,
+                    max_pages: c.max_pages,
+                    max_write: c.max_write,
+                    max_readahead: c.max_readahead,
+                    max_background: c.max_background,
+                    congestion_threshold: c.congestion_threshold,
+                    transport: transport.to_owned(),
+                    splice: c.splice_read || c.splice_write,
+                    passthrough: c.passthrough && self.passthrough.is_enabled(),
+                    io_uring: transport == "io_uring",
+                    writeback: c.writeback_cache,
+                    readdirplus: c.do_readdirplus,
+                    parallel_dirops: c.parallel_dirops,
+                    cache_symlinks: c.cache_symlinks,
+                    explicit_inval: c.explicit_inval_data,
+                    handle_killpriv_v2: c.handle_killpriv_v2,
+                    expire_only: c.has_expire_only,
+                    direct_io_allow_mmap: c.direct_io_allow_mmap,
+                    atomic_o_trunc: c.atomic_o_trunc,
+                    statx: c.supports_statx,
+                    tmpfile: c.supports_tmpfile,
+                    syncfs: c.supports_syncfs,
+                    request_timeout: c.request_timeout,
+                    coherence_mode,
+                    coherence_lease_epoch,
+                    coherence_stream_connected,
+                    coherence_endpoint,
+                    data_plane_mode,
+                    cloned_queues,
+                }
+            }
+            None => CapsSnapshot {
+                abi_major: 7,
+                abi_minor: 0,
+                kernel_minor: 0,
+                flags: 0,
+                flags2: 0,
+                negotiated_flags_hex: "0x0000000000000000".to_owned(),
+                init_ext: false,
+                max_pages: 0,
+                max_write: 0,
+                max_readahead: 0,
+                max_background: 0,
+                congestion_threshold: 0,
+                transport: "uninitialized".to_owned(),
+                splice: false,
+                passthrough: false,
+                io_uring: false,
+                writeback: false,
+                readdirplus: false,
+                parallel_dirops: false,
+                cache_symlinks: false,
+                explicit_inval: false,
+                handle_killpriv_v2: false,
+                expire_only: false,
+                direct_io_allow_mmap: false,
+                atomic_o_trunc: false,
+                statx: false,
+                tmpfile: false,
+                syncfs: false,
+                request_timeout: 0,
+                coherence_mode,
+                coherence_lease_epoch,
+                coherence_stream_connected,
+                coherence_endpoint,
+                data_plane_mode,
+                cloned_queues,
+            },
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal helpers
+    // -----------------------------------------------------------------------
+
+    #[inline]
+    fn shard_idx(id: u64) -> usize {
+        (id as usize) & (META_CACHE_SHARDS - 1)
+    }
+
+    #[inline]
+    fn to_remote_ino(&self, fuse_ino: u64) -> u64 {
+        if fuse_ino == FUSE_ROOT_ID {
+            self.remote_root_ino
+        } else {
+            fuse_ino
+        }
+    }
+
+    #[inline]
+    fn to_fuse_ino(&self, remote_ino: u64) -> Option<u64> {
+        if remote_ino == self.remote_root_ino {
+            Some(FUSE_ROOT_ID)
+        } else if remote_ino == FUSE_ROOT_ID {
+            // Global `/` lies outside a `--root /subdir` mount; never alias it to FUSE_ROOT_ID.
+            None
+        } else {
+            Some(remote_ino)
+        }
+    }
+
+    #[inline]
+    fn check_claim_healthy(&self) -> std::result::Result<(), i32> {
+        if self.claim_degraded.load(Ordering::Acquire) {
+            Err(libc::ESTALE)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Return the notifier used to trigger an immediate exclusive claim renewal
+    /// (e.g. right after coherence detects a server restart).
+    pub(crate) fn claim_renew_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.claim_renew_notify)
+    }
+
+    #[inline]
+    fn check_writable(&self) -> std::result::Result<(), i32> {
+        self.check_claim_healthy()?;
+        if self.cfg.read_only {
+            Err(libc::EROFS)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[inline]
+    fn effective_ttl(&self) -> Duration {
+        match self.coherence_mode() {
+            CoherenceMode::SingleWriter => self.cfg.metadata_ttl.min(SINGLE_WRITER_MAX_TTL),
+            CoherenceMode::SharedCoherent => self.cfg.metadata_ttl.min(SHARED_COHERENT_MAX_TTL),
+        }
+    }
+
+    #[inline]
+    fn negative_ttl(&self) -> Duration {
+        match self.coherence_mode() {
+            CoherenceMode::SingleWriter => (self.effective_ttl() / 2).min(Duration::from_secs(2)),
+            CoherenceMode::SharedCoherent => Duration::ZERO,
+        }
+    }
+
+    #[inline]
+    fn caps_snapshot_raw(&self) -> Option<NegotiatedCaps> {
+        self.caps.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    #[inline]
+    fn notifier(&self) -> Option<FuseNotifier> {
+        self.notifier
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Dispatch `FUSE_NOTIFY_INVAL_INODE` to the single dedicated `dtfs-fuse-notify` OS thread
+    /// via a bounded non-blocking `sync_channel(4096)` so kernel notifications NEVER spawn
+    /// Tokio blocking threads or deadlock against `inode_lock` / coherence consumption.
+    fn notify_inval_inode_async(&self, fuse_ino: u64, off: i64, len: i64) {
+        if let Some(notifier) = self.notifier() {
+            self.notify_worker.send(
+                NotifyCmd::InvalInode {
+                    notifier,
+                    fuse_ino,
+                    off,
+                    len,
+                },
+                &self.metrics,
+            );
+        }
+    }
+
+    /// Dispatch `FUSE_NOTIFY_INVAL_ENTRY` to the single dedicated `dtfs-fuse-notify` OS thread
+    /// via the bounded non-blocking `sync_channel(4096)`.
+    fn notify_inval_entry_async(&self, parent_fuse_ino: u64, name: Vec<u8>, force_unhash: bool) {
+        if let Some(notifier) = self.notifier() {
+            self.notify_worker.send(
+                NotifyCmd::InvalEntry {
+                    notifier,
+                    parent_fuse_ino,
+                    name,
+                    force_unhash,
+                },
+                &self.metrics,
+            );
+        }
+    }
+
+    #[inline]
+    fn meta_batch_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var_os("DTFS_META_BATCH").as_deref() != Some(std::ffi::OsStr::new("0"))
+        })
+    }
+
+    /// Submit one metadata mutation via `AsyncMetaBatcher`, falling back to `single` ONLY
+    /// when the op provably did not execute (`ENOSYS` unsupported server/op or per-item
+    /// admission `EAGAIN`/`EBUSY`). Ambiguous transport failures are NEVER replayed.
+    async fn batch_or_single<T, F, Fut>(
+        &self,
+        op: MetaOp,
+        map: impl FnOnce(MetaOutcome) -> std::result::Result<T, i32>,
+        single: F,
+    ) -> std::result::Result<T, i32>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = std::result::Result<T, i32>>,
+    {
+        if !Self::meta_batch_enabled() {
+            return single().await;
+        }
+        match self.meta_batcher.submit(op).await {
+            Ok(item) if item.errno == 0 => map(item),
+            Ok(item) if matches!(item.errno, libc::ENOSYS | libc::EAGAIN | libc::EBUSY) => {
+                single().await
+            }
+            Ok(item) => Err(if (1..=4095).contains(&item.errno) {
+                item.errno
+            } else {
+                libc::EIO
+            }),
+            Err(e) if e.code == libc::ENOSYS => single().await,
+            Err(e) => Err(errno_from_client(&e)),
+        }
+    }
+
+    async fn batch_stat_or_single<F, Fut>(
+        &self,
+        op: MetaOp,
+        single: F,
+    ) -> std::result::Result<FileStat, i32>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = std::result::Result<FileStat, i32>>,
+    {
+        self.batch_or_single(op, |item| item.stat.ok_or(libc::EPROTO), single)
+            .await
+    }
+
+    async fn batch_ok_or_single<F, Fut>(
+        &self,
+        op: MetaOp,
+        single: F,
+    ) -> std::result::Result<(), i32>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = std::result::Result<(), i32>>,
+    {
+        self.batch_or_single(op, |_| Ok(()), single).await
+    }
+
+    #[inline]
+    fn is_writeback_active(&self) -> bool {
+        self.caps_snapshot_raw()
+            .map_or(self.cfg.writeback_cache, |c| c.writeback_cache)
+    }
+
+    #[inline]
+    fn is_dont_mask_active(&self) -> bool {
+        self.caps_snapshot_raw().is_some_and(|c| c.dont_mask)
+    }
+
+    #[inline]
+    fn is_posix_acl_active(&self) -> bool {
+        self.caps_snapshot_raw().is_some_and(|c| c.posix_acl)
+    }
+
+    #[inline]
+    fn is_handle_killpriv_v2_active(&self) -> bool {
+        self.caps_snapshot_raw()
+            .map_or(true, |c| c.handle_killpriv_v2)
+    }
+
+    /// True if `SingleWriter` metadata cache already proves `remote_ino` has no
+    /// `security.capability` xattr (either `no_security_xattrs == true` or a fresh
+    /// negative cache entry for `"security.capability"`).
+    #[inline]
+    fn has_cached_no_security_capability(&self, remote_ino: u64) -> bool {
+        self.coherence_mode() == CoherenceMode::SingleWriter
+            && (self.meta_cache.has_no_security_xattrs(remote_ino)
+                || matches!(
+                    self.meta_cache.get_xattr(remote_ino, "security.capability"),
+                    Some(None)
+                ))
+    }
+
+    /// Best-effort clear of `security.capability` xattr for `FUSE_HANDLE_KILLPRIV_V2`.
+    ///
+    /// Fast path (~10 ns, 0 RPCs): in `SingleWriter` mode, every freshly created inode
+    /// and every inode that previously returned `ENODATA` has `no_security_xattrs == true`
+    /// (or cached negative `security.capability`), returning immediately with zero RPCs.
+    async fn kill_security_capability_if_present(&self, remote_ino: u64) {
+        if !self.is_handle_killpriv_v2_active() {
+            return;
+        }
+        if self.has_cached_no_security_capability(remote_ino) {
+            return;
+        }
+        let is_single_writer = self.coherence_mode() == CoherenceMode::SingleWriter;
+        let cache_negative_cap = || {
+            if is_single_writer {
+                if let Some(m) = self.meta_cache.get_inode_any(remote_ino) {
+                    self.meta_cache.put_xattr(
+                        remote_ino,
+                        "security.capability".to_owned(),
+                        None,
+                        m.generation,
+                    );
+                }
+            }
+        };
+        match self
+            .meta
+            .async_removexattr(remote_ino, b"security.capability")
+            .await
+        {
+            Ok(()) => {
+                // Invalidate cached xattrs (we don't mark `no_security_xattrs = true` here
+                // because other `security.*` xattrs may remain; negative `security.capability`
+                // still hits the zero-RPC fast path).
+                self.meta_cache.invalidate_xattrs(remote_ino);
+                cache_negative_cap();
+            }
+            Err(e) if matches!(e.code, libc::ENODATA | libc::ENOSYS | libc::ENOTSUP) => {
+                cache_negative_cap();
+                if is_single_writer {
+                    self.meta_cache.mark_no_security_xattrs_if_absent(remote_ino);
+                }
+            }
+            Err(e) if e.code == libc::EPERM => {
+                // Non-root DTFS tokens cannot remove `security.*` xattrs; probe once with
+                // `getxattr` so absent capability is cached in `SingleWriter` (0 RPCs after).
+                if is_single_writer
+                    && matches!(
+                        self.meta
+                            .async_getxattr(remote_ino, b"security.capability")
+                            .await,
+                        Err(ge) if matches!(ge.code, libc::ENODATA | libc::ENOSYS | libc::ENOTSUP)
+                    )
+                {
+                    cache_negative_cap();
+                    self.meta_cache.mark_no_security_xattrs_if_absent(remote_ino);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Clear `S_ISUID` (and `S_ISGID` when `S_IXGRP` is set) on `remote_ino` when requested
+    /// by `FUSE_WRITE_KILL_SUIDGID` or `FUSE_OPEN_KILL_SUIDGID`.
+    async fn kill_suidgid_if_set(&self, remote_ino: u64) -> Option<FileStat> {
+        let cur_mode = match self.meta_cache.get_inode_mode(remote_ino) {
+            Some(m) => m,
+            None => self.fetch_or_get_inode(remote_ino).await.ok()?.stat.mode,
+        };
+        let clear_mask = kill_suidgid_mask(cur_mode);
+        if clear_mask == 0 {
+            return None;
+        }
+        let new_mode = cur_mode & !clear_mask;
+        if let Ok(st) = self
+            .meta
+            .async_setattr(remote_ino, 0, 1, new_mode, 0, 0, 0, 0, 0)
+            .await
+        {
+            self.record_server_stat(st.clone(), true);
+            Some(st)
+        } else {
+            None
+        }
+    }
+
+    /// Unified Linux `FUSE_HANDLE_KILLPRIV_V2` privilege-clearing helper for `FUSE_WRITE`
+    /// and `FUSE_OPEN(O_TRUNC)`: clears `security.capability` (zero-RPC fast path when absent)
+    /// and strips SUID/SGID when `kill_suidgid` is set.
+    async fn kill_priv_if_needed(&self, remote_ino: u64, kill_suidgid: bool) {
+        self.kill_security_capability_if_present(remote_ino).await;
+        if kill_suidgid {
+            let _ = self.kill_suidgid_if_set(remote_ino).await;
+        }
+    }
+
+    fn apply_umask(&self, mode: u32, umask: u32) -> u32 {
+        if self.is_dont_mask_active() && !self.is_posix_acl_active() {
+            let ifmt = mode & libc::S_IFMT;
+            let perms = (mode & 0o7777) & !umask;
+            ifmt | perms
+        } else {
+            mode
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn is_known_inode(&self, remote_ino: u64) -> bool {
+        self.meta_cache.is_pinned_inode(remote_ino)
+    }
+
+    #[inline]
+    fn is_known_dir(&self, remote_dir_ino: u64) -> bool {
+        let idx = Self::shard_idx(remote_dir_ino);
+        self.known_dirs[idx]
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&remote_dir_ino)
+    }
+
+    fn track_known_dir(&self, remote_dir_ino: u64) {
+        let idx = Self::shard_idx(remote_dir_ino);
+        {
+            let r = self.known_dirs[idx]
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            if r.contains(&remote_dir_ino) {
+                return;
+            }
+        }
+        let mut w = self.known_dirs[idx]
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        w.insert(remote_dir_ino);
+    }
+
+    fn record_parent(&self, child_remote_ino: u64, parent_remote_ino: u64) {
+        let idx = Self::shard_idx(child_remote_ino);
+        {
+            let r = self.parent_map[idx]
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            if r.get(&child_remote_ino) == Some(&parent_remote_ino) {
+                return;
+            }
+        }
+        let mut w = self.parent_map[idx]
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        w.insert(child_remote_ino, parent_remote_ino);
+    }
+
+    fn prune_forgotten_inode(&self, remote_ino: u64) {
+        let idx = Self::shard_idx(remote_ino);
+        self.known_dirs[idx]
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&remote_ino);
+        self.parent_map[idx]
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&remote_ino);
+    }
+
+    fn parent_fuse_ino(&self, remote_ino: u64) -> u64 {
+        if remote_ino == self.remote_root_ino {
+            return FUSE_ROOT_ID;
+        }
+        let idx = Self::shard_idx(remote_ino);
+        let r = self.parent_map[idx]
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        match r.get(&remote_ino).copied() {
+            Some(p) => self.to_fuse_ino(p).unwrap_or(FUSE_ROOT_ID),
+            None => FUSE_ROOT_ID,
+        }
+    }
+
+    fn put_child_cached(&self, parent_remote_ino: u64, name: String, child_remote_ino: u64) {
+        let ttl = self.effective_ttl();
+        if !ttl.is_zero() {
+            self.meta_cache
+                .put_child(parent_remote_ino, name, child_remote_ino, ttl);
+            self.track_known_dir(parent_remote_ino);
+        } else {
+            self.meta_cache.clear_dir_complete(parent_remote_ino);
+        }
+    }
+
+    fn put_child_replace_snapshot_cached(
+        &self,
+        parent_remote_ino: u64,
+        name: String,
+        child_remote_ino: u64,
+    ) {
+        let ttl = self.effective_ttl();
+        self.meta_cache
+            .put_child_replace_snapshot(parent_remote_ino, name, child_remote_ino, ttl);
+        if !ttl.is_zero() {
+            self.track_known_dir(parent_remote_ino);
+        }
+    }
+
+    fn put_child_update_snapshot_cached(
+        &self,
+        parent_remote_ino: u64,
+        name: String,
+        child_remote_ino: u64,
+        dtype: u8,
+    ) {
+        let ttl = self.effective_ttl();
+        let incremental = self.coherence_mode() == CoherenceMode::SingleWriter && !ttl.is_zero();
+        self.meta_cache.put_child_update_snapshot(
+            parent_remote_ino,
+            name,
+            child_remote_ino,
+            dtype,
+            ttl,
+            incremental,
+        );
+        if !ttl.is_zero() {
+            self.track_known_dir(parent_remote_ino);
+        }
+    }
+
+    fn put_negative_cached(&self, parent_remote_ino: u64, name: String) {
+        let ttl = self.negative_ttl();
+        if !ttl.is_zero() {
+            self.meta_cache.put_negative(parent_remote_ino, name, ttl);
+            self.track_known_dir(parent_remote_ino);
+        }
+    }
+
+    /// Record fresh attributes received from `dtfs-server`, detecting remote content
+    /// changes (`mtime_ns`/`size`/`ctime_ns`) and invalidating `DirectDataPlane` +
+    /// kernel page cache when another client mutated a clean inode (strictly gated to
+    /// `SharedCoherent` mode so `SingleWriter` never self-evicts kernel page cache or
+    /// wipes `ReadPlanCache` on writeback mtime jitter / `O_TRUNC` / `unlink` / `rename`).
+    ///
+    /// Preserves the F-1 invariant: never lets a stale server `stat.size` hide a
+    /// larger local writeback `local_size` while `data_plane.has_dirty_inode(ino)`.
+    fn record_server_stat(&self, stat: FileStat, from_local_mutation: bool) -> InodeMeta {
+        self.record_server_stat_inner(stat, from_local_mutation, 0)
+    }
+
+    fn record_server_stat_with_lookup(
+        &self,
+        stat: FileStat,
+        from_local_mutation: bool,
+        lookup_delta: u64,
+    ) -> InodeMeta {
+        self.record_server_stat_inner(stat, from_local_mutation, lookup_delta)
+    }
+
+    /// Variant for `readdir` / `ListCookie` children that caches unpinned `InodeMeta` in `MetaCache`.
+    fn record_server_stat_for_readdir(&self, stat: FileStat) -> InodeMeta {
+        self.record_server_stat_inner(stat, false, 0)
+    }
+
+    fn record_server_stat_inner(
+        &self,
+        mut stat: FileStat,
+        from_local_mutation: bool,
+        lookup_delta: u64,
+    ) -> InodeMeta {
+        let ino = stat.ino;
+        let is_reg = is_reg_stat(&stat);
+        let prev = self.meta_cache.get_inode_any(ino);
+        // Non-regular files (symlinks, directories, fifos, devices) never hold dirty data in DataEngine.
+        let (pending_sz, is_dirty) = if is_reg {
+            let (psz, _pending_flags) = self.data_plane.pending_size_sync(ino);
+            let dirty = psz > 0 || self.data_plane.has_dirty_inode(ino);
+            (psz, dirty)
+        } else {
+            (0, false)
+        };
+        // Reconcile cold lookup/getattr against uncommitted DataEngine bytes
+        // (mirrors kernel `BARRIER_PENDING_SIZE(5)` invariant) so icache eviction
+        // before `commit_data_batch` never poisons `stat.size = 0`.
+        if pending_sz > stat.size {
+            stat.size = pending_sz;
+        }
+
+        let (gen, raw_remote_data_changed) = match &prev {
+            None => (1u64, false),
+            Some(p) => classify_server_stat_change(p, &stat, is_dirty, from_local_mutation),
+        };
+        // In `SingleWriter` mode, the exclusive server lease guarantees zero remote writers
+        // without a `RecallToShared` event: only fire remote invalidations in `SharedCoherent`.
+        let remote_data_changed =
+            raw_remote_data_changed && self.coherence_mode() == CoherenceMode::SharedCoherent;
+
+        if remote_data_changed {
+            if is_reg {
+                self.data_plane.invalidate(ino);
+            }
+            // Safe to clear any old local overrides because `!is_dirty` and a remote
+            // writer updated this inode.
+            self.meta_cache.clear_local_overrides(ino, None);
+            if let Some(fuse_ino) = self.to_fuse_ino(ino) {
+                self.notify_inval_inode_async(fuse_ino, 0, 0);
+            }
+        } else if !is_dirty {
+            // Once server has caught up to our flushed write (or file is clean), drop
+            // redundant local overrides so a subsequent remote truncate is visible.
+            if let Some(p) = &prev {
+                if (p.local_size().is_some() || p.local_mtime_ns().is_some())
+                    && stat.size >= p.local_size().unwrap_or(0)
+                    && (!is_reg || !self.data_plane.has_dirty_inode(ino))
+                {
+                    self.meta_cache.clear_local_overrides(ino, None);
+                }
+            }
+        }
+
+        let (meta, evicted) = self.meta_cache.upsert_inode_and_inc_lookup_returning_evicted(
+            stat,
+            gen,
+            self.effective_ttl(),
+            lookup_delta,
+        );
+        for ev_ino in evicted {
+            self.prune_forgotten_inode(ev_ino);
+        }
+        meta
+    }
+
+    #[inline]
+    fn make_fuse_attr_compact(&self, stat: &CompactStat) -> FuseAttr {
+        let mut eff = *stat;
+        eff.ino = self.to_fuse_ino(eff.ino).unwrap_or(eff.ino);
+        compact_stat_to_fuse_attr(&eff, DEFAULT_BLKSIZE)
+    }
+
+    #[inline]
+    fn make_fuse_statx_compact(&self, stat: &CompactStat) -> FuseStatx {
+        let mut eff = *stat;
+        eff.ino = self.to_fuse_ino(eff.ino).unwrap_or(eff.ino);
+        compact_stat_to_fuse_statx(&eff, DEFAULT_BLKSIZE)
+    }
+
+    #[inline]
+    fn make_entry_out_from_compact(&self, stat: &CompactStat) -> FuseEntryOut {
+        let ttl = self.effective_ttl();
+        let attr = self.make_fuse_attr_compact(stat);
+        FuseEntryOut {
+            nodeid: attr.ino,
+            generation: FUSE_INODE_INCARNATION,
+            entry_valid: ttl.as_secs(),
+            attr_valid: ttl.as_secs(),
+            entry_valid_nsec: ttl.subsec_nanos(),
+            attr_valid_nsec: ttl.subsec_nanos(),
+            attr,
+        }
+    }
+
+    #[inline]
+    fn make_attr_out_from_compact(&self, stat: &CompactStat) -> FuseAttrOut {
+        let ttl = self.effective_ttl();
+        FuseAttrOut {
+            attr_valid: ttl.as_secs(),
+            attr_valid_nsec: ttl.subsec_nanos(),
+            dummy: 0,
+            attr: self.make_fuse_attr_compact(stat),
+        }
+    }
+
+    #[inline]
+    fn make_statx_out_from_compact(&self, stat: &CompactStat) -> FuseStatxOut {
+        let ttl = self.effective_ttl();
+        FuseStatxOut {
+            attr_valid: ttl.as_secs(),
+            attr_valid_nsec: ttl.subsec_nanos(),
+            flags: 0,
+            spare: [0; 2],
+            stat: self.make_fuse_statx_compact(stat),
+        }
+    }
+
+    #[inline]
+    fn make_entry_out(&self, meta: &InodeMeta) -> FuseEntryOut {
+        let eff = meta.effective_compact_stat();
+        self.make_entry_out_from_compact(&eff)
+    }
+
+    #[inline]
+    fn make_attr_out(&self, meta: &InodeMeta) -> FuseAttrOut {
+        let eff = meta.effective_compact_stat();
+        self.make_attr_out_from_compact(&eff)
+    }
+
+    #[inline]
+    fn make_statx_out(&self, meta: &InodeMeta) -> FuseStatxOut {
+        let eff = meta.effective_compact_stat();
+        self.make_statx_out_from_compact(&eff)
+    }
+
+    fn insert_handle(&self, fh: u64, handle: OpenHandle) {
+        let idx = Self::shard_idx(fh);
+        self.handles[idx]
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(fh, handle);
+    }
+
+    fn get_handle(&self, fh: u64) -> Option<OpenHandle> {
+        if fh == 0 {
+            return None;
+        }
+        let idx = Self::shard_idx(fh);
+        self.handles[idx]
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&fh)
+            .cloned()
+    }
+
+    fn remove_handle(&self, fh: u64) -> Option<OpenHandle> {
+        if fh == 0 {
+            return None;
+        }
+        let idx = Self::shard_idx(fh);
+        self.handles[idx]
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&fh)
+    }
+
+    fn lookup_remote_fh(&self, fh: u64) -> u64 {
+        self.get_handle(fh).map_or(0, |h| h.remote_fh)
+    }
+
+    #[inline]
+    fn insert_unlinked_tmpfile(&self, remote_ino: u64) {
+        let inserted = self
+            .unlinked_tmpfiles
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(remote_ino);
+        if inserted {
+            self.unlinked_tmpfiles_count.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn is_unlinked_tmpfile(&self, remote_ino: u64) -> bool {
+        if self.unlinked_tmpfiles_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.unlinked_tmpfiles
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&remote_ino)
+    }
+
+    #[inline]
+    fn remove_unlinked_tmpfile(&self, remote_ino: u64) -> bool {
+        if self.unlinked_tmpfiles_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let removed = self
+            .unlinked_tmpfiles
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&remote_ino);
+        if removed {
+            self.unlinked_tmpfiles_count.fetch_sub(1, Ordering::AcqRel);
+        }
+        removed
+    }
+
+    fn has_pinned_remote_fh(&self, remote_ino: u64) -> bool {
+        let idx = Self::shard_idx(remote_ino);
+        self.pinned_remote_fhs[idx]
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&remote_ino)
+    }
+
+    fn take_pinned_remote_fh(&self, remote_ino: u64) -> Option<u64> {
+        let idx = Self::shard_idx(remote_ino);
+        self.pinned_remote_fhs[idx]
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&remote_ino)
+    }
+
+    fn take_all_pinned_remote_fhs(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        for shard in &self.pinned_remote_fhs {
+            let mut map = shard.write().unwrap_or_else(|p| p.into_inner());
+            out.extend(map.drain().map(|(_, fh)| fh));
+        }
+        out
+    }
+
+    fn enqueue_or_spawn_close(&self, remote_fh: u64) {
+        if remote_fh == 0 {
+            return;
+        }
+        if !self.close_batcher.enqueue(remote_fh) {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let meta = Arc::clone(&self.meta);
+                handle.spawn(async move {
+                    let _ = meta.async_close(remote_fh).await;
+                });
+            }
+        }
+    }
+
+    /// Lazily open a server-side pin handle for an inode that has unpinned zero-RPC
+    /// `try_open_sync` open handles (`total_open > open_server_fhs`), preserving POSIX
+    /// `open-unlink` and cross-client lease visibility.
+    async fn ensure_open_inode_pinned(&self, remote_ino: u64) -> std::result::Result<(), i32> {
+        if !self.meta_cache.has_unpinned_open_handles(remote_ino)
+            || self.has_pinned_remote_fh(remote_ino)
+        {
+            return Ok(());
+        }
+        let writeback = self.is_writeback_active();
+        let pin_fh = match self
+            .meta
+            .async_open(remote_ino, libc::O_RDONLY as u32, writeback)
+            .await
+        {
+            Ok(fh) => fh,
+            Err(e) if e.code == libc::ENOENT => return Ok(()),
+            Err(e) => return Err(errno_from_client(&e)),
+        };
+        let duplicate = {
+            let idx = Self::shard_idx(remote_ino);
+            let mut map = self.pinned_remote_fhs[idx]
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            if map.contains_key(&remote_ino) {
+                true
+            } else {
+                map.insert(remote_ino, pin_fh);
+                false
+            }
+        };
+        if duplicate {
+            let _ = self.meta.async_close(pin_fh).await;
+            return Ok(());
+        }
+        // Re-check after publishing `pin_fh`: if all open handles closed while `async_open`
+        // was in flight, reclaim and close `pin_fh` immediately so it never leaks.
+        if !self.meta_cache.has_open_handles(remote_ino) {
+            if let Some(leaked_fh) = self.take_pinned_remote_fh(remote_ino) {
+                let _ = self.meta.async_close(leaked_fh).await;
+            }
+        }
+        Ok(())
+    }
+
+    fn insert_dir_handle(&self, dh: u64, handle: DirHandle) {
+        let idx = Self::shard_idx(dh);
+        self.dir_handles[idx]
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(dh, handle);
+    }
+
+    fn get_dir_handle(&self, dh: u64) -> Option<DirHandle> {
+        if dh == 0 {
+            return None;
+        }
+        let idx = Self::shard_idx(dh);
+        self.dir_handles[idx]
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&dh)
+            .cloned()
+    }
+
+    fn remove_dir_handle(&self, dh: u64) -> Option<DirHandle> {
+        if dh == 0 {
+            return None;
+        }
+        let idx = Self::shard_idx(dh);
+        self.dir_handles[idx]
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&dh)
+    }
+
+    async fn fetch_or_get_inode(&self, remote_ino: u64) -> std::result::Result<InodeMeta, i32> {
+        if let Some(meta) = self
+            .meta_cache
+            .get_fresh_inode_within(remote_ino, self.effective_ttl())
+        {
+            self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(meta);
+        }
+        self.metrics
+            .meta_cache_misses
+            .fetch_add(1, Ordering::Relaxed);
+        let stat = self
+            .meta
+            .async_stat(remote_ino, false)
+            .await
+            .map_err(|e| errno_from_client(&e))?;
+        Ok(self.record_server_stat(stat, false))
+    }
+
+    fn sync_passthrough_metrics(&self) {
+        let s = self.passthrough.stats();
+        // Use monotonic `fetch_max` on counters so concurrent open/close threads can never
+        // regress Prometheus counters out of order.
+        self.metrics
+            .passthrough_opens
+            .fetch_max(s.opens, Ordering::Relaxed);
+        self.metrics
+            .passthrough_closes
+            .fetch_max(s.closes, Ordering::Relaxed);
+        self.metrics
+            .passthrough_open_errors
+            .fetch_max(s.open_errors, Ordering::Relaxed);
+        self.metrics
+            .passthrough_active
+            .store(s.active, Ordering::Relaxed);
+    }
+
+    /// Zero-copy lookup of cached directory entries from `MetaCache::DirSnapshot`
+    /// (`SingleWriter`) or per-`DIR*` `BufferedDirPage` (`after_cookie > 0`).
+    /// Returns `(entries, start_index)` where every element in `entries[start_index..]`
+    /// has `cookie > after_cookie`.
+    fn try_get_cached_dir_entries(
+        &self,
+        remote_dir_ino: u64,
+        dir_handle: Option<&DirHandle>,
+        after_cookie: u64,
+    ) -> Option<(Arc<Vec<CompactDirEntry>>, usize)> {
+        let is_single_writer = self.coherence_mode() == CoherenceMode::SingleWriter;
+        if is_single_writer {
+            if let Some(snap) = self.meta_cache.get_dir_snapshot(remote_dir_ino) {
+                let start = snap
+                    .iter()
+                    .position(|e| e.cookie > after_cookie)
+                    .unwrap_or(snap.len());
+                return Some((snap, start));
+            }
+        }
+
+        // Buffer the last fetched `ListCookie` page on `DirHandle` across sequential
+        // offsets (`after_cookie > 0`) for this `DIR*` stream, eliminating O(N * 1024)
+        // gRPC amplification on >1024-entry directories while keeping `rewinddir()` fresh.
+        if after_cookie > 0 {
+            if let Some(dh) = dir_handle {
+                let guard = dh.cached_page.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(ref page) = *guard {
+                    if after_cookie >= page.after_cookie {
+                        if let Some(pos) = page.entries.iter().position(|e| e.cookie > after_cookie)
+                        {
+                            return Some((Arc::clone(&page.entries), pos));
+                        }
+                        if page.eof && (page.entries.is_empty() || after_cookie >= page.next_cookie)
+                        {
+                            return Some((Arc::clone(&page.entries), page.entries.len()));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns `(entries, start_index, from_cache)`.
+    async fn fetch_dir_entries(
+        &self,
+        remote_dir_ino: u64,
+        dir_handle: Option<&DirHandle>,
+        after_cookie: u64,
+    ) -> std::result::Result<(Arc<Vec<CompactDirEntry>>, usize, bool), i32> {
+        if let Some((entries, start)) =
+            self.try_get_cached_dir_entries(remote_dir_ino, dir_handle, after_cookie)
+        {
+            self.metrics.dir_cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok((entries, start, true));
+        }
+
+        self.metrics
+            .dir_cache_misses
+            .fetch_add(1, Ordering::Relaxed);
+        // Capture per-directory mutation generation BEFORE issuing `ListCookie` so any
+        // concurrent local mutation/invalidation prevents installing stale completeness/snapshot.
+        let dir_gen_before = self.meta_cache.dir_mutation_gen(remote_dir_ino);
+        let page = self
+            .meta
+            .async_list_cookie(remote_dir_ino, after_cookie, LIST_COOKIE_PAGE_LIMIT)
+            .await
+            .map_err(|e| errno_from_client(&e))?;
+
+        let is_single_writer = self.coherence_mode() == CoherenceMode::SingleWriter;
+        let ttl = self.effective_ttl();
+        let atomic_complete = is_single_writer && after_cookie == 0 && page.eof && !ttl.is_zero();
+
+        let mut entries: Vec<CompactDirEntry> = Vec::with_capacity(page.entries.len());
+        let mut child_pairs: Vec<(String, u64)> = if atomic_complete {
+            Vec::with_capacity(page.entries.len())
+        } else {
+            Vec::new()
+        };
+        for CookieEntry { cookie, name, stat } in page.entries {
+            let meta = self.record_server_stat_for_readdir(stat);
+            let child_ino = meta.stat.ino;
+            if meta.stat.is_dir() {
+                self.record_parent(child_ino, remote_dir_ino);
+            }
+            let dtype = mode_to_dtype(meta.stat.effective_mode()) as u8;
+            if atomic_complete {
+                child_pairs.push((name.clone(), child_ino));
+            }
+            entries.push(CompactDirEntry {
+                cookie,
+                ino: child_ino,
+                name: name.into_boxed_str(),
+                dtype,
+            });
+        }
+
+        let entries_arc = Arc::new(entries);
+
+        if atomic_complete {
+            // Atomically evict OTHER parents first, install ALL children + `DirSnapshot` +
+            // `complete_dirs` under ONE shard write lock (fixes live `#89761` false ENOENT race).
+            if self.meta_cache.populate_complete_dir_atomic(
+                remote_dir_ino,
+                &child_pairs,
+                Some(Arc::clone(&entries_arc)),
+                dir_gen_before,
+                ttl,
+            ) {
+                self.track_known_dir(remote_dir_ino);
+            }
+        } else if !ttl.is_zero() && self.meta_cache.dir_mutation_gen(remote_dir_ino) == dir_gen_before
+        {
+            for item in entries_arc.iter() {
+                self.put_child_cached(remote_dir_ino, item.name.to_string(), item.ino);
+            }
+        }
+
+        if let Some(dh) = dir_handle {
+            let mut guard = dh.cached_page.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = Some(BufferedDirPage {
+                after_cookie,
+                next_cookie: page.next_cookie,
+                eof: page.eof,
+                entries: Arc::clone(&entries_arc),
+            });
+        }
+
+        Ok((entries_arc, 0, false))
+    }
+
+    /// Synchronous inline `FUSE_READDIR` / `FUSE_READDIRPLUS` fast path (zero `rt.spawn`,
+    /// zero gRPC RPCs) when `DirSnapshot` or `BufferedDirPage` hits AND (for `plus == true`)
+    /// every emitted child's fresh `InodeMeta` hits cleanly in `MetaCache`.
+    fn try_do_readdir_sync(
+        &self,
+        ctx: RequestContext,
+        req: FuseReadIn,
+        plus: bool,
+    ) -> Option<std::result::Result<Vec<u8>, i32>> {
+        if let Err(errno) = self.check_claim_healthy() {
+            return Some(Err(errno));
+        }
+        let dir_handle = self.get_dir_handle(req.fh);
+        let remote_ino = dir_handle
+            .as_ref()
+            .map_or_else(|| self.to_remote_ino(ctx.nodeid), |h| h.remote_ino);
+        let after_cookie = if req.offset >= 3 { req.offset - 3 } else { 0 };
+        let (entries, start) =
+            self.try_get_cached_dir_entries(remote_ino, dir_handle.as_ref(), after_cookie)?;
+
+        let fuse_ino = ctx.nodeid;
+        let parent_fuse = self.parent_fuse_ino(remote_ino);
+        let mut db = DirentBuf::new(req.size as usize);
+
+        if req.offset == 0 {
+            let pushed = if plus {
+                db.push_dirent_plus(
+                    FuseEntryOut::default(),
+                    fuse_ino,
+                    1,
+                    libc::DT_DIR as u32,
+                    b".",
+                )
+            } else {
+                db.push_dirent(fuse_ino, 1, libc::DT_DIR as u32, b".")
+            };
+            if !pushed {
+                if db.is_empty() {
+                    return Some(Err(libc::EINVAL));
+                }
+                self.metrics.dir_cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Some(Ok(db.into_bytes()));
+            }
+        }
+        if req.offset <= 1 {
+            let pushed = if plus {
+                db.push_dirent_plus(
+                    FuseEntryOut::default(),
+                    parent_fuse,
+                    2,
+                    libc::DT_DIR as u32,
+                    b"..",
+                )
+            } else {
+                db.push_dirent(parent_fuse, 2, libc::DT_DIR as u32, b"..")
+            };
+            if !pushed {
+                if db.is_empty() {
+                    return Some(Err(libc::EINVAL));
+                }
+                self.metrics.dir_cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Some(Ok(db.into_bytes()));
+            }
+        }
+
+        if !plus {
+            for item in &entries[start..] {
+                let next_off = item.cookie.saturating_add(3);
+                let child_fuse_ino = self.to_fuse_ino(item.ino).unwrap_or(item.ino);
+                if !db.push_dirent(
+                    child_fuse_ino,
+                    next_off,
+                    item.dtype as u32,
+                    item.name.as_bytes(),
+                ) {
+                    if db.is_empty() {
+                        return Some(Err(libc::EINVAL));
+                    }
+                    break;
+                }
+            }
+            self.metrics.dir_cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Some(Ok(db.into_bytes()));
+        }
+
+        // `FUSE_READDIRPLUS` inline sync: resolve EVERY child that fits in `db` BEFORE
+        // incrementing any `lookup_count` so any cold/evicted child falls back to async
+        // `do_readdir` cleanly with zero rollback needed!
+        let eff_ttl = self.effective_ttl();
+        let mut to_pin: Vec<(CompactStat, u64, u32)> = Vec::new();
+        for item in &entries[start..] {
+            let need = dirent_plus_entry_len(item.name.len());
+            if db.remaining() < need {
+                if db.is_empty() {
+                    return Some(Err(libc::EINVAL));
+                }
+                break;
+            }
+            let (raw_stat, eff_stat, gen, ttl_ms) = self
+                .meta_cache
+                .get_fresh_stat_for_readdirplus(item.ino, eff_ttl)?;
+            let next_off = item.cookie.saturating_add(3);
+            let child_fuse_ino = self.to_fuse_ino(item.ino).unwrap_or(item.ino);
+            let entry_out = self.make_entry_out_from_compact(&eff_stat);
+            if !db.push_dirent_plus(
+                entry_out,
+                child_fuse_ino,
+                next_off,
+                item.dtype as u32,
+                item.name.as_bytes(),
+            ) {
+                if db.is_empty() {
+                    return Some(Err(libc::EINVAL));
+                }
+                break;
+            }
+            to_pin.push((raw_stat, gen, ttl_ms));
+        }
+
+        for (raw_stat, gen, ttl_ms) in to_pin {
+            self.meta_cache
+                .inc_lookup_or_reinsert(raw_stat, gen, ttl_ms, 1);
+        }
+        self.metrics.dir_cache_hits.fetch_add(1, Ordering::Relaxed);
+        Some(Ok(db.into_bytes()))
+    }
+
+    async fn do_readdir(
+        &self,
+        ctx: RequestContext,
+        req: FuseReadIn,
+        plus: bool,
+    ) -> std::result::Result<Vec<u8>, i32> {
+        self.check_claim_healthy()?;
+        let dir_handle = self.get_dir_handle(req.fh);
+        let remote_ino = dir_handle
+            .as_ref()
+            .map_or_else(|| self.to_remote_ino(ctx.nodeid), |h| h.remote_ino);
+        let fuse_ino = ctx.nodeid;
+        let parent_fuse = self.parent_fuse_ino(remote_ino);
+        let mut db = DirentBuf::new(req.size as usize);
+
+        if req.offset == 0 {
+            let pushed = if plus {
+                db.push_dirent_plus(
+                    FuseEntryOut::default(),
+                    fuse_ino,
+                    1,
+                    libc::DT_DIR as u32,
+                    b".",
+                )
+            } else {
+                db.push_dirent(fuse_ino, 1, libc::DT_DIR as u32, b".")
+            };
+            if !pushed {
+                if db.is_empty() {
+                    return Err(libc::EINVAL);
+                }
+                return Ok(db.into_bytes());
+            }
+        }
+        if req.offset <= 1 {
+            let pushed = if plus {
+                db.push_dirent_plus(
+                    FuseEntryOut::default(),
+                    parent_fuse,
+                    2,
+                    libc::DT_DIR as u32,
+                    b"..",
+                )
+            } else {
+                db.push_dirent(parent_fuse, 2, libc::DT_DIR as u32, b"..")
+            };
+            if !pushed {
+                if db.is_empty() {
+                    return Err(libc::EINVAL);
+                }
+                return Ok(db.into_bytes());
+            }
+        }
+
+        // Stable non-colliding cookie encoding:
+        // offset 0 -> ".", offset 1 -> "..", offset 2 -> after=0, offset >= 3 -> after = offset - 3.
+        // Each server entry with cookie `c >= 1` is encoded as `d_off = c + 3`.
+        let after_cookie = if req.offset >= 3 { req.offset - 3 } else { 0 };
+        let (entries, start, from_cache) = self
+            .fetch_dir_entries(remote_ino, dir_handle.as_ref(), after_cookie)
+            .await?;
+
+        let eff_ttl = self.effective_ttl();
+        for item in &entries[start..] {
+            let next_off = item.cookie.saturating_add(3);
+            let child_remote_ino = item.ino;
+            let child_fuse_ino = self.to_fuse_ino(child_remote_ino).unwrap_or(child_remote_ino);
+            let dtype = item.dtype as u32;
+            if plus {
+                let need = dirent_plus_entry_len(item.name.len());
+                if db.remaining() < need {
+                    if db.is_empty() {
+                        return Err(libc::EINVAL);
+                    }
+                    break;
+                }
+                let eff_stat = if !from_cache {
+                    if let Some(st) = self
+                        .meta_cache
+                        .get_inode_any_stat_and_inc_lookup(child_remote_ino, 1)
+                    {
+                        st
+                    } else {
+                        match self.fetch_or_get_inode(child_remote_ino).await {
+                            Ok(meta) => {
+                                let eff = meta.effective_compact_stat();
+                                self.meta_cache.inc_lookup_or_reinsert(
+                                    meta.stat,
+                                    meta.generation,
+                                    meta.ttl_ms,
+                                    1,
+                                );
+                                eff
+                            }
+                            Err(libc::ENOENT) => {
+                                self.meta_cache
+                                    .invalidate_dir_snapshot_and_complete(remote_ino);
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                } else if let Some(st) = self
+                    .meta_cache
+                    .get_fresh_effective_stat_and_inc_lookup_within(child_remote_ino, eff_ttl, 1)
+                {
+                    st
+                } else {
+                    match self.fetch_or_get_inode(child_remote_ino).await {
+                        Ok(meta) => {
+                            let eff = meta.effective_compact_stat();
+                            self.meta_cache.inc_lookup_or_reinsert(
+                                meta.stat,
+                                meta.generation,
+                                meta.ttl_ms,
+                                1,
+                            );
+                            eff
+                        }
+                        Err(libc::ENOENT) => {
+                            self.meta_cache
+                                .invalidate_dir_snapshot_and_complete(remote_ino);
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                let entry_out = self.make_entry_out_from_compact(&eff_stat);
+                let pushed = db.push_dirent_plus(
+                    entry_out,
+                    child_fuse_ino,
+                    next_off,
+                    dtype,
+                    item.name.as_bytes(),
+                );
+                debug_assert!(pushed, "dirent_plus_entry_len precheck must guarantee fit");
+            } else if !db.push_dirent(child_fuse_ino, next_off, dtype, item.name.as_bytes()) {
+                if db.is_empty() {
+                    return Err(libc::EINVAL);
+                }
+                break;
+            }
+        }
+
+        Ok(db.into_bytes())
+    }
+}
+
+impl FuseHandler for DtfsFuseV2 {
+    fn init_done(&self, caps: &NegotiatedCaps, notifier: FuseNotifier) {
+        *self.caps.write().unwrap_or_else(|p| p.into_inner()) = Some(caps.clone());
+        *self.notifier.write().unwrap_or_else(|p| p.into_inner()) = Some(notifier);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.close_batcher.start(&handle);
+        }
+        let enable_pt = caps.passthrough
+            && self.cfg.passthrough
+            && self.cfg.read_only
+            && !caps.writeback_cache
+            && self.coherence_mode() == CoherenceMode::SingleWriter
+            && matches!(self.cfg.data_plane_mode, DataPlaneMode::Embedded);
+        self.passthrough.set_enabled(enable_pt);
+        if let Some(tx) = self.init_tx.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            let _ = tx.send(caps.clone());
+        }
+        eprintln!("dtfs-fuse v2 initialized: {}", caps.summary_string());
+    }
+
+    fn destroy(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            *self.notifier.write().unwrap_or_else(|p| p.into_inner()) = None;
+            self.notify_worker.stop_async().await;
+            self.close_batcher.stop_and_drain().await;
+            for pin_fh in self.take_all_pinned_remote_fhs() {
+                let _ = self.meta.async_close(pin_fh).await;
+            }
+            let _ = self.data_plane.endmount().await;
+            self.endmount_done.store(true, Ordering::Release);
+            self.passthrough.close_all();
+            self.sync_passthrough_metrics();
+        })
+    }
+
+    fn forget(&self, nodeid: u64, nlookup: u64) {
+        let remote_ino = self.to_remote_ino(nodeid);
+        if self.meta_cache.dec_lookup(remote_ino, nlookup) {
+            self.prune_forgotten_inode(remote_ino);
+        }
+    }
+
+    fn batch_forget(&self, items: &[FuseForgetOne]) {
+        for item in items {
+            let remote_ino = self.to_remote_ino(item.nodeid);
+            if self.meta_cache.dec_lookup(remote_ino, item.nlookup) {
+                self.prune_forgotten_inode(remote_ino);
+            }
+        }
+    }
+
+    fn lookup(&self, ctx: RequestContext, name: Vec<u8>) -> BoxFuture<'_, std::result::Result<FuseEntryOut, i32>> {
+        Box::pin(async move {
+            self.check_claim_healthy()?;
+            let name_str = std::str::from_utf8(&name).map_err(|_| libc::EILSEQ)?;
+            let remote_parent = self.to_remote_ino(ctx.nodeid);
+            let is_single_writer = self.coherence_mode() == CoherenceMode::SingleWriter;
+
+            let (lookup_res, used_complete) = if is_single_writer {
+                self.meta_cache.lookup_child_complete(remote_parent, name_str)
+            } else {
+                (self.meta_cache.lookup_child(remote_parent, name_str), false)
+            };
+
+            match lookup_res {
+                DirLookupResult::Hit(child_ino) => {
+                    if let Some(eff_stat) = self
+                        .meta_cache
+                        .get_fresh_effective_stat_and_inc_lookup_within(
+                            child_ino,
+                            self.effective_ttl(),
+                            1,
+                        )
+                    {
+                        self.metrics.dir_cache_hits.fetch_add(1, Ordering::Relaxed);
+                        self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
+                        return Ok(self.make_entry_out_from_compact(&eff_stat));
+                    }
+                    self.metrics
+                        .meta_cache_misses
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                DirLookupResult::Negative if is_single_writer => {
+                    if !used_complete || self.meta_cache.get_fresh_inode(remote_parent).is_some() {
+                        self.metrics.neg_cache_hits.fetch_add(1, Ordering::Relaxed);
+                        return Err(libc::ENOENT);
+                    }
+                    self.metrics
+                        .dir_cache_misses
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                DirLookupResult::Negative | DirLookupResult::Miss => {
+                    self.metrics
+                        .dir_cache_misses
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            match self.meta.async_lookup(remote_parent, &name).await {
+                Ok(stat) => {
+                    let meta = self.record_server_stat_with_lookup(stat, false, 1);
+                    let child_ino = meta.stat.ino;
+                    self.put_child_cached(remote_parent, name_str.to_owned(), child_ino);
+                    if meta.stat.is_dir() {
+                        self.record_parent(child_ino, remote_parent);
+                    }
+                    Ok(self.make_entry_out(&meta))
+                }
+                Err(e) if e.code == libc::ENOENT => {
+                    self.put_negative_cached(remote_parent, name_str.to_owned());
+                    Err(libc::ENOENT)
+                }
+                Err(e) => Err(errno_from_client(&e)),
+            }
+        })
+    }
+
+    fn getattr(
+        &self,
+        ctx: RequestContext,
+        _req: FuseGetattrIn,
+    ) -> BoxFuture<'_, std::result::Result<FuseAttrOut, i32>> {
+        Box::pin(async move {
+            self.check_claim_healthy()?;
+            let remote_ino = self.to_remote_ino(ctx.nodeid);
+            let meta = self.fetch_or_get_inode(remote_ino).await?;
+            Ok(self.make_attr_out(&meta))
+        })
+    }
+
+    fn statx(
+        &self,
+        ctx: RequestContext,
+        req: FuseStatxIn,
+    ) -> BoxFuture<'_, std::result::Result<FuseStatxOut, i32>> {
+        Box::pin(async move {
+            self.check_claim_healthy()?;
+            let remote_ino = self.to_remote_ino(ctx.nodeid);
+            let meta = if (req.sx_flags & (libc::AT_STATX_FORCE_SYNC as u32)) != 0 {
+                self.metrics
+                    .meta_cache_misses
+                    .fetch_add(1, Ordering::Relaxed);
+                let stat = self
+                    .meta
+                    .async_stat(remote_ino, false)
+                    .await
+                    .map_err(|e| errno_from_client(&e))?;
+                self.record_server_stat(stat, false)
+            } else {
+                self.fetch_or_get_inode(remote_ino).await?
+            };
+            Ok(self.make_statx_out(&meta))
+        })
+    }
+
+    fn setattr(
+        &self,
+        ctx: RequestContext,
+        req: FuseSetattrIn,
+    ) -> BoxFuture<'_, std::result::Result<FuseAttrOut, i32>> {
+        Box::pin(async move {
+            self.check_writable()?;
+            let remote_ino = self.to_remote_ino(ctx.nodeid);
+            let _barrier = self.meta_cache.inode_barrier(remote_ino).write_owned().await;
+
+            let remote_fh = if (req.valid & super::abi::FATTR_FH) != 0 {
+                self.lookup_remote_fh(req.fh)
+            } else {
+                0
+            };
+
+            // Red-Line #2 + metadata_only zero-server-data invariant:
+            // Only perform truncate/tail-trim when ACTUALLY SHRINKING (`req.size < current_size`).
+            // Under `FUSE_WRITEBACK_CACHE`, kernel writeback frequently sends non-shrinking
+            // `SETATTR(FATTR_SIZE | FATTR_MTIME)` growth updates; skipping truncate/flush on
+            // growth keeps 4-16 MiB pack coalescing intact and eliminates spurious RMWs!
+            let mut is_shrinking = false;
+            if (req.valid & FATTR_SIZE) != 0 {
+                let pending_sz = self.data_plane.pending_size(remote_ino).await.0;
+                let current_size = self
+                    .meta_cache
+                    .get_inode_any(remote_ino)
+                    .map(|m| m.effective_stat().size.max(pending_sz));
+                is_shrinking = current_size.is_none_or(|cur| req.size < cur);
+                if is_shrinking {
+                    let tail_rem = (req.size % CHUNK as u64) as usize;
+                    let mut trimmed_tail: Option<Vec<u8>> = None;
+                    if req.size > 0 && tail_rem != 0 {
+                        let tail_start = req.size - tail_rem as u64;
+                        match self
+                            .data_plane
+                            .read(remote_ino, tail_start, tail_rem + 1, Some(u64::MAX))
+                            .await
+                        {
+                            Ok(mut probe) => {
+                                if probe.len() > tail_rem {
+                                    probe.truncate(tail_rem);
+                                    trimmed_tail = Some(probe);
+                                }
+                            }
+                            Err(e) if e.code == libc::ENOENT => {}
+                            Err(e) => return Err(errno_from_core(&e)),
+                        }
+                    }
+                    if let Some(prefix) = trimmed_tail {
+                        self.data_plane
+                            .truncate_tail_chunk(remote_ino, req.size, &prefix, self.mount_id)
+                            .await
+                            .map_err(|e| errno_from_core(&e))?;
+                    } else {
+                        self.data_plane
+                            .truncate(remote_ino, req.size)
+                            .await
+                            .map_err(|e| errno_from_core(&e))?;
+                    }
+                }
+            }
+
+            // Red-Line #2 (zero-flush fast path): mark uncommitted dirty writes for `remote_ino`
+            // as `DirectMtimeMode::Preserve` (waiting only if an upload wave is actively in flight)
+            // so late background writeback NEVER clobbers `utimensat(2)` timestamps, WITHOUT
+            // forcing a synchronous BOS PUT on every writeback `SETATTR(FATTR_MTIME)`!
+            if (req.valid & (FATTR_MTIME | FATTR_MTIME_NOW)) != 0
+                && self.data_plane.has_dirty_inode(remote_ino)
+            {
+                self.data_plane
+                    .set_dirty_mtime(remote_ino, DirectMtimeMode::Preserve, 0)
+                    .await
+                    .map_err(|e| errno_from_core(&e))?;
+            }
+
+            // FUSE_HANDLE_KILLPRIV_V2: clear `security.capability` on truncate or chown
+            // (zero-RPC fast path when `no_security_xattrs` is already cached in SingleWriter).
+            if (req.valid & (FATTR_SIZE | FATTR_UID | FATTR_GID)) != 0 {
+                self.kill_security_capability_if_present(remote_ino).await;
+            }
+
+            let now = now_ns();
+            let mut proto_valid = 0u32;
+            let mut mode = req.mode;
+            if (req.valid & FATTR_MODE) != 0 {
+                proto_valid |= 1;
+            } else if (req.valid & FATTR_KILL_SUIDGID) != 0 {
+                let existing_mode = match self.meta_cache.get_inode_mode(remote_ino) {
+                    Some(m) => Some(m),
+                    None => self
+                        .fetch_or_get_inode(remote_ino)
+                        .await
+                        .ok()
+                        .map(|m| m.stat.mode),
+                };
+                if let Some(cur_mode) = existing_mode {
+                    let clear_mask = kill_suidgid_mask(cur_mode);
+                    if clear_mask != 0 {
+                        mode = cur_mode & !clear_mask;
+                        proto_valid |= 1;
+                    }
+                }
+            }
+            if (req.valid & FATTR_UID) != 0 {
+                proto_valid |= 2;
+            }
+            if (req.valid & FATTR_GID) != 0 {
+                proto_valid |= 4;
+            }
+            if (req.valid & FATTR_SIZE) != 0 {
+                proto_valid |= 8;
+            }
+            let atime_ns = if (req.valid & FATTR_ATIME_NOW) != 0 {
+                proto_valid |= 16;
+                now
+            } else if (req.valid & FATTR_ATIME) != 0 {
+                proto_valid |= 16;
+                req.atime
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(req.atimensec as u64)
+            } else {
+                0
+            };
+            let mtime_ns = if (req.valid & FATTR_MTIME_NOW) != 0 {
+                proto_valid |= 32;
+                now
+            } else if (req.valid & FATTR_MTIME) != 0 {
+                proto_valid |= 32;
+                req.mtime
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(req.mtimensec as u64)
+            } else {
+                0
+            };
+
+            if proto_valid == 0 {
+                let meta = self.fetch_or_get_inode(remote_ino).await?;
+                return Ok(self.make_attr_out(&meta));
+            }
+
+            let stat = if is_shrinking {
+                self.meta
+                    .async_setattr(
+                        remote_ino,
+                        remote_fh,
+                        proto_valid,
+                        mode,
+                        req.uid,
+                        req.gid,
+                        req.size,
+                        atime_ns,
+                        mtime_ns,
+                    )
+                    .await
+                    .map_err(|e| errno_from_client(&e))?
+            } else {
+                self.batch_stat_or_single(
+                    MetaOp::SetAttr {
+                        ino: remote_ino,
+                        fh: remote_fh,
+                        valid: proto_valid,
+                        mode,
+                        uid: req.uid,
+                        gid: req.gid,
+                        size: req.size,
+                        atime_ns,
+                        mtime_ns,
+                    },
+                    || async {
+                        self.meta
+                            .async_setattr(
+                                remote_ino,
+                                remote_fh,
+                                proto_valid,
+                                mode,
+                                req.uid,
+                                req.gid,
+                                req.size,
+                                atime_ns,
+                                mtime_ns,
+                            )
+                            .await
+                            .map_err(|e| errno_from_client(&e))
+                    },
+                )
+                .await?
+            };
+
+            if (req.valid & FATTR_SIZE) != 0 {
+                self.meta_cache
+                    .clear_local_overrides(remote_ino, Some(stat.size));
+                if stat.size == 0 && !self.data_plane.has_dirty_inode(remote_ino) {
+                    self.data_plane.mark_fresh_inode(remote_ino);
+                }
+            } else if (req.valid & (FATTR_MTIME | FATTR_MTIME_NOW)) != 0 {
+                // Preserve any uncommitted `local_size` on `utimensat` without `FATTR_SIZE`.
+                self.meta_cache.clear_local_mtime_only(remote_ino);
+            }
+            if (req.valid & FATTR_MODE) != 0 {
+                self.meta_cache.invalidate_xattrs(remote_ino);
+            }
+
+            let meta = self.record_server_stat(stat, true);
+            Ok(self.make_attr_out(&meta))
+        })
+    }
+
+    fn readlink(&self, ctx: RequestContext) -> BoxFuture<'_, std::result::Result<Vec<u8>, i32>> {
+        Box::pin(async move {
+            self.check_claim_healthy()?;
+            let remote_ino = self.to_remote_ino(ctx.nodeid);
+            if let Some(target) = self.meta_cache.get_symlink(remote_ino) {
+                self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(target.into_bytes());
+            }
+            self.metrics
+                .meta_cache_misses
+                .fetch_add(1, Ordering::Relaxed);
+            let target = self
+                .meta
+                .async_readlink(remote_ino)
+                .await
+                .map_err(|e| errno_from_client(&e))?;
+            if let Ok(s) = std::str::from_utf8(&target) {
+                self.meta_cache.put_symlink(remote_ino, s.to_owned());
+            }
+            Ok(target)
+        })
+    }
+
+    fn mknod(
+        &self,
+        ctx: RequestContext,
+        req: FuseMknodIn,
+        name: Vec<u8>,
+    ) -> BoxFuture<'_, std::result::Result<FuseEntryOut, i32>> {
+        Box::pin(async move {
+            self.check_writable()?;
+            let name_str = std::str::from_utf8(&name).map_err(|_| libc::EILSEQ)?;
+            let remote_parent = self.to_remote_ino(ctx.nodeid);
+            let eff_mode = self.apply_umask(req.mode, req.umask);
+            let stat = self
+                .batch_stat_or_single(
+                    MetaOp::Mknod {
+                        parent: remote_parent,
+                        name: name.clone(),
+                        mode: eff_mode,
+                        rdev: req.rdev as u64,
+                        uid: Some(ctx.uid),
+                        gid: Some(ctx.gid),
+                    },
+                    || async {
+                        self.meta
+                            .async_mknod_as(
+                                remote_parent,
+                                &name,
+                                eff_mode,
+                                req.rdev as u64,
+                                ctx.uid,
+                                ctx.gid,
+                            )
+                            .await
+                            .map_err(|e| errno_from_client(&e))
+                    },
+                )
+                .await?;
+            let meta = self.record_server_stat_with_lookup(stat, true, 1);
+            let child_ino = meta.stat.ino;
+            let dtype = mode_to_dtype(meta.stat.effective_mode()) as u8;
+            self.meta_cache.set_no_xattrs(child_ino, true);
+            self.meta_cache
+                .note_local_dir_mutation(remote_parent, 0, now_ns());
+            self.put_child_update_snapshot_cached(
+                remote_parent,
+                name_str.to_owned(),
+                child_ino,
+                dtype,
+            );
+            Ok(self.make_entry_out(&meta))
+        })
+    }
+
+    fn mkdir(
+        &self,
+        ctx: RequestContext,
+        req: FuseMkdirIn,
+        name: Vec<u8>,
+    ) -> BoxFuture<'_, std::result::Result<FuseEntryOut, i32>> {
+        Box::pin(async move {
+            self.check_writable()?;
+            let name_str = std::str::from_utf8(&name).map_err(|_| libc::EILSEQ)?;
+            let remote_parent = self.to_remote_ino(ctx.nodeid);
+            let eff_mode = self.apply_umask(req.mode, req.umask);
+            let stat = self
+                .batch_stat_or_single(
+                    MetaOp::Mkdir {
+                        parent: remote_parent,
+                        name: name.clone(),
+                        mode: eff_mode,
+                        uid: ctx.uid,
+                        gid: ctx.gid,
+                    },
+                    || async {
+                        self.meta
+                            .async_mkdir(remote_parent, &name, eff_mode, ctx.uid, ctx.gid)
+                            .await
+                            .map_err(|e| errno_from_client(&e))
+                    },
+                )
+                .await?;
+            let meta = self.record_server_stat_with_lookup(stat, true, 1);
+            let child_ino = meta.stat.ino;
+            self.meta_cache.set_no_xattrs(child_ino, true);
+            if self.coherence_mode() == CoherenceMode::SingleWriter {
+                let ttl = self.effective_ttl();
+                if !ttl.is_zero() {
+                    self.meta_cache.seed_empty_complete_dir(child_ino, ttl);
+                    self.track_known_dir(child_ino);
+                }
+            }
+            self.meta_cache
+                .note_local_dir_mutation(remote_parent, 1, now_ns());
+            self.put_child_update_snapshot_cached(
+                remote_parent,
+                name_str.to_owned(),
+                child_ino,
+                libc::DT_DIR,
+            );
+            self.record_parent(child_ino, remote_parent);
+            Ok(self.make_entry_out(&meta))
+        })
+    }
+
+    fn unlink(&self, ctx: RequestContext, name: Vec<u8>) -> BoxFuture<'_, std::result::Result<(), i32>> {
+        Box::pin(async move {
+            self.check_writable()?;
+            let name_str = std::str::from_utf8(&name).map_err(|_| libc::EILSEQ)?;
+            let remote_parent = self.to_remote_ino(ctx.nodeid);
+            let cached_child = self.meta_cache.lookup_child_any(remote_parent, name_str);
+
+            // Lazy POSIX open-unlink pinning: if this inode has zero-RPC `try_open_sync`
+            // handles (`remote_fh == 0`), pin it on the server BEFORE unlinking.
+            if let Some(child_ino) = cached_child {
+                self.ensure_open_inode_pinned(child_ino).await?;
+            }
+
+            self.batch_ok_or_single(
+                MetaOp::Unlink {
+                    parent: remote_parent,
+                    name: name.clone(),
+                    directory: false,
+                },
+                || async {
+                    self.meta
+                        .async_unlink(remote_parent, &name, false)
+                        .await
+                        .map_err(|e| errno_from_client(&e))
+                },
+            )
+            .await?;
+
+            let is_sw = self.coherence_mode() == CoherenceMode::SingleWriter;
+            self.meta_cache
+                .note_local_dir_mutation(remote_parent, 0, now_ns());
+            self.meta_cache
+                .remove_child_update_snapshot(remote_parent, name_str, is_sw, is_sw);
+
+            if let Some(child_ino) = cached_child {
+                if let Some(child_meta) = self.meta_cache.get_inode_any(child_ino) {
+                    if child_meta.stat.nlink <= 1 {
+                        let still_open = self.meta_cache.mark_unlinked(child_ino);
+                        if !still_open && child_meta.stat.is_reg() {
+                            if self.data_plane.has_dirty_inode(child_ino) {
+                                let _ = self.data_plane.discard(child_ino).await;
+                            } else {
+                                self.data_plane.invalidate(child_ino);
+                            }
+                        }
+                    } else {
+                        // Other hard links still exist: only refresh nlink on next stat.
+                        self.meta_cache.invalidate_inode(child_ino);
+                    }
+                }
+                // Never discard when `get_inode_any` is `None`: the inode may be a live
+                // hard-linked file whose nlink > 1 was evicted from MetaCache!
+            }
+            Ok(())
+        })
+    }
+
+    fn rmdir(&self, ctx: RequestContext, name: Vec<u8>) -> BoxFuture<'_, std::result::Result<(), i32>> {
+        Box::pin(async move {
+            self.check_writable()?;
+            let name_str = std::str::from_utf8(&name).map_err(|_| libc::EILSEQ)?;
+            let remote_parent = self.to_remote_ino(ctx.nodeid);
+            let cached_child = self.meta_cache.lookup_child_any(remote_parent, name_str);
+
+            self.batch_ok_or_single(
+                MetaOp::Unlink {
+                    parent: remote_parent,
+                    name: name.clone(),
+                    directory: true,
+                },
+                || async {
+                    self.meta
+                        .async_rmdir(remote_parent, &name)
+                        .await
+                        .map_err(|e| errno_from_client(&e))
+                },
+            )
+            .await?;
+
+            let is_sw = self.coherence_mode() == CoherenceMode::SingleWriter;
+            self.meta_cache
+                .note_local_dir_mutation(remote_parent, -1, now_ns());
+            self.meta_cache
+                .remove_child_update_snapshot(remote_parent, name_str, is_sw, is_sw);
+
+            if let Some(child_ino) = cached_child {
+                self.meta_cache.invalidate_dir(child_ino);
+                self.meta_cache.invalidate_inode(child_ino);
+                let cidx = Self::shard_idx(child_ino);
+                self.known_dirs[cidx]
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&child_ino);
+                self.parent_map[cidx]
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&child_ino);
+            }
+            Ok(())
+        })
+    }
+
+    fn symlink(
+        &self,
+        ctx: RequestContext,
+        name: Vec<u8>,
+        target: Vec<u8>,
+    ) -> BoxFuture<'_, std::result::Result<FuseEntryOut, i32>> {
+        Box::pin(async move {
+            self.check_writable()?;
+            let name_str = std::str::from_utf8(&name).map_err(|_| libc::EILSEQ)?;
+            let remote_parent = self.to_remote_ino(ctx.nodeid);
+            let stat = self
+                .batch_stat_or_single(
+                    MetaOp::Symlink {
+                        parent: remote_parent,
+                        name: name.clone(),
+                        target: target.clone(),
+                        uid: Some(ctx.uid),
+                        gid: Some(ctx.gid),
+                    },
+                    || async {
+                        self.meta
+                            .async_symlink_as(remote_parent, &name, &target, ctx.uid, ctx.gid)
+                            .await
+                            .map_err(|e| errno_from_client(&e))
+                    },
+                )
+                .await?;
+            let meta = self.record_server_stat_with_lookup(stat, true, 1);
+            let child_ino = meta.stat.ino;
+            self.meta_cache.set_no_xattrs(child_ino, true);
+            if let Ok(t) = std::str::from_utf8(&target) {
+                self.meta_cache.put_symlink(child_ino, t.to_owned());
+            }
+            self.meta_cache
+                .note_local_dir_mutation(remote_parent, 0, now_ns());
+            self.put_child_update_snapshot_cached(
+                remote_parent,
+                name_str.to_owned(),
+                child_ino,
+                libc::DT_LNK,
+            );
+            Ok(self.make_entry_out(&meta))
+        })
+    }
+
+    fn rename(
+        &self,
+        ctx: RequestContext,
+        newdir: u64,
+        flags: u32,
+        oldname: Vec<u8>,
+        newname: Vec<u8>,
+    ) -> BoxFuture<'_, std::result::Result<(), i32>> {
+        Box::pin(async move {
+            self.check_writable()?;
+            let old_str = std::str::from_utf8(&oldname).map_err(|_| libc::EILSEQ)?;
+            let new_str = std::str::from_utf8(&newname).map_err(|_| libc::EILSEQ)?;
+            let old_parent = self.to_remote_ino(ctx.nodeid);
+            let new_parent = self.to_remote_ino(newdir);
+
+            let cached_src = self.meta_cache.lookup_child_any(old_parent, old_str);
+            let cached_victim = self.meta_cache.lookup_child_any(new_parent, new_str);
+            let src_meta_opt = cached_src.and_then(|ino| self.meta_cache.get_inode_any(ino));
+            let victim_meta_opt = cached_victim.and_then(|ino| self.meta_cache.get_inode_any(ino));
+            let new_parent_was_complete = self.meta_cache.is_dir_complete(new_parent);
+
+            // Lazy POSIX open-unlink pinning for an overwritten destination target.
+            if (flags & FUSE_RENAME_EXCHANGE) == 0 {
+                if let Some(victim_ino) = cached_victim {
+                    if cached_src != Some(victim_ino) {
+                        self.ensure_open_inode_pinned(victim_ino).await?;
+                    }
+                }
+            }
+
+            // In SharedCoherent mode, flush dirty data before rename so peers observing the
+            // newly published destination name never read pre-rename stale/empty contents.
+            if self.coherence_mode() == CoherenceMode::SharedCoherent {
+                let mut flush_inos: Vec<u64> = Vec::new();
+                if let Some(s) = cached_src {
+                    flush_inos.push(s);
+                }
+                if (flags & FUSE_RENAME_EXCHANGE) != 0 {
+                    if let Some(v) = cached_victim {
+                        flush_inos.push(v);
+                    }
+                }
+                flush_inos.sort_unstable();
+                flush_inos.dedup();
+                for ino in flush_inos {
+                    let _barrier = self.meta_cache.inode_barrier(ino).write_owned().await;
+                    if self.data_plane.has_dirty_inode(ino) {
+                        self.data_plane
+                            .flush(ino, true)
+                            .await
+                            .map_err(|e| errno_from_core(&e))?;
+                    }
+                }
+            }
+
+            self.batch_ok_or_single(
+                MetaOp::Rename {
+                    old_parent,
+                    old_name: oldname.clone(),
+                    new_parent,
+                    new_name: newname.clone(),
+                    flags,
+                },
+                || async {
+                    self.meta
+                        .async_rename(old_parent, &oldname, new_parent, &newname, flags)
+                        .await
+                        .map_err(|e| errno_from_client(&e))
+                },
+            )
+            .await?;
+
+            let now = now_ns();
+            let is_exchange = (flags & FUSE_RENAME_EXCHANGE) != 0;
+            if old_parent == new_parent {
+                if is_exchange {
+                    self.meta_cache.note_local_dir_mutation(old_parent, 0, now);
+                } else if let Some(victim_ino) = cached_victim {
+                    if cached_src == Some(victim_ino) {
+                        self.meta_cache.note_local_dir_mutation(old_parent, 0, now);
+                    } else if let Some(ref vm) = victim_meta_opt {
+                        let delta = if vm.stat.is_dir() { -1 } else { 0 };
+                        self.meta_cache
+                            .note_local_dir_mutation(old_parent, delta, now);
+                    } else {
+                        self.meta_cache.invalidate_inode(old_parent);
+                    }
+                } else if src_meta_opt.as_ref().is_some_and(|sm| !sm.stat.is_dir())
+                    || new_parent_was_complete
+                {
+                    // Non-dir rename can never overwrite a subdir (EISDIR); complete dir had no victim.
+                    self.meta_cache.note_local_dir_mutation(old_parent, 0, now);
+                } else {
+                    self.meta_cache.invalidate_inode(old_parent);
+                }
+            } else if is_exchange {
+                match (&src_meta_opt, &victim_meta_opt) {
+                    (Some(sm), Some(vm)) => {
+                        let src_is_dir = i64::from(sm.stat.is_dir());
+                        let dst_is_dir = i64::from(vm.stat.is_dir());
+                        self.meta_cache.note_local_dir_mutation(
+                            old_parent,
+                            dst_is_dir - src_is_dir,
+                            now,
+                        );
+                        self.meta_cache.note_local_dir_mutation(
+                            new_parent,
+                            src_is_dir - dst_is_dir,
+                            now,
+                        );
+                    }
+                    _ => {
+                        self.meta_cache.invalidate_inode(old_parent);
+                        self.meta_cache.invalidate_inode(new_parent);
+                    }
+                }
+            } else if let Some(ref sm) = src_meta_opt {
+                let was_dir = sm.stat.is_dir();
+                if !was_dir {
+                    self.meta_cache.note_local_dir_mutation(old_parent, 0, now);
+                    self.meta_cache.note_local_dir_mutation(new_parent, 0, now);
+                } else {
+                    self.meta_cache.note_local_dir_mutation(old_parent, -1, now);
+                    if let Some(ref vm) = victim_meta_opt {
+                        let dst_was_dir = vm.stat.is_dir();
+                        let new_delta = 1 - i64::from(dst_was_dir);
+                        self.meta_cache
+                            .note_local_dir_mutation(new_parent, new_delta, now);
+                    } else if cached_victim.is_none() && new_parent_was_complete {
+                        self.meta_cache.note_local_dir_mutation(new_parent, 1, now);
+                    } else {
+                        self.meta_cache.invalidate_inode(new_parent);
+                    }
+                }
+            } else {
+                self.meta_cache.invalidate_inode(old_parent);
+                self.meta_cache.invalidate_inode(new_parent);
+            }
+
+            let is_sw = self.coherence_mode() == CoherenceMode::SingleWriter;
+            self.meta_cache
+                .remove_child_update_snapshot(old_parent, old_str, false, is_sw);
+            self.meta_cache
+                .remove_child_update_snapshot(new_parent, new_str, false, is_sw);
+
+            if is_exchange {
+                if let Some(src_ino) = cached_src {
+                    if let Some(ref sm) = src_meta_opt {
+                        let dtype = mode_to_dtype(sm.stat.effective_mode()) as u8;
+                        self.put_child_update_snapshot_cached(
+                            new_parent,
+                            new_str.to_owned(),
+                            src_ino,
+                            dtype,
+                        );
+                    } else {
+                        self.put_child_replace_snapshot_cached(
+                            new_parent,
+                            new_str.to_owned(),
+                            src_ino,
+                        );
+                    }
+                    if src_meta_opt.as_ref().is_none_or(|m| m.stat.is_dir()) {
+                        self.record_parent(src_ino, new_parent);
+                    }
+                } else {
+                    self.meta_cache
+                        .invalidate_dir_snapshot_and_complete(new_parent);
+                }
+                if let Some(dst_ino) = cached_victim {
+                    if let Some(ref vm) = victim_meta_opt {
+                        let dtype = mode_to_dtype(vm.stat.effective_mode()) as u8;
+                        self.put_child_update_snapshot_cached(
+                            old_parent,
+                            old_str.to_owned(),
+                            dst_ino,
+                            dtype,
+                        );
+                    } else {
+                        self.put_child_replace_snapshot_cached(
+                            old_parent,
+                            old_str.to_owned(),
+                            dst_ino,
+                        );
+                    }
+                    if victim_meta_opt
+                        .as_ref()
+                        .is_none_or(|m| m.stat.is_dir())
+                    {
+                        self.record_parent(dst_ino, old_parent);
+                    }
+                } else {
+                    self.meta_cache
+                        .invalidate_dir_snapshot_and_complete(old_parent);
+                }
+            } else {
+                if let Some(s) = cached_src {
+                    if let Some(ref sm) = src_meta_opt {
+                        let dtype = mode_to_dtype(sm.stat.effective_mode()) as u8;
+                        self.put_child_update_snapshot_cached(
+                            new_parent,
+                            new_str.to_owned(),
+                            s,
+                            dtype,
+                        );
+                    } else {
+                        self.put_child_replace_snapshot_cached(new_parent, new_str.to_owned(), s);
+                    }
+                    if src_meta_opt.as_ref().is_none_or(|m| m.stat.is_dir()) {
+                        self.record_parent(s, new_parent);
+                    }
+                } else {
+                    self.meta_cache
+                        .invalidate_dir_snapshot_and_complete(new_parent);
+                }
+                if let Some(victim_ino) = cached_victim {
+                    if cached_src != Some(victim_ino) {
+                        self.meta_cache.invalidate_dir(victim_ino);
+                        if let Some(vm) = self.meta_cache.get_inode_any(victim_ino) {
+                            if vm.stat.nlink <= 1 {
+                                let still_open = self.meta_cache.mark_unlinked(victim_ino);
+                                if !still_open && vm.stat.is_reg() {
+                                    if self.data_plane.has_dirty_inode(victim_ino) {
+                                        let _ = self.data_plane.discard(victim_ino).await;
+                                    } else {
+                                        self.data_plane.invalidate(victim_ino);
+                                    }
+                                }
+                            } else {
+                                self.meta_cache.invalidate_inode(victim_ino);
+                            }
+                        }
+                        // Never discard when `get_inode_any` is `None`: victim may be hard-linked!
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn link(
+        &self,
+        ctx: RequestContext,
+        oldnodeid: u64,
+        newname: Vec<u8>,
+    ) -> BoxFuture<'_, std::result::Result<FuseEntryOut, i32>> {
+        Box::pin(async move {
+            self.check_writable()?;
+            let name_str = std::str::from_utf8(&newname).map_err(|_| libc::EILSEQ)?;
+            let remote_parent = self.to_remote_ino(ctx.nodeid);
+            let remote_old = self.to_remote_ino(oldnodeid);
+
+            let is_tmpfile = self.is_unlinked_tmpfile(remote_old);
+            if self.coherence_mode() == CoherenceMode::SharedCoherent || is_tmpfile {
+                let _barrier = self.meta_cache.inode_barrier(remote_old).write_owned().await;
+                if self.data_plane.has_dirty_inode(remote_old) {
+                    self.data_plane
+                        .flush(remote_old, true)
+                        .await
+                        .map_err(|e| errno_from_core(&e))?;
+                }
+            }
+
+            let stat = self
+                .batch_stat_or_single(
+                    MetaOp::Link {
+                        ino: remote_old,
+                        new_parent: remote_parent,
+                        new_name: newname.clone(),
+                    },
+                    || async {
+                        self.meta
+                            .async_link(remote_old, remote_parent, &newname)
+                            .await
+                            .map_err(|e| errno_from_client(&e))
+                    },
+                )
+                .await?;
+
+            // Publishing an unlinked O_TMPFILE (or unlinked-while-open inode) clears
+            // pending discard-on-release directly in MetaCache.
+            self.remove_unlinked_tmpfile(remote_old);
+            self.meta_cache.clear_unlinked_open(remote_old);
+
+            let meta = self.record_server_stat_with_lookup(stat, true, 1);
+            let child_ino = meta.stat.ino;
+            let dtype = mode_to_dtype(meta.stat.effective_mode()) as u8;
+            self.meta_cache
+                .note_local_dir_mutation(remote_parent, 0, now_ns());
+            self.put_child_update_snapshot_cached(
+                remote_parent,
+                name_str.to_owned(),
+                child_ino,
+                dtype,
+            );
+            Ok(self.make_entry_out(&meta))
+        })
+    }
+
+    fn open(
+        &self,
+        ctx: RequestContext,
+        req: FuseOpenIn,
+    ) -> BoxFuture<'_, std::result::Result<FuseOpenOut, i32>> {
+        Box::pin(async move {
+            self.check_claim_healthy()?;
+            let flags_i32 = req.flags as i32;
+            let accmode = flags_i32 & libc::O_ACCMODE;
+            let write_opened = accmode == libc::O_WRONLY || accmode == libc::O_RDWR;
+            let is_trunc = (flags_i32 & libc::O_TRUNC) != 0 && write_opened;
+            if self.cfg.read_only && (write_opened || is_trunc) {
+                return Err(libc::EROFS);
+            }
+
+            let remote_ino = self.to_remote_ino(ctx.nodeid);
+            let writeback = self.is_writeback_active();
+            let remote_flags = if writeback {
+                (flags_i32 & !libc::O_APPEND) as u32
+            } else {
+                req.flags
+            };
+
+            let remote_fh = if is_trunc {
+                let _barrier = self.meta_cache.inode_barrier(remote_ino).write_owned().await;
+                self.data_plane
+                    .truncate(remote_ino, 0)
+                    .await
+                    .map_err(|e| errno_from_core(&e))?;
+                let fh = self
+                    .meta
+                    .async_open(remote_ino, remote_flags, writeback)
+                    .await
+                    .map_err(|e| errno_from_client(&e))?;
+                self.data_plane.mark_fresh_inode(remote_ino);
+                // FUSE_HANDLE_KILLPRIV_V2: clear security.capability and SUID/SGID on O_TRUNC.
+                let is_sw = self.coherence_mode() == CoherenceMode::SingleWriter;
+                let had_no_sec = is_sw && self.meta_cache.has_no_security_xattrs(remote_ino);
+                let had_no_xattrs = is_sw && self.meta_cache.has_no_xattrs(remote_ino);
+                self.kill_priv_if_needed(
+                    remote_ino,
+                    (req.open_flags & FUSE_OPEN_KILL_SUIDGID) != 0,
+                )
+                .await;
+                let no_sec_after = had_no_sec
+                    || (self.coherence_mode() == CoherenceMode::SingleWriter
+                        && self.meta_cache.has_no_security_xattrs(remote_ino));
+                self.meta_cache.clear_local_overrides(remote_ino, Some(0));
+                // Expire cached attrs so truncated mtime/ctime refresh on next getattr.
+                self.meta_cache.invalidate_inode(remote_ino);
+                if self.coherence_mode() == CoherenceMode::SingleWriter {
+                    if had_no_xattrs {
+                        self.meta_cache.set_no_xattrs(remote_ino, true);
+                    } else if no_sec_after {
+                        self.meta_cache.set_no_security_xattrs(remote_ino, true);
+                    }
+                }
+                fh
+            } else {
+                self.meta
+                    .async_open(remote_ino, remote_flags, writeback)
+                    .await
+                    .map_err(|e| errno_from_client(&e))?
+            };
+
+            // Ensure inode is cached so open_readers / open_writers accounting is exact.
+            // Close `remote_fh` on any error after `async_open` to avoid leaking server handles.
+            let inode_meta = match self.meta_cache.get_inode_any(remote_ino) {
+                Some(m) => m,
+                None => match self.fetch_or_get_inode(remote_ino).await {
+                    Ok(m) => m,
+                    Err(errno) => {
+                        if remote_fh != 0 {
+                            let _ = self.meta.async_close(remote_fh).await;
+                        }
+                        return Err(errno);
+                    }
+                },
+            };
+
+            let local_fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+            let mut direct_io = (flags_i32 & libc::O_DIRECT) != 0;
+            let caps = self.caps_snapshot_raw();
+            let mode = self.coherence_mode();
+
+            let mut open_flags = 0u32;
+            let mut backing_id = 0i32;
+            let mut passthrough_backing_id = None;
+            let io_mode;
+
+            let has_server_fh = remote_fh != 0;
+            if direct_io {
+                open_flags |= FOPEN_DIRECT_IO;
+                if caps.as_ref().is_some_and(|c| c.supports_parallel_direct_writes) {
+                    open_flags |= FOPEN_PARALLEL_DIRECT_WRITES;
+                }
+                io_mode = OpenIoMode::Direct;
+                self.meta_cache.note_open_mode_with_fh(
+                    remote_ino,
+                    write_opened,
+                    io_mode,
+                    None,
+                    has_server_fh,
+                );
+            } else if !write_opened {
+                // Strictly O_RDONLY, non-O_DIRECT: Linux 6.9+ FUSE_PASSTHROUGH mutual-exclusion
+                // rules (`fs/fuse/iomode.c`):
+                // - Never mix cached and passthrough opens on the same inode.
+                // - Share one refcounted `backing_id` across concurrent O_RDONLY opens.
+                // - Only enable passthrough on read-only mounts when writeback is inactive.
+                let pt_enabled = self.cfg.read_only
+                    && !writeback
+                    && mode == CoherenceMode::SingleWriter
+                    && self.passthrough.is_enabled();
+
+                if pt_enabled {
+                    if let Some(reused_bid) = self
+                        .meta_cache
+                        .try_reuse_passthrough_with_fh(remote_ino, has_server_fh)
+                    {
+                        backing_id = reused_bid;
+                        passthrough_backing_id = Some(reused_bid);
+                        open_flags |= FOPEN_PASSTHROUGH | FOPEN_NOFLUSH;
+                    } else if self.meta_cache.can_start_new_passthrough(remote_ino) {
+                        let cached_size = inode_meta.effective_stat().size;
+                        let has_dirty = self.data_plane.has_dirty_inode(remote_ino);
+                        if can_use_passthrough(true, req.flags, 0, has_dirty, cached_size) {
+                            // Serialize concurrent first-opens so the second open reuses `bid`.
+                            let _barrier =
+                                self.meta_cache.inode_barrier(remote_ino).write_owned().await;
+                            if let Some(reused_bid) = self
+                                .meta_cache
+                                .try_reuse_passthrough_with_fh(remote_ino, has_server_fh)
+                            {
+                                backing_id = reused_bid;
+                                passthrough_backing_id = Some(reused_bid);
+                                open_flags |= FOPEN_PASSTHROUGH | FOPEN_NOFLUSH;
+                            } else if self.meta_cache.can_start_new_passthrough(remote_ino)
+                                && !self.data_plane.has_dirty_inode(remote_ino)
+                            {
+                                if let Some(cas) = self
+                                    .data_plane
+                                    .try_open_passthrough_cas_fd(remote_ino, cached_size)
+                                    .await
+                                {
+                                    if self.meta_cache.can_start_new_passthrough(remote_ino)
+                                        && !self.data_plane.has_dirty_inode(remote_ino)
+                                    {
+                                        if let Ok(bid) = self
+                                            .passthrough
+                                            .open_backing(local_fh, cas.file.as_raw_fd())
+                                        {
+                                            backing_id = bid;
+                                            passthrough_backing_id = Some(bid);
+                                            open_flags |= FOPEN_PASSTHROUGH | FOPEN_NOFLUSH;
+                                            self.meta_cache.note_open_mode_with_fh(
+                                                remote_ino,
+                                                false,
+                                                OpenIoMode::Passthrough,
+                                                Some((local_fh, bid)),
+                                                has_server_fh,
+                                            );
+                                        }
+                                        self.sync_passthrough_metrics();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if passthrough_backing_id.is_some() {
+                    io_mode = OpenIoMode::Passthrough;
+                } else if self.meta_cache.has_active_passthrough(remote_ino) {
+                    // Active passthrough handles exist on this inode: use uncached direct I/O
+                    // so we never violate Linux 6.9+ cached/passthrough mutual exclusion.
+                    direct_io = true;
+                    open_flags |= FOPEN_DIRECT_IO | FOPEN_NOFLUSH;
+                    io_mode = OpenIoMode::Direct;
+                    self.meta_cache.note_open_mode_with_fh(
+                        remote_ino,
+                        false,
+                        io_mode,
+                        None,
+                        has_server_fh,
+                    );
+                } else {
+                    open_flags |= FOPEN_NOFLUSH;
+                    if mode == CoherenceMode::SingleWriter {
+                        open_flags |= FOPEN_KEEP_CACHE;
+                    }
+                    io_mode = OpenIoMode::Cached;
+                    self.meta_cache.note_open_mode_with_fh(
+                        remote_ino,
+                        false,
+                        io_mode,
+                        None,
+                        has_server_fh,
+                    );
+                }
+            } else if self.meta_cache.has_active_passthrough(remote_ino) {
+                direct_io = true;
+                open_flags |= FOPEN_DIRECT_IO;
+                if caps.as_ref().is_some_and(|c| c.supports_parallel_direct_writes) {
+                    open_flags |= FOPEN_PARALLEL_DIRECT_WRITES;
+                }
+                io_mode = OpenIoMode::Direct;
+                self.meta_cache.note_open_mode_with_fh(
+                    remote_ino,
+                    true,
+                    io_mode,
+                    None,
+                    has_server_fh,
+                );
+            } else {
+                if !is_trunc && mode == CoherenceMode::SingleWriter && writeback {
+                    open_flags |= FOPEN_KEEP_CACHE;
+                }
+                io_mode = OpenIoMode::Cached;
+                self.meta_cache.note_open_mode_with_fh(
+                    remote_ino,
+                    true,
+                    io_mode,
+                    None,
+                    has_server_fh,
+                );
+            }
+
+            self.insert_handle(
+                local_fh,
+                OpenHandle {
+                    remote_ino,
+                    remote_fh,
+                    flags: req.flags,
+                    write_opened,
+                    direct_io,
+                    io_mode,
+                    dirty_written: Arc::new(AtomicBool::new(false)),
+                },
+            );
+
+            Ok(FuseOpenOut {
+                fh: local_fh,
+                open_flags,
+                backing_id,
+            })
+        })
+    }
+
+    fn create(
+        &self,
+        ctx: RequestContext,
+        req: FuseCreateIn,
+        name: Vec<u8>,
+    ) -> BoxFuture<'_, std::result::Result<FuseCreateOut, i32>> {
+        Box::pin(async move {
+            self.check_writable()?;
+            let name_str = std::str::from_utf8(&name).map_err(|_| libc::EILSEQ)?;
+            let remote_parent = self.to_remote_ino(ctx.nodeid);
+            let writeback = self.is_writeback_active();
+            let flags_i32 = req.flags as i32;
+            let accmode = flags_i32 & libc::O_ACCMODE;
+            let write_opened = accmode == libc::O_WRONLY || accmode == libc::O_RDWR;
+            let remote_flags = if writeback {
+                (flags_i32 & !libc::O_APPEND) as u32
+            } else {
+                req.flags
+            };
+            let eff_mode = self.apply_umask(req.mode, req.umask);
+
+            let (mut stat, remote_fh, created) = self
+                .batch_or_single(
+                    MetaOp::CreateOpen {
+                        parent: remote_parent,
+                        name: name.clone(),
+                        mode: eff_mode,
+                        flags: remote_flags,
+                        uid: ctx.uid,
+                        gid: ctx.gid,
+                    },
+                    |item| {
+                        let stat = item.stat.ok_or(libc::EPROTO)?;
+                        Ok((stat, item.fh, item.created))
+                    },
+                    || async {
+                        self.meta
+                            .async_create_open(
+                                remote_parent,
+                                &name,
+                                eff_mode,
+                                remote_flags,
+                                ctx.uid,
+                                ctx.gid,
+                            )
+                            .await
+                            .map_err(|e| errno_from_client(&e))
+                    },
+                )
+                .await?;
+
+            // FUSE_ATOMIC_O_TRUNC: `rpc::create_open_at` strips O_TRUNC when opening an
+            // existing file (`created == false`), so execute an ordered truncate barrier here.
+            if !created && (flags_i32 & libc::O_TRUNC) != 0 && write_opened {
+                let child_ino = stat.ino;
+                let _barrier = self.meta_cache.inode_barrier(child_ino).write_owned().await;
+                if let Err(e) = self.data_plane.truncate(child_ino, 0).await {
+                    let _ = self.meta.async_close(remote_fh).await;
+                    return Err(errno_from_core(&e));
+                }
+                match self.meta.async_truncate(child_ino, 0, remote_fh).await {
+                    Ok(trunc_stat) => {
+                        stat = trunc_stat;
+                        self.meta_cache.clear_local_overrides(child_ino, Some(0));
+                        self.data_plane.mark_fresh_inode(child_ino);
+                    }
+                    Err(e) => {
+                        let _ = self.meta.async_close(remote_fh).await;
+                        return Err(errno_from_client(&e));
+                    }
+                }
+                // FUSE_HANDLE_KILLPRIV_V2: clear security.capability and SUID/SGID on O_TRUNC
+                // of an existing file via FUSE_CREATE.
+                self.kill_security_capability_if_present(child_ino).await;
+                if (req.open_flags & FUSE_OPEN_KILL_SUIDGID) != 0 {
+                    let clear_mask = kill_suidgid_mask(stat.mode);
+                    if clear_mask != 0 {
+                        let new_mode = stat.mode & !clear_mask;
+                        if let Ok(st) = self
+                            .meta
+                            .async_setattr(child_ino, 0, 1, new_mode, 0, 0, 0, 0, 0)
+                            .await
+                        {
+                            stat = st;
+                        }
+                    }
+                }
+            }
+
+            let meta = self.record_server_stat_with_lookup(stat, true, 1);
+            let child_ino = meta.stat.ino;
+            let dtype = mode_to_dtype(meta.stat.effective_mode()) as u8;
+            if created {
+                self.meta_cache.set_no_xattrs(child_ino, true);
+                self.data_plane.mark_fresh_inode(child_ino);
+                self.meta_cache
+                    .note_local_dir_mutation(remote_parent, 0, now_ns());
+            }
+            self.put_child_update_snapshot_cached(
+                remote_parent,
+                name_str.to_owned(),
+                child_ino,
+                dtype,
+            );
+
+            let local_fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+            let mut direct_io = (flags_i32 & libc::O_DIRECT) != 0;
+            if !direct_io && self.meta_cache.has_active_passthrough(child_ino) {
+                direct_io = true;
+            }
+            let io_mode = if direct_io {
+                OpenIoMode::Direct
+            } else {
+                OpenIoMode::Cached
+            };
+            self.meta_cache.note_open_mode_with_fh(
+                child_ino,
+                write_opened,
+                io_mode,
+                None,
+                remote_fh != 0,
+            );
+
+            let caps = self.caps_snapshot_raw();
+            let mut open_flags = 0u32;
+            if direct_io {
+                open_flags |= FOPEN_DIRECT_IO;
+                if caps.as_ref().is_some_and(|c| c.supports_parallel_direct_writes) {
+                    open_flags |= FOPEN_PARALLEL_DIRECT_WRITES;
+                }
+            } else if self.coherence_mode() == CoherenceMode::SingleWriter && writeback {
+                open_flags |= FOPEN_KEEP_CACHE;
+            }
+
+            self.insert_handle(
+                local_fh,
+                OpenHandle {
+                    remote_ino: child_ino,
+                    remote_fh,
+                    flags: req.flags,
+                    write_opened,
+                    direct_io,
+                    io_mode,
+                    dirty_written: Arc::new(AtomicBool::new(false)),
+                },
+            );
+
+            Ok(FuseCreateOut {
+                entry: self.make_entry_out(&meta),
+                open: FuseOpenOut {
+                    fh: local_fh,
+                    open_flags,
+                    backing_id: 0,
+                },
+            })
+        })
+    }
+
+    fn tmpfile(
+        &self,
+        ctx: RequestContext,
+        req: FuseCreateIn,
+    ) -> BoxFuture<'_, std::result::Result<FuseCreateOut, i32>> {
+        Box::pin(async move {
+            self.check_writable()?;
+            let remote_parent = self.to_remote_ino(ctx.nodeid);
+            let (stat, remote_fh) = self
+                .meta
+                .async_tmpfile_as(remote_parent, req.mode, req.umask, ctx.uid, ctx.gid)
+                .await
+                .map_err(|e| errno_from_client(&e))?;
+
+            let meta = self.record_server_stat_with_lookup(stat, true, 1);
+            let child_ino = meta.stat.ino;
+            self.meta_cache.set_no_xattrs(child_ino, true);
+            self.data_plane.mark_fresh_inode(child_ino);
+            let flags_i32 = req.flags as i32;
+            let direct_io = (flags_i32 & libc::O_DIRECT) != 0;
+            let io_mode = if direct_io {
+                OpenIoMode::Direct
+            } else {
+                OpenIoMode::Cached
+            };
+            self.meta_cache.note_open_mode_with_fh(
+                child_ino,
+                true,
+                io_mode,
+                None,
+                remote_fh != 0,
+            );
+            self.insert_unlinked_tmpfile(child_ino);
+
+            let local_fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+            let caps = self.caps_snapshot_raw();
+            let mut open_flags = 0u32;
+            if direct_io {
+                open_flags |= FOPEN_DIRECT_IO;
+                if caps.as_ref().is_some_and(|c| c.supports_parallel_direct_writes) {
+                    open_flags |= FOPEN_PARALLEL_DIRECT_WRITES;
+                }
+            } else if self.is_writeback_active() {
+                open_flags |= FOPEN_KEEP_CACHE;
+            }
+
+            self.insert_handle(
+                local_fh,
+                OpenHandle {
+                    remote_ino: child_ino,
+                    remote_fh,
+                    flags: req.flags,
+                    write_opened: true,
+                    direct_io,
+                    io_mode,
+                    dirty_written: Arc::new(AtomicBool::new(false)),
+                },
+            );
+
+            Ok(FuseCreateOut {
+                entry: self.make_entry_out(&meta),
+                open: FuseOpenOut {
+                    fh: local_fh,
+                    open_flags,
+                    backing_id: 0,
+                },
+            })
+        })
+    }
+
+    fn read(
+        &self,
+        ctx: RequestContext,
+        req: FuseReadIn,
+    ) -> BoxFuture<'_, std::result::Result<ReadReply, i32>> {
+        Box::pin(async move {
+            self.check_claim_healthy()?;
+            if req.size == 0 {
+                return Ok(ReadReply::Bytes(Vec::new()));
+            }
+            let remote_ino = self.to_remote_ino(ctx.nodeid);
+            let handle = self.get_handle(req.fh);
+            let direct_io = handle.as_ref().is_some_and(|h| h.direct_io);
+            let mode = self.coherence_mode();
+
+            // O_DIRECT and SharedCoherent force generation-verified ReadPlan refresh
+            // (`Some(u64::MAX)`) while preserving content-addressed RAM + NVMe CAS hits.
+            let min_generation = if direct_io || mode == CoherenceMode::SharedCoherent {
+                Some(u64::MAX)
+            } else {
+                None
+            };
+
+            let is_dirty = self.data_plane.has_dirty_inode(remote_ino);
+            // Wave 4 Tier-1 RAM fast path: for clean reads in Embedded mode, check
+            // `try_read_from_ram_sync_verified` FIRST (microseconds, zero `get_read_plan_batch`,
+            // zero NVMe `open`/`fstat`/`splice` setup, zero BOS GET!).
+            if !is_dirty {
+                if let Some(eng) = self.data_plane.embedded_engine() {
+                    if let Some(bytes) = eng.try_read_from_ram_sync_verified(
+                        remote_ino,
+                        req.offset,
+                        req.size as usize,
+                        min_generation,
+                    ) {
+                        return Ok(ReadReply::Bytes(bytes));
+                    }
+                }
+            }
+
+            let caps = self.caps_snapshot_raw();
+            let splice_ok = caps.as_ref().is_some_and(|c| c.splice_write)
+                && !direct_io
+                && mode == CoherenceMode::SingleWriter
+                && req.size >= SPLICE_MIN_READ_BYTES
+                && !is_dirty;
+
+            if splice_ok {
+                if let Some(meta) = self.meta_cache.get_inode_any(remote_ino) {
+                    let cached_size = meta.effective_compact_stat().size;
+                    if cached_size > 0
+                        && cached_size <= CHUNK as u64
+                        && req.offset < cached_size
+                    {
+                        if let Some(cas) = self
+                            .data_plane
+                            .try_open_passthrough_cas_fd(remote_ino, cached_size)
+                            .await
+                        {
+                            if req.offset < cas.size {
+                                let read_len =
+                                    (req.size as usize).min((cas.size - req.offset) as usize);
+                                if read_len > 0
+                                    && req.offset.saturating_add(read_len as u64) <= cas.size
+                                {
+                                    return Ok(ReadReply::SpliceFd {
+                                        fd: cas.file.into(),
+                                        offset: req.offset,
+                                        len: read_len,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let data = self
+                .data_plane
+                .read(remote_ino, req.offset, req.size as usize, min_generation)
+                .await
+                .map_err(|e| errno_from_core(&e))?;
+            Ok(ReadReply::Bytes(data))
+        })
+    }
+
+    fn write(
+        &self,
+        ctx: RequestContext,
+        req: FuseWriteIn,
+        data: Bytes,
+    ) -> BoxFuture<'_, std::result::Result<u32, i32>> {
+        Box::pin(async move {
+            self.check_writable()?;
+            let _inflight_write = InflightWriteGuard::enter(self);
+            let remote_ino = self.to_remote_ino(ctx.nodeid);
+            let handle = self.get_handle(req.fh);
+            // Honor dynamic per-request `req.flags` (e.g. `fcntl(F_SETFL, O_APPEND|O_SYNC|O_DSYNC|O_DIRECT)`)
+            // falling back to open-time `handle.flags` only when `req.flags == 0`.
+            let effective_flags = if req.flags != 0 {
+                req.flags as i32
+            } else {
+                handle.as_ref().map_or(0, |h| h.flags) as i32
+            };
+            let direct_io = handle.as_ref().is_some_and(|h| h.direct_io)
+                || (effective_flags & libc::O_DIRECT) != 0;
+            let writeback = self.is_writeback_active();
+
+            let is_append_no_wb = !writeback && (effective_flags & libc::O_APPEND) != 0;
+            let (_write_shared_guard, _append_write_guard) = if is_append_no_wb {
+                (
+                    None,
+                    Some(self.meta_cache.inode_barrier(remote_ino).write_owned().await),
+                )
+            } else {
+                (
+                    Some(self.meta_cache.inode_barrier(remote_ino).read_owned().await),
+                    None,
+                )
+            };
+            let offset = if is_append_no_wb {
+                let meta = if self.coherence_mode() == CoherenceMode::SharedCoherent {
+                    let stat = self
+                        .meta
+                        .async_stat(remote_ino, false)
+                        .await
+                        .map_err(|e| errno_from_client(&e))?;
+                    self.record_server_stat(stat, false)
+                } else {
+                    self.fetch_or_get_inode(remote_ino).await?
+                };
+                meta.effective_stat().size
+            } else {
+                req.offset
+            };
+
+            // FUSE_HANDLE_KILLPRIV_V2: clear security.capability (0-RPC fast path when absent)
+            // and strip SUID/SGID when FUSE_WRITE_KILL_SUIDGID is set on non-empty writes.
+            if !data.is_empty() {
+                self.kill_priv_if_needed(
+                    remote_ino,
+                    (req.write_flags & FUSE_WRITE_KILL_SUIDGID) != 0,
+                )
+                .await;
+            }
+
+            let now = now_ns();
+            let written = self
+                .data_plane
+                .write(
+                    remote_ino,
+                    offset,
+                    &data,
+                    DirectMtimeMode::Set,
+                    now,
+                    self.mount_id,
+                )
+                .await
+                .map_err(|e| errno_from_core(&e))?;
+
+            if let Some(h) = &handle {
+                h.dirty_written.store(true, Ordering::Release);
+            }
+            self.meta_cache
+                .note_local_write(remote_ino, offset.saturating_add(written as u64), now);
+
+            // Sync immediately for O_DIRECT / O_SYNC / O_DSYNC (and SharedCoherent O_APPEND
+            // so concurrent append peers observe the exact appended size immediately).
+            let sync_write = direct_io
+                || (effective_flags & (libc::O_SYNC | libc::O_DSYNC)) != 0
+                || (is_append_no_wb && self.coherence_mode() == CoherenceMode::SharedCoherent);
+            if sync_write {
+                self.data_plane
+                    .flush(remote_ino, true)
+                    .await
+                    .map_err(|e| errno_from_core(&e))?;
+            }
+
+            if is_append_no_wb && offset != req.offset {
+                self.notify_inval_inode_async(ctx.nodeid, 0, 0);
+            }
+
+            Ok(written as u32)
+        })
+    }
+
+    fn flush(
+        &self,
+        ctx: RequestContext,
+        req: FuseFlushIn,
+    ) -> BoxFuture<'_, std::result::Result<(), i32>> {
+        Box::pin(async move {
+            self.check_claim_healthy()?;
+            let remote_ino = self.to_remote_ino(ctx.nodeid);
+            let must_flush = self.coherence_mode() == CoherenceMode::SharedCoherent
+                || !self.is_writeback_active();
+            if must_flush {
+                // Serialize behind any bounce-copied in-flight FUSE_WRITE on another
+                // cloned queue before checking dirty state and running the flush barrier.
+                let _barrier = self.meta_cache.inode_barrier(remote_ino).write_owned().await;
+                let dirty = self
+                    .get_handle(req.fh)
+                    .is_some_and(|h| h.dirty_written.load(Ordering::Acquire))
+                    || self.data_plane.has_dirty_inode(remote_ino);
+                if dirty {
+                    self.data_plane
+                        .flush(remote_ino, true)
+                        .await
+                        .map_err(|e| errno_from_core(&e))?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn release(
+        &self,
+        _ctx: RequestContext,
+        req: FuseReleaseIn,
+    ) -> BoxFuture<'_, std::result::Result<(), i32>> {
+        Box::pin(async move {
+            let Some(h) = self.remove_handle(req.fh) else {
+                return Ok(());
+            };
+            // Serialize release teardown behind any in-flight `write`/`truncate`/`open` on this inode.
+            let _barrier = self.meta_cache.inode_barrier(h.remote_ino).write_owned().await;
+
+            let (open_readers, open_writers, meta_discard, close_pt_owner) = self
+                .meta_cache
+                .note_release_mode_with_fh(
+                    h.remote_ino,
+                    h.write_opened,
+                    h.io_mode,
+                    h.remote_fh != 0,
+                );
+            if let Some(owner_fh) = close_pt_owner {
+                if self.passthrough.close_backing(owner_fh).is_some() {
+                    self.sync_passthrough_metrics();
+                }
+            }
+
+            let total_open = open_readers + open_writers;
+            let pin_fh = if total_open == 0 {
+                self.take_pinned_remote_fh(h.remote_ino)
+            } else {
+                None
+            };
+            let was_dirty = h.dirty_written.load(Ordering::Acquire)
+                || self.data_plane.has_dirty_inode(h.remote_ino);
+
+            // Do not gate on `is_tmpfile`: a tmpfile reopened via `/proc/self/fd/N` may close
+            // after the original tmpfile handle, and must still clean up `unlinked_tmpfiles`!
+            let discard_tmpfile = total_open == 0 && self.remove_unlinked_tmpfile(h.remote_ino);
+
+            if discard_tmpfile || meta_discard {
+                let _ = self.data_plane.discard(h.remote_ino).await;
+            } else if was_dirty
+                && (self.coherence_mode() == CoherenceMode::SharedCoherent
+                    || !self.is_writeback_active())
+            {
+                let _ = self.data_plane.flush(h.remote_ino, true).await;
+            }
+
+            if h.remote_fh != 0 {
+                let _ = self.meta.async_close(h.remote_fh).await;
+            }
+            if let Some(pfh) = pin_fh {
+                let _ = self.meta.async_close(pfh).await;
+            }
+            Ok(())
+        })
+    }
+
+    fn fsync(
+        &self,
+        ctx: RequestContext,
+        req: FuseFsyncIn,
+    ) -> BoxFuture<'_, std::result::Result<(), i32>> {
+        Box::pin(async move {
+            self.check_claim_healthy()?;
+            let remote_ino = self.to_remote_ino(ctx.nodeid);
+            let _barrier = self.meta_cache.inode_barrier(remote_ino).write_owned().await;
+            self.data_plane
+                .flush(remote_ino, true)
+                .await
+                .map_err(|e| errno_from_core(&e))?;
+            if !self.cfg.fsync_memory {
+                let remote_fh = self.lookup_remote_fh(req.fh);
+                let data_only = (req.fsync_flags & FUSE_FSYNC_FDATASYNC) != 0;
+                self.meta
+                    .async_fsync(remote_ino, remote_fh, data_only)
+                    .await
+                    .map_err(|e| errno_from_client(&e))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn syncfs(&self, _ctx: RequestContext) -> BoxFuture<'_, std::result::Result<(), i32>> {
+        Box::pin(async move {
+            self.check_claim_healthy()?;
+            self.close_batcher.drain().await;
+            self.data_plane
+                .flush(0, true)
+                .await
+                .map_err(|e| errno_from_core(&e))?;
+            if !self.cfg.fsync_memory {
+                self.meta
+                    .async_fsync(self.remote_root_ino, 0, false)
+                    .await
+                    .map_err(|e| errno_from_client(&e))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn opendir(
+        &self,
+        ctx: RequestContext,
+        _req: FuseOpenIn,
+    ) -> BoxFuture<'_, std::result::Result<FuseOpenOut, i32>> {
+        Box::pin(async move {
+            self.check_claim_healthy()?;
+            let remote_ino = self.to_remote_ino(ctx.nodeid);
+            let dh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+            self.insert_dir_handle(
+                dh,
+                DirHandle {
+                    remote_ino,
+                    cached_page: Arc::new(Mutex::new(None)),
+                },
+            );
+            let open_flags = match self.coherence_mode() {
+                CoherenceMode::SingleWriter => FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE,
+                CoherenceMode::SharedCoherent => 0,
+            };
+            Ok(FuseOpenOut {
+                fh: dh,
+                open_flags,
+                backing_id: 0,
+            })
+        })
+    }
+
+    fn readdir(
+        &self,
+        ctx: RequestContext,
+        req: FuseReadIn,
+    ) -> BoxFuture<'_, std::result::Result<Vec<u8>, i32>> {
+        Box::pin(async move { self.do_readdir(ctx, req, false).await })
+    }
+
+    fn readdirplus(
+        &self,
+        ctx: RequestContext,
+        req: FuseReadIn,
+    ) -> BoxFuture<'_, std::result::Result<Vec<u8>, i32>> {
+        Box::pin(async move { self.do_readdir(ctx, req, true).await })
+    }
+
+    fn releasedir(
+        &self,
+        _ctx: RequestContext,
+        req: FuseReleaseIn,
+    ) -> BoxFuture<'_, std::result::Result<(), i32>> {
+        Box::pin(async move {
+            let _ = self.remove_dir_handle(req.fh);
+            Ok(())
+        })
+    }
+
+    fn fsyncdir(
+        &self,
+        ctx: RequestContext,
+        req: FuseFsyncIn,
+    ) -> BoxFuture<'_, std::result::Result<(), i32>> {
+        Box::pin(async move {
+            self.check_claim_healthy()?;
+            if !self.cfg.fsync_memory {
+                let remote_ino = self.to_remote_ino(ctx.nodeid);
+                let data_only = (req.fsync_flags & FUSE_FSYNC_FDATASYNC) != 0;
+                self.meta
+                    .async_fsync(remote_ino, 0, data_only)
+                    .await
+                    .map_err(|e| errno_from_client(&e))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn statfs(&self, _ctx: RequestContext) -> BoxFuture<'_, std::result::Result<FuseKstatfs, i32>> {
+        Box::pin(async move {
+            self.check_claim_healthy()?;
+            let rep = self
+                .meta
+                .async_statfs()
+                .await
+                .map_err(|e| errno_from_client(&e))?;
+            let bsize = rep.bsize.max(4096);
+            Ok(FuseKstatfs {
+                blocks: rep.blocks,
+                bfree: rep.bfree,
+                bavail: rep.bavail,
+                files: rep.files,
+                ffree: rep.ffree,
+                bsize,
+                namelen: rep.namelen.max(255),
+                frsize: bsize,
+                padding: 0,
+                spare: [0; 6],
+            })
+        })
+    }
+
+    fn access(
+        &self,
+        ctx: RequestContext,
+        req: FuseAccessIn,
+    ) -> BoxFuture<'_, std::result::Result<(), i32>> {
+        Box::pin(async move {
+            self.check_claim_healthy()?;
+            let mask = req.mask as i32;
+            let allowed_mask = libc::R_OK | libc::W_OK | libc::X_OK;
+            if (mask & !allowed_mask) != 0 {
+                return Err(libc::EINVAL);
+            }
+            if (mask & libc::W_OK) != 0 && self.cfg.read_only {
+                return Err(libc::EROFS);
+            }
+            let remote_ino = self.to_remote_ino(ctx.nodeid);
+            let meta = self.fetch_or_get_inode(remote_ino).await?;
+            let stat = meta.effective_stat();
+            posix_access_check(ctx.uid, ctx.gid, &stat, mask)?;
+            self.meta
+                .async_access(remote_ino, mask)
+                .await
+                .map_err(|e| errno_from_client(&e))
+        })
+    }
+
+    fn fallocate(
+        &self,
+        ctx: RequestContext,
+        req: FuseFallocateIn,
+    ) -> BoxFuture<'_, std::result::Result<(), i32>> {
+        Box::pin(async move {
+            self.check_writable()?;
+            let mode = req.mode as i32;
+            let allowed =
+                libc::FALLOC_FL_KEEP_SIZE | libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_ZERO_RANGE;
+            if (mode & !allowed) != 0 {
+                return Err(libc::EOPNOTSUPP);
+            }
+            if req.length == 0 {
+                return Err(libc::EINVAL);
+            }
+            let Some(end) = req.offset.checked_add(req.length) else {
+                return Err(libc::EFBIG);
+            };
+            if (mode & libc::FALLOC_FL_PUNCH_HOLE) != 0 && (mode & libc::FALLOC_FL_ZERO_RANGE) != 0 {
+                return Err(libc::EOPNOTSUPP);
+            }
+            if (mode & libc::FALLOC_FL_PUNCH_HOLE) != 0 && (mode & libc::FALLOC_FL_KEEP_SIZE) == 0 {
+                return Err(libc::EINVAL);
+            }
+            if mode != 0 && (mode & (libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_ZERO_RANGE)) == 0
+            {
+                return Err(libc::EOPNOTSUPP);
+            }
+
+            let remote_ino = self.to_remote_ino(ctx.nodeid);
+            let _barrier = self.meta_cache.inode_barrier(remote_ino).write_owned().await;
+            self.data_plane
+                .flush(remote_ino, true)
+                .await
+                .map_err(|e| errno_from_core(&e))?;
+            let remote_fh = self.lookup_remote_fh(req.fh);
+            let stat = self
+                .meta
+                .async_stat(remote_ino, false)
+                .await
+                .map_err(|e| errno_from_client(&e))?;
+            let size = stat.size;
+
+            // Standard `fallocate(fd, 0, off, len)`: extend file size if `offset + len > size`,
+            // otherwise succeed as a no-op.
+            if mode == 0 {
+                if end > size {
+                    let st = self
+                        .meta
+                        .async_setattr(remote_ino, remote_fh, 8, 0, 0, 0, end, 0, 0)
+                        .await
+                        .map_err(|e| errno_from_client(&e))?;
+                    self.meta_cache
+                        .clear_local_overrides(remote_ino, Some(st.size));
+                    self.record_server_stat(st, true);
+                    self.notify_inval_inode_async(ctx.nodeid, 0, 0);
+                }
+                return Ok(());
+            }
+
+            let stop = end.min(size);
+            let chunk_u64 = CHUNK as u64;
+            let now = now_ns();
+            let mut client_zeroed = false;
+
+            // Execute sub-chunk zeroing strictly on the Direct-BOS client side so `dtfs-server`
+            // NEVER reads or stores chunk payloads in `metadata_only` mode; delegate only
+            // full 1 MiB chunk hole removals (`low == 0 && high == CHUNK`) as pure metadata!
+            let mut cursor = req.offset;
+            while cursor < stop {
+                let cidx = cursor / chunk_u64;
+                let cstart = cidx * chunk_u64;
+                let cend = cstart + chunk_u64;
+                let seg_end = stop.min(cend);
+                let low = (cursor - cstart) as usize;
+                let high = (seg_end - cstart) as usize;
+                if low == 0 && high == CHUNK {
+                    // Coalesce contiguous full 1 MiB chunks into one pure-metadata PUNCH_HOLE RPC.
+                    let full_end = (stop / chunk_u64) * chunk_u64;
+                    let full_len = full_end - cursor;
+                    self.meta
+                        .async_fallocate(
+                            remote_ino,
+                            remote_fh,
+                            cursor,
+                            full_len,
+                            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                        )
+                        .await
+                        .map_err(|e| errno_from_client(&e))?;
+                    cursor = full_end;
+                } else {
+                    let zeros = vec![0u8; high - low];
+                    self.data_plane
+                        .write(
+                            remote_ino,
+                            cursor,
+                            &zeros,
+                            DirectMtimeMode::Set,
+                            now,
+                            self.mount_id,
+                        )
+                        .await
+                        .map_err(|e| errno_from_core(&e))?;
+                    client_zeroed = true;
+                    cursor = seg_end;
+                }
+            }
+            if client_zeroed {
+                self.data_plane
+                    .flush(remote_ino, true)
+                    .await
+                    .map_err(|e| errno_from_core(&e))?;
+            }
+            if (mode & libc::FALLOC_FL_KEEP_SIZE) == 0 && end > size {
+                let st = self
+                    .meta
+                    .async_setattr(remote_ino, remote_fh, 8, 0, 0, 0, end, 0, 0)
+                    .await
+                    .map_err(|e| errno_from_client(&e))?;
+                self.record_server_stat(st, true);
+            }
+            self.data_plane.invalidate(remote_ino);
+            self.meta_cache.clear_local_overrides(remote_ino, None);
+            self.meta_cache.invalidate_inode(remote_ino);
+            self.notify_inval_inode_async(ctx.nodeid, 0, 0);
+            Ok(())
+        })
+    }
+
+    fn lseek(
+        &self,
+        ctx: RequestContext,
+        req: FuseLseekIn,
+    ) -> BoxFuture<'_, std::result::Result<u64, i32>> {
+        Box::pin(async move {
+            self.check_claim_healthy()?;
+            let remote_ino = self.to_remote_ino(ctx.nodeid);
+            if self.data_plane.has_dirty_inode(remote_ino) {
+                let _barrier = self.meta_cache.inode_barrier(remote_ino).write_owned().await;
+                self.data_plane
+                    .flush(remote_ino, true)
+                    .await
+                    .map_err(|e| errno_from_core(&e))?;
+            }
+            // On O_WRONLY handles without writeback, pass remote_fh = 0 so older servers
+            // enforcing read-mode handle checks do not spuriously fail lseek with EBADF.
+            let remote_fh = match self.get_handle(req.fh) {
+                Some(h)
+                    if !self.is_writeback_active()
+                        && (h.flags as i32 & libc::O_ACCMODE) == libc::O_WRONLY =>
+                {
+                    0
+                }
+                Some(h) => h.remote_fh,
+                None => 0,
+            };
+            self.meta
+                .async_lseek(remote_ino, remote_fh, req.offset, req.whence as i32)
+                .await
+                .map_err(|e| errno_from_client(&e))
+        })
+    }
+
+    fn copy_file_range(
+        &self,
+        ctx: RequestContext,
+        req: FuseCopyFileRangeIn,
+    ) -> BoxFuture<'_, std::result::Result<u64, i32>> {
+        Box::pin(async move {
+            self.check_writable()?;
+            if req.len == 0 {
+                return Ok(0);
+            }
+            let src_ino = self.to_remote_ino(ctx.nodeid);
+            let dst_ino = self.to_remote_ino(req.nodeid_out);
+
+            // Acquire per-inode barriers in canonical ascending order (deadlock-free).
+            let (_b1, _b2) = if src_ino == dst_ino {
+                let b = self.meta_cache.inode_barrier(src_ino).write_owned().await;
+                (b, None)
+            } else {
+                let lo = src_ino.min(dst_ino);
+                let hi = src_ino.max(dst_ino);
+                let b1 = self.meta_cache.inode_barrier(lo).write_owned().await;
+                let b2 = self.meta_cache.inode_barrier(hi).write_owned().await;
+                (b1, Some(b2))
+            };
+
+            let src_meta = self.fetch_or_get_inode(src_ino).await?;
+            let dst_meta = if dst_ino == src_ino {
+                src_meta.clone()
+            } else {
+                self.fetch_or_get_inode(dst_ino).await?
+            };
+            let src_size = src_meta.effective_stat().size;
+            let dst_size = dst_meta.effective_stat().size;
+
+            if req.off_in >= src_size {
+                return Ok(0);
+            }
+
+            let to_copy = clamped_copy_len(req.len, src_size, req.off_in);
+            if to_copy == 0 {
+                return Ok(0);
+            }
+
+            // Reject overlapping same-file ranges using the clamped copy length
+            // (`req.len.min(src_size - req.off_in)`) per Linux copy_file_range(2) semantics.
+            if src_ino == dst_ino && copy_ranges_overlap(req.off_in, req.off_out, to_copy) {
+                return Err(libc::EINVAL);
+            }
+
+            // First-class O(1) COW reflink fast path strictly for empty, clean destination
+            // files (`dst_size == 0 && !has_dirty_inode(dst_ino)`), falling back cleanly
+            // to streaming copy if the server returns `EBUSY`.
+            let full_file_cow = src_ino != dst_ino
+                && req.off_in == 0
+                && req.off_out == 0
+                && src_size > 0
+                && req.len >= src_size
+                && dst_size == 0
+                && !self.data_plane.has_dirty_inode(dst_ino);
+
+            if full_file_cow {
+                self.data_plane
+                    .flush(src_ino, true)
+                    .await
+                    .map_err(|e| errno_from_core(&e))?;
+                let src_remote_fh = self.lookup_remote_fh(req.fh_in);
+                let dst_remote_fh = self.lookup_remote_fh(req.fh_out);
+                match self
+                    .meta
+                    .async_clone_file(src_ino, src_remote_fh, dst_ino, dst_remote_fh)
+                    .await
+                {
+                    Ok(new_stat) => {
+                        let copied_bytes = new_stat.size;
+                        self.data_plane.invalidate(dst_ino);
+                        self.meta_cache
+                            .clear_local_overrides(dst_ino, Some(copied_bytes));
+                        self.record_server_stat(new_stat, true);
+                        self.notify_inval_inode_async(req.nodeid_out, 0, 0);
+                        return Ok(copied_bytes);
+                    }
+                    Err(e) if e.code == libc::EBUSY => {
+                        // Fall through cleanly to streaming Direct-BOS copy loop below.
+                    }
+                    Err(e) => return Err(errno_from_client(&e)),
+                }
+            }
+
+            // Sub-file / fallback range copy strictly via Direct-BOS (0 bytes through dtfs-server!).
+            let dst_handle = self.get_handle(req.fh_out);
+            let min_generation = if self.coherence_mode() == CoherenceMode::SharedCoherent {
+                Some(u64::MAX)
+            } else {
+                None
+            };
+            let mut copied = 0u64;
+            while copied < to_copy {
+                let step = (to_copy - copied).min(CHUNK as u64) as usize;
+                let buf = self
+                    .data_plane
+                    .read(src_ino, req.off_in + copied, step, min_generation)
+                    .await
+                    .map_err(|e| errno_from_core(&e))?;
+                if buf.is_empty() {
+                    break;
+                }
+                let now = now_ns();
+                let written = self
+                    .data_plane
+                    .write(
+                        dst_ino,
+                        req.off_out + copied,
+                        &buf,
+                        DirectMtimeMode::Set,
+                        now,
+                        self.mount_id,
+                    )
+                    .await
+                    .map_err(|e| errno_from_core(&e))?;
+                copied += written as u64;
+                if let Some(h) = &dst_handle {
+                    h.dirty_written.store(true, Ordering::Release);
+                }
+                self.meta_cache
+                    .note_local_write(dst_ino, req.off_out + copied, now);
+                if written < buf.len() {
+                    break;
+                }
+            }
+
+            if copied > 0
+                && (self.coherence_mode() == CoherenceMode::SharedCoherent
+                    || !self.is_writeback_active())
+            {
+                self.data_plane
+                    .flush(dst_ino, true)
+                    .await
+                    .map_err(|e| errno_from_core(&e))?;
+            }
+            Ok(copied)
+        })
+    }
+
+    fn ioctl(
+        &self,
+        _ctx: RequestContext,
+        req: FuseIoctlIn,
+        _in_data: Vec<u8>,
+    ) -> BoxFuture<'_, std::result::Result<IoctlReply, i32>> {
+        Box::pin(async move {
+            let cmd = req.cmd as libc::Ioctl;
+            if cmd == FICLONE || cmd == FICLONERANGE {
+                // Linux userspace `cp --reflink=auto` retries `copy_file_range(2)` on
+                // `EOPNOTSUPP`, which routes into our O(1) COW `CloneFile` fast path.
+                return Err(libc::EOPNOTSUPP);
+            }
+            Err(libc::ENOTTY)
+        })
+    }
+
+    fn getxattr(
+        &self,
+        ctx: RequestContext,
+        name: Vec<u8>,
+        size: u32,
+    ) -> BoxFuture<'_, std::result::Result<XattrReply, i32>> {
+        Box::pin(async move {
+            self.check_claim_healthy()?;
+            let name_str = std::str::from_utf8(&name).map_err(|_| libc::EILSEQ)?;
+            let remote_ino = self.to_remote_ino(ctx.nodeid);
+            let is_single_writer = self.coherence_mode() == CoherenceMode::SingleWriter;
+
+            // Fast negative/positive cache for kernel hot-path capability & ACL probes
+            // strictly in SingleWriter mode (never serve stale negative xattrs in SharedCoherent).
+            if is_single_writer {
+                if name_str != DIGEST_XATTR
+                    && !name_str.starts_with("dtfs.")
+                    && self.meta_cache.has_no_xattrs(remote_ino)
+                {
+                    self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
+                    return Err(libc::ENODATA);
+                }
+                if name.starts_with(b"security.")
+                    && self.meta_cache.has_no_security_xattrs(remote_ino)
+                {
+                    self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
+                    return Err(libc::ENODATA);
+                }
+                if is_fast_negative_xattr(name_str) {
+                    if let Some(cached) = self.meta_cache.get_xattr(remote_ino, name_str) {
+                        self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
+                        return match cached {
+                            Some(val) => format_xattr_reply(val, size),
+                            None => Err(libc::ENODATA),
+                        };
+                    }
+                }
+            }
+
+            // Zero-server-BOS `user.sha256` digest computation.
+            if name_str == DIGEST_XATTR {
+                let meta = self.fetch_or_get_inode(remote_ino).await?;
+                let eff = meta.effective_stat();
+                if eff.kind != "file" {
+                    return Err(libc::ENODATA);
+                }
+                let is_dirty = self.data_plane.has_dirty_inode(remote_ino);
+                if !is_dirty {
+                    if let Some(Some(cached_val)) = self.meta_cache.get_xattr(remote_ino, DIGEST_XATTR) {
+                        self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
+                        self.metrics
+                            .xattr_sha256_zero_bos_hits
+                            .fetch_add(1, Ordering::Relaxed);
+                        return format_xattr_reply(cached_val, size);
+                    }
+                    match self.meta.async_getxattr(remote_ino, &name).await {
+                        Ok(val) => {
+                            let val = normalize_sha256_xattr(val);
+                            self.meta_cache.put_xattr(
+                                remote_ino,
+                                DIGEST_XATTR.to_owned(),
+                                Some(val.clone()),
+                                meta.generation,
+                            );
+                            self.metrics
+                                .xattr_sha256_zero_bos_hits
+                                .fetch_add(1, Ordering::Relaxed);
+                            return format_xattr_reply(val, size);
+                        }
+                        Err(e) if e.code == libc::ENODATA => {}
+                        Err(e) => return Err(errno_from_client(&e)),
+                    }
+                }
+
+                let bos_gets_before = self
+                    .data_plane
+                    .embedded_engine()
+                    .map(|eng| eng.metrics().bos_get_requests_total.load(Ordering::Relaxed));
+
+                let digest_opt = self
+                    .data_plane
+                    .compute_file_sha256(remote_ino, eff.size)
+                    .await
+                    .map_err(|e| errno_from_core(&e))?;
+
+                let Some(hex_digest) = digest_opt else {
+                    return Err(libc::ENODATA);
+                };
+
+                let bos_gets_after = self
+                    .data_plane
+                    .embedded_engine()
+                    .map(|eng| eng.metrics().bos_get_requests_total.load(Ordering::Relaxed));
+
+                let zero_bos = eff.size == 0
+                    || (!is_dirty
+                        && bos_gets_before.is_some()
+                        && bos_gets_before == bos_gets_after);
+                if zero_bos {
+                    self.metrics
+                        .xattr_sha256_zero_bos_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+
+                let bytes = hex_digest.into_bytes();
+                if !self.data_plane.has_dirty_inode(remote_ino) {
+                    let cur_gen = self
+                        .meta_cache
+                        .get_inode_any(remote_ino)
+                        .map_or(meta.generation, |m| m.generation);
+                    self.meta_cache.put_xattr(
+                        remote_ino,
+                        DIGEST_XATTR.to_owned(),
+                        Some(bytes.clone()),
+                        cur_gen,
+                    );
+                }
+                return format_xattr_reply(bytes, size);
+            }
+
+            // Standard xattr lookup.
+            match self.meta.async_getxattr(remote_ino, &name).await {
+                Ok(val) => {
+                    if is_fast_negative_xattr(name_str) {
+                        if let Some(m) = self.meta_cache.get_inode_any(remote_ino) {
+                            self.meta_cache.put_xattr(
+                                remote_ino,
+                                name_str.to_owned(),
+                                Some(val.clone()),
+                                m.generation,
+                            );
+                        }
+                    }
+                    format_xattr_reply(val, size)
+                }
+                Err(e) if e.code == libc::ENODATA => {
+                    if is_single_writer && is_fast_negative_xattr(name_str) {
+                        if let Some(m) = self.meta_cache.get_inode_any(remote_ino) {
+                            self.meta_cache.put_xattr(
+                                remote_ino,
+                                name_str.to_owned(),
+                                None,
+                                m.generation,
+                            );
+                        }
+                        if name.starts_with(b"security.") {
+                            self.meta_cache
+                                .mark_no_security_xattrs_if_absent(remote_ino);
+                        }
+                    }
+                    Err(libc::ENODATA)
+                }
+                Err(e) => Err(errno_from_client(&e)),
+            }
+        })
+    }
+
+    fn setxattr(
+        &self,
+        ctx: RequestContext,
+        req: FuseSetxattrIn,
+        name: Vec<u8>,
+        value: Vec<u8>,
+    ) -> BoxFuture<'_, std::result::Result<(), i32>> {
+        Box::pin(async move {
+            self.check_writable()?;
+            let remote_ino = self.to_remote_ino(ctx.nodeid);
+            self.meta
+                .async_setxattr(remote_ino, &name, &value, req.flags)
+                .await
+                .map_err(|e| errno_from_client(&e))?;
+            if name == b"system.posix_acl_access" {
+                self.meta_cache.invalidate_inode(remote_ino);
+                self.meta_cache.set_has_posix_acl(remote_ino, true);
+            } else {
+                self.meta_cache.invalidate_xattrs(remote_ino);
+            }
+            Ok(())
+        })
+    }
+
+    fn listxattr(
+        &self,
+        ctx: RequestContext,
+        size: u32,
+    ) -> BoxFuture<'_, std::result::Result<XattrReply, i32>> {
+        Box::pin(async move {
+            self.check_claim_healthy()?;
+            let remote_ino = self.to_remote_ino(ctx.nodeid);
+            let is_single_writer = self.coherence_mode() == CoherenceMode::SingleWriter;
+            if is_single_writer && self.meta_cache.has_no_xattrs(remote_ino) {
+                self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
+                return if size == 0 {
+                    Ok(XattrReply::Size(0))
+                } else {
+                    Ok(XattrReply::Data(Vec::new()))
+                };
+            }
+            let names = self
+                .meta
+                .async_listxattr(remote_ino)
+                .await
+                .map_err(|e| errno_from_client(&e))?;
+            if is_single_writer && names.is_empty() {
+                self.meta_cache.set_no_xattrs(remote_ino, true);
+            }
+            let total_len: usize = names.iter().map(|n| n.len() + 1).sum();
+            if size == 0 {
+                return Ok(XattrReply::Size(total_len as u32));
+            }
+            if (size as usize) < total_len {
+                return Err(libc::ERANGE);
+            }
+            let mut out = Vec::with_capacity(total_len);
+            for n in names {
+                out.extend_from_slice(&n);
+                out.push(0);
+            }
+            Ok(XattrReply::Data(out))
+        })
+    }
+
+    fn removexattr(
+        &self,
+        ctx: RequestContext,
+        name: Vec<u8>,
+    ) -> BoxFuture<'_, std::result::Result<(), i32>> {
+        Box::pin(async move {
+            self.check_writable()?;
+            let remote_ino = self.to_remote_ino(ctx.nodeid);
+            self.meta
+                .async_removexattr(remote_ino, &name)
+                .await
+                .map_err(|e| errno_from_client(&e))?;
+            if name == b"system.posix_acl_access" {
+                self.meta_cache.invalidate_inode(remote_ino);
+                self.meta_cache.set_has_posix_acl(remote_ino, false);
+            } else {
+                self.meta_cache.invalidate_xattrs(remote_ino);
+            }
+            Ok(())
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Synchronous Inline Fast Paths (zero Tokio spawn, zero gRPC on cache hit)
+    // -----------------------------------------------------------------------
+
+    fn try_getattr_sync(
+        &self,
+        ctx: RequestContext,
+        _req: FuseGetattrIn,
+    ) -> Option<std::result::Result<FuseAttrOut, i32>> {
+        if let Err(errno) = self.check_claim_healthy() {
+            return Some(Err(errno));
+        }
+        let remote_ino = self.to_remote_ino(ctx.nodeid);
+        let eff = self
+            .meta_cache
+            .get_fresh_effective_stat_within(remote_ino, self.effective_ttl())?;
+        self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
+        Some(Ok(self.make_attr_out_from_compact(&eff)))
+    }
+
+    fn try_statx_sync(
+        &self,
+        ctx: RequestContext,
+        req: FuseStatxIn,
+    ) -> Option<std::result::Result<FuseStatxOut, i32>> {
+        if let Err(errno) = self.check_claim_healthy() {
+            return Some(Err(errno));
+        }
+        if (req.sx_flags & (libc::AT_STATX_FORCE_SYNC as u32)) != 0 {
+            return None;
+        }
+        let remote_ino = self.to_remote_ino(ctx.nodeid);
+        let eff = self
+            .meta_cache
+            .get_fresh_effective_stat_within(remote_ino, self.effective_ttl())?;
+        self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
+        Some(Ok(self.make_statx_out_from_compact(&eff)))
+    }
+
+    fn try_lookup_sync(
+        &self,
+        ctx: RequestContext,
+        name: &[u8],
+    ) -> Option<std::result::Result<FuseEntryOut, i32>> {
+        if let Err(errno) = self.check_claim_healthy() {
+            return Some(Err(errno));
+        }
+        if self.coherence_mode() != CoherenceMode::SingleWriter {
+            return None;
+        }
+        let Ok(name_str) = std::str::from_utf8(name) else {
+            return Some(Err(libc::EILSEQ));
+        };
+        let remote_parent = self.to_remote_ino(ctx.nodeid);
+        let (res, used_complete) = self.meta_cache.lookup_child_complete(remote_parent, name_str);
+        match res {
+            DirLookupResult::Hit(child_ino) => {
+                let eff = self
+                    .meta_cache
+                    .get_fresh_effective_stat_and_inc_lookup_within(
+                        child_ino,
+                        self.effective_ttl(),
+                        1,
+                    )?;
+                self.metrics.dir_cache_hits.fetch_add(1, Ordering::Relaxed);
+                self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
+                Some(Ok(self.make_entry_out_from_compact(&eff)))
+            }
+            DirLookupResult::Negative => {
+                if used_complete
+                    && self
+                        .meta_cache
+                        .get_fresh_effective_stat_within(remote_parent, self.effective_ttl())
+                        .is_none()
+                {
+                    return None;
+                }
+                self.metrics.neg_cache_hits.fetch_add(1, Ordering::Relaxed);
+                Some(Err(libc::ENOENT))
+            }
+            DirLookupResult::Miss => None,
+        }
+    }
+
+    fn try_open_sync(
+        &self,
+        ctx: RequestContext,
+        req: FuseOpenIn,
+    ) -> Option<std::result::Result<FuseOpenOut, i32>> {
+        if let Err(errno) = self.check_claim_healthy() {
+            return Some(Err(errno));
+        }
+        let flags_i32 = req.flags as i32;
+        let accmode = flags_i32 & libc::O_ACCMODE;
+        let write_opened = accmode == libc::O_WRONLY || accmode == libc::O_RDWR;
+        let is_trunc = (flags_i32 & libc::O_TRUNC) != 0 && write_opened;
+        if self.cfg.read_only && (write_opened || is_trunc) {
+            return Some(Err(libc::EROFS));
+        }
+        if self.coherence_mode() != CoherenceMode::SingleWriter {
+            return None;
+        }
+        if accmode != libc::O_RDONLY || (flags_i32 & (libc::O_TRUNC | libc::O_DIRECT)) != 0 {
+            return None;
+        }
+        // Preserve Linux 6.9+ FUSE_PASSTHROUGH fast path on read-only mounts.
+        if self.cfg.read_only && !self.is_writeback_active() && self.passthrough.is_enabled() {
+            return None;
+        }
+
+        let remote_ino = self.to_remote_ino(ctx.nodeid);
+        if !self.meta_cache.try_open_cached_ro_sync(remote_ino) {
+            return None;
+        }
+        // Re-check coherence mode AFTER incrementing open count (linearizes against
+        // `recall_to_shared` scanning `unpinned_open_inodes`).
+        if self.coherence_mode() != CoherenceMode::SingleWriter {
+            self.meta_cache
+                .note_release_mode_with_fh(remote_ino, false, OpenIoMode::Cached, false);
+            return None;
+        }
+
+        let local_fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+        self.insert_handle(
+            local_fh,
+            OpenHandle {
+                remote_ino,
+                remote_fh: 0,
+                flags: req.flags,
+                write_opened: false,
+                direct_io: false,
+                io_mode: OpenIoMode::Cached,
+                dirty_written: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
+        Some(Ok(FuseOpenOut {
+            fh: local_fh,
+            open_flags: FOPEN_NOFLUSH | FOPEN_KEEP_CACHE,
+            backing_id: 0,
+        }))
+    }
+
+    fn try_flush_sync(
+        &self,
+        _ctx: RequestContext,
+        req: FuseFlushIn,
+    ) -> Option<std::result::Result<(), i32>> {
+        if let Err(errno) = self.check_claim_healthy() {
+            return Some(Err(errno));
+        }
+        if self.coherence_mode() == CoherenceMode::SingleWriter && self.is_writeback_active() {
+            if let Some(h) = self.get_handle(req.fh) {
+                if h.direct_io || (h.flags as i32 & (libc::O_SYNC | libc::O_DSYNC)) != 0 {
+                    return None;
+                }
+            }
+            return Some(Ok(()));
+        }
+        None
+    }
+
+    fn try_release_sync(
+        &self,
+        _ctx: RequestContext,
+        req: FuseReleaseIn,
+    ) -> Option<std::result::Result<(), i32>> {
+        if self.coherence_mode() != CoherenceMode::SingleWriter || !self.close_batcher.is_active() {
+            return None;
+        }
+        let Some(peek) = self.get_handle(req.fh) else {
+            return Some(Ok(()));
+        };
+        if peek.direct_io
+            || peek.io_mode == OpenIoMode::Passthrough
+            || (peek.flags as i32 & (libc::O_SYNC | libc::O_DSYNC)) != 0
+            || self.is_unlinked_tmpfile(peek.remote_ino)
+            || self.meta_cache.is_unlinked_open(peek.remote_ino)
+        {
+            return None;
+        }
+        if !self.is_writeback_active()
+            && (peek.dirty_written.load(Ordering::Acquire)
+                || self.data_plane.has_dirty_inode(peek.remote_ino))
+        {
+            return None;
+        }
+
+        let barrier = if peek.write_opened || self.data_plane.has_dirty_inode(peek.remote_ino) {
+            Some(self.meta_cache.inode_barrier(peek.remote_ino))
+        } else {
+            self.meta_cache.try_get_inode_barrier(peek.remote_ino)
+        };
+        let _guard = match &barrier {
+            Some(b) => Some(Arc::clone(b).try_write_owned().ok()?),
+            None => None,
+        };
+
+        // Re-verify invariants under per-inode barrier before removing the handle.
+        if self.coherence_mode() != CoherenceMode::SingleWriter
+            || !self.close_batcher.is_active()
+            || self.is_unlinked_tmpfile(peek.remote_ino)
+            || self.meta_cache.is_unlinked_open(peek.remote_ino)
+        {
+            return None;
+        }
+        if !self.is_writeback_active()
+            && (peek.dirty_written.load(Ordering::Acquire)
+                || self.data_plane.has_dirty_inode(peek.remote_ino))
+        {
+            return None;
+        }
+
+        let Some(h) = self.remove_handle(req.fh) else {
+            return Some(Ok(()));
+        };
+        let (open_readers, open_writers, meta_discard, _) = self.meta_cache.note_release_mode_with_fh(
+            h.remote_ino,
+            h.write_opened,
+            h.io_mode,
+            h.remote_fh != 0,
+        );
+        if meta_discard {
+            if let Some(eng) = self.data_plane.embedded_engine() {
+                eng.discard(h.remote_ino);
+            } else {
+                self.data_plane.invalidate(h.remote_ino);
+            }
+        }
+        let pin_fh = if open_readers + open_writers == 0 {
+            self.take_pinned_remote_fh(h.remote_ino)
+        } else {
+            None
+        };
+        if h.remote_fh != 0 {
+            self.enqueue_or_spawn_close(h.remote_fh);
+        }
+        if let Some(pfh) = pin_fh {
+            self.enqueue_or_spawn_close(pfh);
+        }
+        Some(Ok(()))
+    }
+
+    fn try_getxattr_sync(
+        &self,
+        ctx: RequestContext,
+        name: &[u8],
+        size: u32,
+    ) -> Option<std::result::Result<XattrReply, i32>> {
+        if let Err(errno) = self.check_claim_healthy() {
+            return Some(Err(errno));
+        }
+        if self.coherence_mode() != CoherenceMode::SingleWriter {
+            return None;
+        }
+        let Ok(name_str) = std::str::from_utf8(name) else {
+            return Some(Err(libc::EILSEQ));
+        };
+        let remote_ino = self.to_remote_ino(ctx.nodeid);
+        if name_str != DIGEST_XATTR
+            && !name_str.starts_with("dtfs.")
+            && self.meta_cache.has_no_xattrs(remote_ino)
+        {
+            self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Some(Err(libc::ENODATA));
+        }
+        if name.starts_with(b"security.") && self.meta_cache.has_no_security_xattrs(remote_ino) {
+            self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Some(Err(libc::ENODATA));
+        }
+        if name_str == DIGEST_XATTR {
+            if self.data_plane.has_dirty_inode(remote_ino) {
+                return None;
+            }
+            if let Some(Some(cached_val)) = self.meta_cache.get_xattr(remote_ino, DIGEST_XATTR) {
+                self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .xattr_sha256_zero_bos_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                return Some(format_xattr_reply(cached_val, size));
+            }
+            return None;
+        }
+        if let Some(cached) = self.meta_cache.get_xattr(remote_ino, name_str) {
+            self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Some(match cached {
+                Some(val) => format_xattr_reply(val, size),
+                None => Err(libc::ENODATA),
+            });
+        }
+        None
+    }
+
+    fn try_listxattr_sync(
+        &self,
+        ctx: RequestContext,
+        size: u32,
+    ) -> Option<std::result::Result<XattrReply, i32>> {
+        if let Err(errno) = self.check_claim_healthy() {
+            return Some(Err(errno));
+        }
+        if self.coherence_mode() != CoherenceMode::SingleWriter {
+            return None;
+        }
+        let remote_ino = self.to_remote_ino(ctx.nodeid);
+        if !self.meta_cache.has_no_xattrs(remote_ino) {
+            return None;
+        }
+        self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
+        if size == 0 {
+            Some(Ok(XattrReply::Size(0)))
+        } else {
+            Some(Ok(XattrReply::Data(Vec::new())))
+        }
+    }
+
+    fn try_access_sync(
+        &self,
+        ctx: RequestContext,
+        req: FuseAccessIn,
+    ) -> Option<std::result::Result<(), i32>> {
+        if let Err(errno) = self.check_claim_healthy() {
+            return Some(Err(errno));
+        }
+        let mask = req.mask as i32;
+        let allowed_mask = libc::R_OK | libc::W_OK | libc::X_OK;
+        if (mask & !allowed_mask) != 0 {
+            return Some(Err(libc::EINVAL));
+        }
+        if (mask & libc::W_OK) != 0 && self.cfg.read_only {
+            return Some(Err(libc::EROFS));
+        }
+        if self.coherence_mode() != CoherenceMode::SingleWriter || self.is_posix_acl_active() {
+            return None;
+        }
+        let remote_ino = self.to_remote_ino(ctx.nodeid);
+        let (stat, has_posix_acl) = self.meta_cache.get_fresh_effective_stat_and_acl(remote_ino)?;
+        if has_posix_acl {
+            return None;
+        }
+        self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
+        Some(posix_access_check_compact(ctx.uid, ctx.gid, &stat, mask))
+    }
+
+    fn try_readlink_sync(
+        &self,
+        ctx: RequestContext,
+    ) -> Option<std::result::Result<Vec<u8>, i32>> {
+        if let Err(errno) = self.check_claim_healthy() {
+            return Some(Err(errno));
+        }
+        if self.coherence_mode() != CoherenceMode::SingleWriter {
+            return None;
+        }
+        let remote_ino = self.to_remote_ino(ctx.nodeid);
+        let target = self.meta_cache.get_symlink(remote_ino)?;
+        self.metrics.meta_cache_hits.fetch_add(1, Ordering::Relaxed);
+        Some(Ok(target.into_bytes()))
+    }
+
+    fn try_ioctl_sync(
+        &self,
+        _ctx: RequestContext,
+        req: FuseIoctlIn,
+    ) -> Option<std::result::Result<IoctlReply, i32>> {
+        if let Err(errno) = self.check_claim_healthy() {
+            return Some(Err(errno));
+        }
+        let cmd = req.cmd as libc::Ioctl;
+        if cmd == FICLONE || cmd == FICLONERANGE {
+            return Some(Err(libc::EOPNOTSUPP));
+        }
+        Some(Err(libc::ENOTTY))
+    }
+
+    fn try_setattr_sync(
+        &self,
+        ctx: RequestContext,
+        req: FuseSetattrIn,
+    ) -> Option<std::result::Result<FuseAttrOut, i32>> {
+        if let Err(errno) = self.check_writable() {
+            return Some(Err(errno));
+        }
+        if self.coherence_mode() != CoherenceMode::SingleWriter || !self.is_writeback_active() {
+            return None;
+        }
+        let remote_ino = self.to_remote_ino(ctx.nodeid);
+        let valid = req.valid;
+
+        // Strictly forbid MODE, UID, GID, ATIME_NOW, MTIME_NOW, KILL_SUIDGID, or unknown bits.
+        const SYNC_ALLOWED: u32 =
+            FATTR_SIZE | FATTR_ATIME | FATTR_MTIME | FATTR_CTIME | FATTR_FH | FATTR_LOCKOWNER;
+        const SYNC_ACTIONABLE: u32 = FATTR_SIZE | FATTR_ATIME | FATTR_MTIME | FATTR_CTIME;
+        if (valid & !SYNC_ALLOWED) != 0 || (valid & SYNC_ACTIONABLE) == 0 {
+            return None;
+        }
+
+        let has_size = (valid & FATTR_SIZE) != 0;
+        let has_atime = (valid & FATTR_ATIME) != 0;
+        let has_mtime = (valid & FATTR_MTIME) != 0;
+        let has_ctime = (valid & FATTR_CTIME) != 0;
+
+        // FUSE_HANDLE_KILLPRIV_V2: if FATTR_SIZE is set and `security.capability` is not yet
+        // proven absent in SingleWriter cache, fall back to async `setattr` to clear it.
+        if has_size && !self.has_cached_no_security_capability(remote_ino) {
+            return None;
+        }
+
+        let req_atime_ns = if has_atime {
+            Some(
+                req.atime
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(req.atimensec as u64),
+            )
+        } else {
+            None
+        };
+        let req_mtime_ns = if has_mtime {
+            Some(
+                req.mtime
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(req.mtimensec as u64),
+            )
+        } else {
+            None
+        };
+        let req_ctime_ns = if has_ctime {
+            Some(
+                req.ctime
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(req.ctimensec as u64),
+            )
+        } else {
+            None
+        };
+
+        // Case B1: Kernel relatime pure `FATTR_ATIME` flush (optionally `FATTR_FH | FATTR_LOCKOWNER`,
+        // strictly NO `FATTR_CTIME`, NO `FATTR_MTIME`, NO `FATTR_SIZE`, NO `*_NOW`).
+        // Explicit `utimensat(path, [atime, UTIME_OMIT])` sets `FATTR_ATIME | FATTR_CTIME`
+        // and therefore falls through to async `setattr`.
+        if has_atime && !has_size && !has_mtime && !has_ctime {
+            let updated = self.meta_cache.note_local_atime(remote_ino, req_atime_ns?)?;
+            return Some(Ok(self.make_attr_out(&updated)));
+        }
+
+        // Reject explicit `utimensat(path, [atime, UTIME_OMIT])` (`FATTR_ATIME | FATTR_CTIME`
+        // without `FATTR_MTIME` or `FATTR_SIZE`) and bare `FATTR_CTIME`-only updates.
+        if !has_size && !has_mtime {
+            return None;
+        }
+
+        // Tolerance window (50 ms) covering Linux `CLOCK_REALTIME_COARSE` (~1-4 ms tick)
+        // lagging behind `dtfs-server`'s exact `CLOCK_REALTIME` (`SystemTime::now()`).
+        const COARSE_CLOCK_TOLERANCE_NS: u64 = 50_000_000;
+
+        // Read-only probe: clean inodes without an existing barrier allocate ZERO `InodeCold` /
+        // `tokio::sync::RwLock` barriers!
+        let barrier = self.meta_cache.try_get_inode_barrier(remote_ino);
+        // Timestamp-only `fuse_flush_times` (no `FATTR_SIZE`) runs concurrently with
+        // Linux 6.8 `fuse_flush()`'s async `FUSE_WRITE` (which holds `barrier.read_owned()`).
+        // Taking a shared `try_read_owned()` guard still strictly excludes `truncate` / `fallocate` /
+        // `fsync` / `release` / async `setattr` (which all hold `write_owned()`) while allowing
+        // timestamp coalescing to succeed inline instead of stalling on in-flight writes!
+        let (_read_guard, _write_guard) = match &barrier {
+            Some(b) => {
+                if has_size {
+                    (None, Some(Arc::clone(b).try_write_owned().ok()?))
+                } else {
+                    (Some(Arc::clone(b).try_read_owned().ok()?), None)
+                }
+            }
+            None => (None, None),
+        };
+        let meta = self.meta_cache.get_inode_any(remote_ino)?;
+        let eff = meta.effective_compact_stat();
+
+        if let Some(eng) = self.data_plane.embedded_engine() {
+            if eng.has_dirty_inode(remote_ino) {
+                let (_dirty_read_guard, _dirty_write_guard) = if barrier.is_none() {
+                    let b = self.meta_cache.inode_barrier(remote_ino);
+                    if has_size {
+                        (None, Some(b.try_write_owned().ok()?))
+                    } else {
+                        (Some(b.try_read_owned().ok()?), None)
+                    }
+                } else {
+                    (None, None)
+                };
+                // Dirty writeback inode path (Case A & dirty Case B2):
+                // Coalesce kernel writeback `FUSE_SETATTR` (`fuse_flush_times` / `fuse_write_inode`
+                // / `fuse_do_setattr`) directly into `DataEngine` without a synchronous gRPC RPC.
+                let (pending_sz, _) = eng.pending_size(remote_ino);
+
+                let new_size = if has_size {
+                    let current_size = eff.size.max(pending_sz);
+                    let known_max = meta.stat.size.max(pending_sz);
+                    if req.size < current_size || req.size > known_max {
+                        return None;
+                    }
+                    Some(req.size)
+                } else {
+                    None
+                };
+
+                let new_mtime = if let Some(mtime_ns) = req_mtime_ns {
+                    if mtime_ns == 0 {
+                        return None;
+                    }
+                    // Allow up to 50 ms lag behind `meta.stat.mtime_ns` for Linux
+                    // `CLOCK_REALTIME_COARSE` vs server `CLOCK_REALTIME`, while still
+                    // rejecting explicit backwards `utimensat(2)` (Red-Line #2).
+                    if mtime_ns < meta.stat.mtime_ns.saturating_sub(COARSE_CLOCK_TOLERANCE_NS) {
+                        return None;
+                    }
+                    // Linux 6.8 `fuse_flush_times` (minor >= 23) sends `FATTR_ATIME | FATTR_MTIME
+                    // | FATTR_CTIME [| FATTR_FH]`, the same `valid` mask as explicit
+                    // `os.utime(path, (atime, mtime))`. Distinguish them strictly via timestamp
+                    // bounds: kernel writeback `mtime`/`atime` cannot jump > 50 ms ahead of
+                    // local writeback timestamps (nor rewind `atime` > 50 ms before server atime).
+                    if has_atime && has_ctime && !has_size {
+                        if mtime_ns > eff.mtime_ns.saturating_add(COARSE_CLOCK_TOLERANCE_NS) {
+                            return None;
+                        }
+                        let atime_ns = req_atime_ns?;
+                        let max_local_ts = eff.atime_ns.max(eff.mtime_ns);
+                        if atime_ns < meta.stat.atime_ns.saturating_sub(COARSE_CLOCK_TOLERANCE_NS)
+                            || atime_ns > max_local_ts.saturating_add(COARSE_CLOCK_TOLERANCE_NS)
+                        {
+                            return None;
+                        }
+                    }
+                    // Keep mtime monotonic across the 1-4 ms coarse-clock skew so
+                    // `DataEngine`, `MetaCache::effective_stat()`, and `FuseAttrOut` match
+                    // bit-for-bit and never fire false `remote_data_changed` invalidations.
+                    Some(mtime_ns.max(meta.stat.mtime_ns))
+                } else {
+                    None
+                };
+
+                if let Some(commit_mtime) = new_mtime {
+                    if !try_set_dirty_mtime_nowait(
+                        eng,
+                        remote_ino,
+                        DirectMtimeMode::Set,
+                        commit_mtime,
+                    ) {
+                        return None;
+                    }
+                }
+                // Re-check dirty state after setting mtime so a racing background flush never
+                // loses the requested timestamp (Red-Line #2).
+                if !eng.has_dirty_inode(remote_ino) {
+                    return None;
+                }
+
+                let updated = self.meta_cache.note_local_setattr_dirty(
+                    remote_ino,
+                    new_size,
+                    new_mtime,
+                    req_atime_ns,
+                    req_ctime_ns,
+                )?;
+                return Some(Ok(self.make_attr_out(&updated)));
+            }
+        }
+
+        // Clean inode path (e.g., Linux 6.8 `fuse_evict_inode()` -> `fuse_flush_times()`
+        // during `UNLINK 500`, or redundant post-flush writeback `FUSE_SETATTR`):
+        // Re-verify clean (and no newly raced ordering barrier when `has_size`) before absorbing.
+        if self.data_plane.has_dirty_inode(remote_ino)
+            || (has_size
+                && barrier.is_none()
+                && self.meta_cache.try_get_inode_barrier(remote_ino).is_some())
+        {
+            return None;
+        }
+        // Only absorb when `mtime` matches cached `eff.mtime_ns` within coarse-clock jitter
+        // (so any explicit `utimensat` shifting mtime by > 50 ms ALWAYS persists on server),
+        // and (if `FATTR_SIZE` is set) size matches `eff.size` exactly (no shrink/grow!).
+        let mtime_ns = req_mtime_ns?;
+        if mtime_ns == 0 || eff.mtime_ns.abs_diff(mtime_ns) > COARSE_CLOCK_TOLERANCE_NS {
+            return None;
+        }
+        if has_size && req.size != eff.size {
+            return None;
+        }
+        if let Some(atime_ns) = req_atime_ns {
+            // Kernel `relatime` only advances `atime` up to `now` (modulo coarse clock);
+            // explicit `utimensat` rewinding `atime` into the past or setting a future `atime`
+            // falls through to async `setattr`.
+            let now = now_ns();
+            if atime_ns < eff.atime_ns.saturating_sub(COARSE_CLOCK_TOLERANCE_NS)
+                || atime_ns > now.saturating_add(COARSE_CLOCK_TOLERANCE_NS)
+            {
+                return None;
+            }
+            let updated = self.meta_cache.note_local_atime(remote_ino, atime_ns)?;
+            return Some(Ok(self.make_attr_out(&updated)));
+        }
+        Some(Ok(self.make_attr_out(&meta)))
+    }
+
+    fn try_opendir_sync(
+        &self,
+        ctx: RequestContext,
+        _req: FuseOpenIn,
+    ) -> Option<std::result::Result<FuseOpenOut, i32>> {
+        if let Err(errno) = self.check_claim_healthy() {
+            return Some(Err(errno));
+        }
+        let remote_ino = self.to_remote_ino(ctx.nodeid);
+        let dh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+        self.insert_dir_handle(
+            dh,
+            DirHandle {
+                remote_ino,
+                cached_page: Arc::new(Mutex::new(None)),
+            },
+        );
+        let open_flags = match self.coherence_mode() {
+            CoherenceMode::SingleWriter => FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE,
+            CoherenceMode::SharedCoherent => 0,
+        };
+        Some(Ok(FuseOpenOut {
+            fh: dh,
+            open_flags,
+            backing_id: 0,
+        }))
+    }
+
+    fn try_readdir_sync(
+        &self,
+        ctx: RequestContext,
+        req: FuseReadIn,
+    ) -> Option<std::result::Result<Vec<u8>, i32>> {
+        self.try_do_readdir_sync(ctx, req, false)
+    }
+
+    fn try_readdirplus_sync(
+        &self,
+        ctx: RequestContext,
+        req: FuseReadIn,
+    ) -> Option<std::result::Result<Vec<u8>, i32>> {
+        self.try_do_readdir_sync(ctx, req, true)
+    }
+
+    fn try_releasedir_sync(
+        &self,
+        _ctx: RequestContext,
+        req: FuseReleaseIn,
+    ) -> Option<std::result::Result<(), i32>> {
+        let _ = self.remove_dir_handle(req.fh);
+        Some(Ok(()))
+    }
+
+    fn try_write_sync(
+        &self,
+        ctx: RequestContext,
+        req: FuseWriteIn,
+        data: &[u8],
+    ) -> Option<std::result::Result<u32, i32>> {
+        DtfsFuseV2::try_write_sync(self, ctx, req, data)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mount Entrypoints (`mount_v2` & `run_v2_async`)
+// ---------------------------------------------------------------------------
+
+/// Blocking production mount entrypoint for `dtfs-fuse` v2.
+///
+/// Installs glibc arena tuning before starting the Tokio runtime, listens for
+/// `SIGINT`/`SIGTERM` for graceful flush + unmount + claim release, and runs
+/// [`run_v2_async`] until unmounted.
+pub fn mount_v2(cfg: FuseV2Config) -> Result<()> {
+    dtfs_clientd::install_glibc_arena_tuning();
+
+    let worker_threads = std::env::var("TOKIO_WORKER_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .map(|n| n.clamp(1, 64))
+        .unwrap_or_else(|| cfg.fuse_workers.clamp(4, 16));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .max_blocking_threads(64)
+        .thread_keep_alive(Duration::from_secs(5))
+        .thread_name("dtfs-fuse-v2")
+        .enable_all()
+        .build()
+        .map_err(|e| Error::new(libc::EIO, format!("build tokio runtime: {e}")))?;
+
+    rt.block_on(async move {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let sig_tx = shutdown_tx.clone();
+        let sig_handle = tokio::spawn(async move {
+            drive_shutdown_signals(sig_tx).await;
+        });
+        let res = run_v2_async(cfg, shutdown_rx).await;
+        sig_handle.abort();
+        res
+    })
+}
+
+/// Async mount entrypoint suitable for embedding and live integration tests.
+/// Runs until the filesystem is unmounted externally or `shutdown` becomes `true`.
+pub async fn run_v2_async(
+    cfg: FuseV2Config,
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    run_v2_async_with_ready(cfg, shutdown, None).await
+}
+
+/// RAII fallback guard ensuring an acquired exclusive claim is always released even if
+/// `run_v2_async_with_ready` is cancelled/dropped before its async teardown runs.
+struct ClaimReleaseGuard {
+    rt: tokio::runtime::Handle,
+    meta: Arc<FuseClient>,
+    root_ino: u64,
+    mount_id: u64,
+    armed: bool,
+}
+
+impl ClaimReleaseGuard {
+    fn new(
+        rt: tokio::runtime::Handle,
+        meta: Arc<FuseClient>,
+        root_ino: u64,
+        mount_id: u64,
+    ) -> Self {
+        Self {
+            rt,
+            meta,
+            root_ino,
+            mount_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ClaimReleaseGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let meta = Arc::clone(&self.meta);
+            let root_ino = self.root_ino;
+            let mount_id = self.mount_id;
+            self.rt.spawn(async move {
+                let _ = tokio::time::timeout(
+                    CLAIM_RELEASE_TIMEOUT,
+                    meta.async_claim_release(root_ino, mount_id),
+                )
+                .await;
+            });
+        }
+    }
+}
+
+/// Return `true` for deterministic exclusive-claim fencing errors where another
+/// writer owns an intersecting root (`EBUSY`) or the mount root / authorization
+/// is permanently invalid. Transient transport/outage errors (`EHOSTUNREACH`,
+/// `ECONNREFUSED`, `ETIMEDOUT`, `EAGAIN`, `EIO`, etc.) return `false` so the
+/// renewal loop degrades fail-closed only while the lease is lapsed and
+/// automatically self-heals once `dtfs-server` comes back online.
+fn is_permanent_claim_fence(errno: i32) -> bool {
+    matches!(
+        errno,
+        libc::EBUSY | libc::EACCES | libc::EPERM | libc::ENOSYS | libc::ENOENT | libc::EINVAL
+    )
+}
+
+/// Background exclusive claim renewal & server-restart recovery loop (`dtfs.ko`
+/// parity, `kernel/dtfs.c:2475-2526` + `crates/server/src/claim.rs` W7).
+///
+/// Key invariants:
+/// - **Same-epoch renewal**: keeps mount healthy and refreshes `last_ok`.
+/// - **Server restart / epoch move (`grant.epoch != prev_epoch`)**: the server
+///   clears its in-memory claim table on restart and issues strictly higher
+///   `(unix_ms << 10)` epochs to the first reconnecting client. When the server
+///   grants our exclusive claim with a new epoch, advance `claim_epoch` (also
+///   updating `clientd`'s `claim_epoch_provider`), purge stale clean caches via
+///   `on_epoch_move`, clear any transient `claim_degraded` flag, and keep the
+///   mount live instead of permanently bricking with `ESTALE`.
+/// - **Transient outage > `lease_dur`**: set `claim_degraded = true` fail-closed
+///   while the lease is lapsed so no split-brain mutations proceed, but KEEP
+///   retrying until the server returns or definitively fences with `EBUSY`.
+/// - **Genuine conflict (`EBUSY` or permanent auth/root error)**: permanently
+///   set `claim_degraded = true` and exit the loop.
+#[allow(clippy::too_many_arguments)]
+async fn run_claim_renewal_loop<F, Fut, M>(
+    mut claim_fn: F,
+    claim_epoch: Arc<AtomicU64>,
+    claim_degraded: Arc<AtomicBool>,
+    initial_lease: Duration,
+    max_interval: Duration,
+    retry_floor: Duration,
+    renew_notify: Arc<Notify>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    metrics: Arc<FuseV2Metrics>,
+    mut on_epoch_move: M,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<ClaimGrant, dtfs_core::Error>>,
+    M: FnMut(u64, u64),
+{
+    let mut lease_dur = initial_lease.max(retry_floor);
+    let mut interval = max_interval.min(lease_dur / 4).max(retry_floor);
+    let retry_cap = retry_floor.saturating_mul(2).max(Duration::from_millis(20));
+    let mut last_ok = Instant::now();
+    let mut sleep_dur = interval;
+    let mut last_degraded_log: Option<Instant> = None;
+
+    loop {
+        tokio::select! {
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = renew_notify.notified() => {}
+            _ = tokio::time::sleep(sleep_dur) => {}
+        }
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        match claim_fn().await {
+            Ok(grant) => {
+                let prev_epoch = claim_epoch.load(Ordering::Acquire);
+                let new_epoch = grant.epoch;
+                let was_degraded = claim_degraded.load(Ordering::Acquire);
+                if new_epoch != prev_epoch {
+                    claim_epoch.store(new_epoch, Ordering::Release);
+                    metrics.claim_epoch_moves.fetch_add(1, Ordering::Relaxed);
+                    on_epoch_move(prev_epoch, new_epoch);
+                    claim_degraded.store(false, Ordering::Release);
+                    metrics.claim_degraded.store(0, Ordering::Relaxed);
+                    eprintln!(
+                        "dtfs-fuse v2 claim epoch moved {prev_epoch} -> {new_epoch} \
+                         (server restart / re-claim, recovered_from_degraded={was_degraded}); \
+                         invalidated caches and resumed mount"
+                    );
+                } else if was_degraded {
+                    on_epoch_move(prev_epoch, new_epoch);
+                    claim_degraded.store(false, Ordering::Release);
+                    metrics.claim_degraded.store(0, Ordering::Relaxed);
+                    eprintln!(
+                        "dtfs-fuse v2 claim lease recovered at epoch {new_epoch} \
+                         after transient outage; invalidated caches and resumed mount"
+                    );
+                }
+                if grant.lease_seconds > 0 {
+                    lease_dur = Duration::from_secs(grant.lease_seconds as u64).max(retry_floor);
+                    interval = max_interval.min(lease_dur / 4).max(retry_floor);
+                }
+                last_ok = Instant::now();
+                sleep_dur = interval;
+                last_degraded_log = None;
+            }
+            Err(e) if is_permanent_claim_fence(e.code) => {
+                eprintln!(
+                    "dtfs-fuse v2 claim fenced (errno {}): {}; degrading mount",
+                    e.code, e.message
+                );
+                claim_degraded.store(true, Ordering::Release);
+                metrics.claim_degraded.store(1, Ordering::Relaxed);
+                break;
+            }
+            Err(e) => {
+                let elapsed = Instant::now().saturating_duration_since(last_ok);
+                if elapsed > lease_dur {
+                    claim_degraded.store(true, Ordering::Release);
+                    metrics.claim_degraded.store(1, Ordering::Relaxed);
+                    let should_log = last_degraded_log
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+                    if should_log {
+                        last_degraded_log = Some(Instant::now());
+                        eprintln!(
+                            "dtfs-fuse v2 claim lease expired during server outage (errno {}): {}; \
+                             temporarily degrading mount and continuing re-claim retries",
+                            e.code, e.message
+                        );
+                    }
+                    sleep_dur = retry_cap.min(interval).max(retry_floor);
+                } else {
+                    // Retry promptly while lease still has headroom instead of
+                    // sleeping the full renewal interval (up to 30s).
+                    let remaining = lease_dur.saturating_sub(elapsed);
+                    sleep_dur = retry_floor
+                        .max(remaining / 4)
+                        .min(retry_cap)
+                        .min(interval);
+                }
+            }
+        }
+    }
+}
+
+/// Variant of [`run_v2_async`] that delivers the live `Arc<DtfsFuseV2>` and
+/// negotiated `NegotiatedCaps` once `FUSE_INIT` completes.
+pub async fn run_v2_async_with_ready(
+    mut cfg: FuseV2Config,
+    shutdown: watch::Receiver<bool>,
+    ready_tx: Option<oneshot::Sender<(Arc<DtfsFuseV2>, NegotiatedCaps)>>,
+) -> Result<()> {
+    let rt_handle = tokio::runtime::Handle::current();
+
+    // 1. Connect async HTTP/2 gRPC metadata client (1 initial connection, scales on demand).
+    let meta = Arc::new(
+        FuseClient::connect_with_handle(
+            &cfg.meta_grpc_endpoint,
+            cfg.token.clone(),
+            cfg.rpc_timeout,
+            cfg.rpc_max_connections.clamp(1, 64),
+            cfg.rpc_concurrency.clamp(1, 1024),
+            rt_handle.clone(),
+        )
+        .map_err(client_to_core_err)?,
+    );
+
+    // 2. Resolve subtree root path via async lookup from global root ino 1.
+    let remote_root_stat = resolve_root_path(&meta, &cfg.root_path).await?;
+    if remote_root_stat.kind != "dir" {
+        return Err(Error::new(
+            libc::ENOTDIR,
+            format!("root_path '{}' is not a directory", cfg.root_path),
+        ));
+    }
+    let remote_root_ino = remote_root_stat.ino;
+
+    // 3. Generate unique non-zero mount identity, attach `x-dtfs-mount` unconditionally
+    //    (so server CoherenceHub skips self-recall and self-origin invalidations even on
+    //    non-exclusive mounts), and optionally acquire exclusive claim lease.
+    let mount_id = generate_mount_id();
+    meta.set_claim_mount(mount_id);
+    let claim_epoch = Arc::new(AtomicU64::new(0));
+    let claim_degraded = Arc::new(AtomicBool::new(false));
+    let mut claim_lease_secs = 0u32;
+
+    let mut claim_guard = if cfg.exclusive {
+        let grant = meta
+            .async_claim(remote_root_ino, true, mount_id)
+            .await
+            .map_err(client_to_core_err)?;
+        claim_epoch.store(grant.epoch, Ordering::Release);
+        claim_lease_secs = grant.lease_seconds;
+        Some(ClaimReleaseGuard::new(
+            rt_handle.clone(),
+            Arc::clone(&meta),
+            remote_root_ino,
+            mount_id,
+        ))
+    } else {
+        None
+    };
+
+    // 4. Construct DirectDataPlane, coherence tasks, and run the FUSE session inside a
+    //    scoped async block so ANY early setup failure still executes clean teardown
+    //    (stop background tasks, endmount, release coherence lease & exclusive claim).
+    let (internal_shutdown_tx, internal_shutdown_rx) = watch::channel(false);
+    struct ShutdownOnDrop(watch::Sender<bool>);
+    impl Drop for ShutdownOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.send(true);
+        }
+    }
+    let _shutdown_guard = ShutdownOnDrop(internal_shutdown_tx.clone());
+    let mut bg_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut data_plane_opt: Option<Arc<DirectDataPlane>> = None;
+    let mut handler_opt: Option<Arc<DtfsFuseV2>> = None;
+    let mut coherence_release_client: Option<Arc<CoherenceClient>> = None;
+
+    let session_res: Result<()> = async {
+        let mut embedded_meta_http: Option<Arc<MetaClient>> = None;
+
+        let data_plane = match cfg.data_plane_mode {
+            DataPlaneMode::Embedded => {
+                if !cfg.meta_http_endpoint.trim().is_empty() {
+                    cfg.clientd_config.server_http =
+                        cfg.meta_http_endpoint.trim_end_matches('/').to_owned();
+                }
+                if !cfg.token.trim().is_empty() {
+                    cfg.clientd_config.token = Some(cfg.token.clone());
+                }
+                cfg.clientd_config.normalize_embedded()?;
+                let cd_cfg = Arc::new(cfg.clientd_config.clone());
+                let cd_token = cd_cfg.resolve_token()?;
+                let cd_metrics = Arc::new(ClientdMetrics::default());
+
+                let cache = CacheManager::open(
+                    std::path::Path::new(&cd_cfg.cache_dir),
+                    cd_cfg.ram_read_bytes,
+                    cd_cfg.disk_cache_bytes,
+                    Arc::clone(&cd_metrics),
+                )?;
+                let meta_http = Arc::new(MetaClient::new(
+                    cd_cfg.server_http.clone(),
+                    cd_token,
+                    cd_cfg.read_plan_ttl_ms,
+                    Arc::clone(&cd_metrics),
+                )?);
+                // Always tag direct HTTP requests with `X-DTFS-Mount: <mount_id>` so
+                // `read-plan-batch` & `commit-batch` never trigger SingleWriter self-recall.
+                meta_http.set_mount_id(mount_id);
+
+                let layout = fetch_layout_with_retries(&meta_http).await?;
+                let bos = Arc::new(BosPool::from_config_and_layout(
+                    &cd_cfg,
+                    &layout,
+                    Arc::clone(&cd_metrics),
+                )?);
+                let engine = DataEngine::new(
+                    Arc::clone(&cd_cfg),
+                    Arc::clone(&meta_http),
+                    bos,
+                    cache,
+                    Arc::clone(&cd_metrics),
+                    layout.max_pack_bytes,
+                )?;
+
+                if cfg.exclusive {
+                    let ep = Arc::clone(&claim_epoch);
+                    engine.set_claim_epoch_provider(Arc::new(move || {
+                        (mount_id, ep.load(Ordering::Acquire))
+                    }));
+                } else {
+                    // Non-exclusive mounts carry `mount_id` in `DirectCommitBatchRequest`
+                    // with `claim_epoch = 0` (fencing travels via `X-DTFS-Coherence-Epoch`).
+                    engine.set_claim_epoch_provider(Arc::new(move || (mount_id, 0)));
+                }
+                embedded_meta_http = Some(meta_http);
+
+                let flusher = dtfs_clientd::spawn_background_flusher(
+                    Arc::clone(&engine),
+                    Arc::clone(&cd_metrics),
+                    cd_cfg.flush_interval_ms,
+                    internal_shutdown_rx.clone(),
+                );
+                bg_tasks.push(flusher);
+                Arc::new(DirectDataPlane::embedded(engine))
+            }
+            DataPlaneMode::ExternalClientd(addr) => {
+                let cli = Arc::new(Dtf1DataClient::new(addr, cfg.token.clone(), mount_id));
+                cli.connect_and_verify().await?;
+                Arc::new(DirectDataPlane::external(cli))
+            }
+        };
+        data_plane_opt = Some(Arc::clone(&data_plane));
+
+        // 4b. Auto-discover `coherence_listen` from gRPC `Status` (unless explicitly configured)
+        //     and register our adaptive cross-client coherence lease (gracefully skipping on
+        //     legacy v0.2 servers returning 404/405/501).
+        let status_coherence_listen = if cfg.coherence_endpoint.is_none() {
+            meta.async_status()
+                .await
+                .ok()
+                .and_then(|st| extract_coherence_listen_from_status(&st.extras_json))
+        } else {
+            None
+        };
+        let resolved_coherence = resolve_coherence_endpoints(
+            cfg.coherence_endpoint.as_deref(),
+            &cfg.meta_http_endpoint,
+            status_coherence_listen.as_deref(),
+        );
+
+        let mut active_coherence: Option<(Arc<CoherenceClient>, String, u64, u64, bool)> = None;
+        if let Some((control_url, stream_url)) = resolved_coherence {
+            let coh_cfg = CoherenceClientConfig {
+                control_base_url: control_url.clone(),
+                stream_base_url: stream_url.clone(),
+                token: cfg.token.clone(),
+                mount_id,
+                root_ino: remote_root_ino,
+                wants_single_writer: true,
+                lease_ttl_secs: cfg.coherence_lease_ttl_secs.clamp(15, 300),
+                heartbeat_interval_override: None,
+            };
+            if let Ok(coh_client) = CoherenceClient::new(coh_cfg).map(Arc::new) {
+                match coh_client.register_initial_lease().await {
+                    RegisterLeaseOutcome::Active(reply) => {
+                        cfg.initial_coherence_mode = wire_to_local_mode(reply.mode);
+                        if let Some(ref mh) = embedded_meta_http {
+                            mh.set_coherence_epoch(reply.lease_epoch);
+                        }
+                        coherence_release_client = Some(Arc::clone(&coh_client));
+                        active_coherence = Some((
+                            coh_client,
+                            stream_url,
+                            reply.coherence_seq,
+                            reply.lease_epoch,
+                            reply.recall_pending,
+                        ));
+                    }
+                    RegisterLeaseOutcome::Unsupported => {}
+                    RegisterLeaseOutcome::Unavailable(_) => {
+                        coherence_release_client = Some(Arc::clone(&coh_client));
+                        active_coherence = Some((coh_client, stream_url, 0, 0, false));
+                    }
+                }
+            }
+        }
+
+        // 6. Mount `fuse.dtfs` via mount(2) (root) or fusermount3 + SCM_RIGHTS (non-root).
+        let mut mount_cfg = MountConfig::new(&cfg.mountpoint);
+        mount_cfg.allow_other = cfg.allow_other;
+        mount_cfg.read_only = cfg.read_only;
+        let mount = Arc::new(FuseMount::mount(&mount_cfg).map_err(|e| {
+            Error::new(
+                e.raw_os_error().unwrap_or(libc::EIO),
+                format!("mount fuse.dtfs at {:?}: {e}", cfg.mountpoint),
+            )
+        })?);
+
+        // 7. Create PassthroughManager, Metrics, and DtfsFuseV2 handler.
+        let pt_fd = mount
+            .dup_dev_fd()
+            .map_err(|e| Error::new(e.raw_os_error().unwrap_or(libc::EIO), e.to_string()))?;
+        let passthrough = Arc::new(PassthroughManager::new(
+            pt_fd,
+            false,
+            DEFAULT_MAX_PASSTHROUGH_FDS,
+        ));
+        let fuse_metrics = Arc::new(FuseV2Metrics::new());
+
+        let (init_done_tx, init_done_rx) = oneshot::channel();
+        let handler = Arc::new(DtfsFuseV2::new(
+            cfg.clone(),
+            Arc::clone(&meta),
+            Arc::clone(&data_plane),
+            passthrough,
+            Arc::clone(&fuse_metrics),
+            remote_root_ino,
+            mount_id,
+            Arc::clone(&claim_degraded),
+            Some(init_done_tx),
+        ));
+        handler_opt = Some(Arc::clone(&handler));
+        // Pre-seed root inode metadata in MetaCache with initial kernel lookup_count = 1
+        // and start the background coalescing CloseBatcher on the Tokio runtime.
+        handler.record_server_stat_with_lookup(remote_root_stat, false, 1);
+        handler.start_close_batcher(&rt_handle);
+
+        // 7b. Start adaptive coherence heartbeat + NDJSON push-stream tasks if active.
+        if let Some(ref mh) = embedded_meta_http {
+            let mh_cb = Arc::clone(mh);
+            handler.set_coherence_epoch_cb(Arc::new(move |ep| {
+                mh_cb.set_coherence_epoch(ep);
+            }));
+        }
+        if let Some((coh_client, stream_url, init_seq, init_epoch, init_recall_pending)) =
+            active_coherence
+        {
+            handler.set_coherence_endpoint(Some(stream_url));
+            handler.set_coherence_epoch(init_epoch);
+            let coh_tasks = spawn_coherence_tasks(
+                Arc::clone(&coh_client),
+                Arc::clone(&handler),
+                init_seq,
+                init_epoch,
+                init_recall_pending,
+                internal_shutdown_rx.clone(),
+            );
+            bg_tasks.extend(coh_tasks);
+        }
+
+        // 7c. Spawn background exclusive claim renewal & server-restart recovery task.
+        //     Placed after `handler` creation so epoch moves on server restart can
+        //     immediately update `claim_epoch` (propagating to `clientd`), invalidate
+        //     stale clean caches via `handler.apply_full_resync()`, and wake promptly
+        //     when coherence detects a restart.
+        if cfg.exclusive && claim_lease_secs > 0 {
+            let renew_meta = Arc::clone(&meta);
+            let renew_epoch = Arc::clone(&claim_epoch);
+            let renew_degraded = Arc::clone(&claim_degraded);
+            let renew_handler = Arc::clone(&handler);
+            let renew_notify = handler.claim_renew_notify();
+            let renew_metrics = Arc::clone(&fuse_metrics);
+            let renew_shutdown = internal_shutdown_rx.clone();
+            let initial_lease = Duration::from_secs(claim_lease_secs as u64);
+            bg_tasks.push(tokio::spawn(async move {
+                run_claim_renewal_loop(
+                    move || {
+                        let m = Arc::clone(&renew_meta);
+                        async move {
+                            m.async_claim(remote_root_ino, true, mount_id)
+                                .await
+                                .map_err(client_to_core_err)
+                        }
+                    },
+                    renew_epoch,
+                    renew_degraded,
+                    initial_lease,
+                    CLAIM_RENEW_INTERVAL,
+                    Duration::from_secs(1),
+                    renew_notify,
+                    renew_shutdown,
+                    renew_metrics,
+                    move |_old_epoch, _new_epoch| {
+                        renew_handler.apply_full_resync();
+                    },
+                )
+                .await;
+            }));
+        }
+
+        // Deliver `(Arc<DtfsFuseV2>, NegotiatedCaps)` once FUSE_INIT finishes.
+        if let Some(caller_ready_tx) = ready_tx {
+            let handler_ready = Arc::clone(&handler);
+            tokio::spawn(async move {
+                if let Ok(caps) = init_done_rx.await {
+                    let _ = caller_ready_tx.send((handler_ready, caps));
+                }
+            });
+        }
+
+        // 8. Optionally start embedded HTTP observability & debug server.
+        if let Some(listen_addr) = cfg.metrics_listen {
+            let listener = TcpListener::bind(listen_addr).await.map_err(|e| {
+                Error::new(
+                    e.raw_os_error().unwrap_or(libc::EIO),
+                    format!("bind metrics listener {listen_addr}: {e}"),
+                )
+            })?;
+            let h_drop = Arc::clone(&handler);
+            let h_caps = Arc::clone(&handler);
+            let obs_state = Arc::new(HttpObsState {
+                fuse_metrics: Arc::clone(&fuse_metrics),
+                data_plane: Arc::clone(&data_plane),
+                on_drop_meta_cache: Arc::new(move || h_drop.clear_clean_meta()),
+                caps_provider: Arc::new(move || h_caps.caps_snapshot()),
+            });
+            let obs_shutdown = internal_shutdown_rx.clone();
+            bg_tasks.push(tokio::spawn(async move {
+                let _ = serve_http_obs(listener, obs_state, obs_shutdown).await;
+            }));
+        }
+
+        // 9. Run native multi-queue Linux 6.x FUSE session on a blocking thread.
+        let mut init_cfg = FuseInitConfig::default();
+        init_cfg.writeback_cache = cfg.writeback_cache && !cfg.read_only;
+        init_cfg.splice = cfg.splice;
+        init_cfg.passthrough = cfg.passthrough
+            && cfg.read_only
+            && !init_cfg.writeback_cache
+            && matches!(cfg.data_plane_mode, DataPlaneMode::Embedded);
+        init_cfg.over_io_uring = cfg.io_uring;
+        init_cfg.request_timeout_secs = cfg.request_timeout_secs;
+        init_cfg.max_background = cfg.max_background.max(1);
+        init_cfg.congestion_threshold = cfg.congestion_threshold.max(1);
+
+        let session_cfg = FuseSessionConfig {
+            init: init_cfg,
+            num_workers: cfg.fuse_workers.clamp(1, 32),
+            io_uring_enabled: cfg.io_uring,
+            splice_read_enabled: cfg.splice,
+            ..FuseSessionConfig::default()
+        };
+
+        let session = FuseSession::new(session_cfg, fuse_metrics);
+        let session_mount = Arc::clone(&mount);
+        let session_handler = Arc::clone(&handler);
+        let session_rt = rt_handle.clone();
+        tokio::task::spawn_blocking(move || {
+            session.run(session_mount, session_handler, session_rt, shutdown)
+        })
+        .await
+        .map_err(|e| Error::new(libc::EIO, format!("fuse session task join: {e}")))?
+        .map_err(|e| Error::new(e.raw_os_error().unwrap_or(libc::EIO), format!("fuse session: {e}")))
+        .map(|_| ())
+    }
+    .await;
+
+    // 10. Clean teardown: stop background tasks (bounded so unmount never stalls on dead server),
+    //     final flush (if not already run by `destroy()`), and release coherence lease + exclusive
+    //     claim concurrently with bounded timeouts so CSI pod restarts never wait for lease expiry.
+    let _ = internal_shutdown_tx.send(true);
+    let join_deadline = tokio::time::Instant::now() + BG_TASK_SHUTDOWN_TIMEOUT;
+    for mut t in bg_tasks {
+        if tokio::time::timeout_at(join_deadline, &mut t).await.is_err() {
+            t.abort();
+        }
+    }
+    if let Some(ref handler) = handler_opt {
+        handler.notify_worker.stop_async().await;
+    }
+    if let Some(ref dp) = data_plane_opt {
+        if handler_opt.as_ref().is_none_or(|h| !h.endmount_done()) {
+            let _ = dp.endmount().await;
+        }
+    }
+    let release_coh = async {
+        if let Some(coh_client) = coherence_release_client {
+            coh_client.release_lease_bounded().await;
+        }
+    };
+    let release_claim = async {
+        if cfg.exclusive {
+            let _ = tokio::time::timeout(
+                CLAIM_RELEASE_TIMEOUT,
+                meta.async_claim_release(remote_root_ino, mount_id),
+            )
+            .await;
+        }
+    };
+    tokio::join!(release_coh, release_claim);
+    if let Some(ref mut g) = claim_guard {
+        g.disarm();
+    }
+
+    session_res
+}
+
+async fn resolve_root_path(meta: &FuseClient, root_path: &str) -> Result<FileStat> {
+    let mut stat = meta
+        .async_stat(1, false)
+        .await
+        .map_err(client_to_core_err)?;
+    for comp in root_path.split('/').filter(|p| !p.is_empty()) {
+        stat = meta
+            .async_lookup(stat.ino, comp.as_bytes())
+            .await
+            .map_err(client_to_core_err)?;
+    }
+    Ok(stat)
+}
+
+async fn fetch_layout_with_retries(
+    meta_http: &MetaClient,
+) -> Result<dtfs_core::direct::DirectStorageLayout> {
+    let mut last_err = None;
+    for attempt in 0..10 {
+        match meta_http.get_layout().await {
+            Ok(layout) => return Ok(layout),
+            Err(e) => {
+                last_err = Some(e);
+                tokio::time::sleep(Duration::from_millis(100 * (attempt + 1) as u64)).await;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        Error::new(libc::EHOSTUNREACH, "failed to fetch direct storage layout")
+    }))
+}
+
+fn generate_mount_id() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let pid = std::process::id() as u64;
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let mixed = nanos
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ pid.rotate_left(17)
+        ^ seq.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    if mixed == 0 {
+        1
+    } else {
+        mixed
+    }
+}
+
+fn is_fast_negative_xattr(name: &str) -> bool {
+    name.starts_with("security.") || name.starts_with("system.posix_acl_")
+}
+
+/// Linux VFS SUID/SGID drop mask for `FUSE_HANDLE_KILLPRIV_V2`:
+/// always strips `S_ISUID`; strips `S_ISGID` only when `S_IXGRP` is set.
+#[inline]
+fn kill_suidgid_mask(mode: u32) -> u32 {
+    let mut mask = 0u32;
+    if (mode & libc::S_ISUID) != 0 {
+        mask |= libc::S_ISUID;
+    }
+    if (mode & (libc::S_ISGID | libc::S_IXGRP)) == (libc::S_ISGID | libc::S_IXGRP) {
+        mask |= libc::S_ISGID;
+    }
+    mask
+}
+
+#[inline]
+fn is_dir_stat(stat: &FileStat) -> bool {
+    (stat.mode & libc::S_IFMT) == libc::S_IFDIR || stat.kind == "dir"
+}
+
+#[inline]
+fn is_reg_stat(stat: &FileStat) -> bool {
+    let ifmt = stat.mode & libc::S_IFMT;
+    ifmt == libc::S_IFREG || (ifmt == 0 && stat.kind == "file")
+}
+
+#[inline]
+fn dirent_plus_entry_len(name_len: usize) -> usize {
+    let raw = std::mem::size_of::<FuseDirentPlus>() + name_len;
+    (raw + 7) & !7
+}
+
+#[inline]
+fn compact_stat_to_fuse_attr(stat: &CompactStat, blksize: u32) -> FuseAttr {
+    let mode = stat.effective_mode();
+    let blocks = stat.size.div_ceil(512);
+    FuseAttr {
+        ino: stat.ino,
+        size: stat.size,
+        blocks,
+        atime: stat.atime_ns / 1_000_000_000,
+        mtime: stat.mtime_ns / 1_000_000_000,
+        ctime: stat.ctime_ns / 1_000_000_000,
+        atimensec: (stat.atime_ns % 1_000_000_000) as u32,
+        mtimensec: (stat.mtime_ns % 1_000_000_000) as u32,
+        ctimensec: (stat.ctime_ns % 1_000_000_000) as u32,
+        mode,
+        nlink: stat.nlink,
+        uid: stat.uid,
+        gid: stat.gid,
+        rdev: stat.rdev,
+        blksize,
+        flags: 0,
+    }
+}
+
+#[inline]
+fn compact_stat_to_fuse_statx(stat: &CompactStat, blksize: u32) -> FuseStatx {
+    let attr = compact_stat_to_fuse_attr(stat, blksize);
+    let rdev_major = libc::major(attr.rdev as libc::dev_t);
+    let rdev_minor = libc::minor(attr.rdev as libc::dev_t);
+    FuseStatx {
+        mask: STATX_BASIC_STATS,
+        blksize,
+        attributes: 0,
+        nlink: attr.nlink,
+        uid: attr.uid,
+        gid: attr.gid,
+        mode: attr.mode as u16,
+        spare0: [0],
+        ino: attr.ino,
+        size: attr.size,
+        blocks: attr.blocks,
+        attributes_mask: 0,
+        atime: FuseSxTime {
+            tv_sec: attr.atime as i64,
+            tv_nsec: attr.atimensec,
+            reserved: 0,
+        },
+        btime: FuseSxTime::default(),
+        ctime: FuseSxTime {
+            tv_sec: attr.ctime as i64,
+            tv_nsec: attr.ctimensec,
+            reserved: 0,
+        },
+        mtime: FuseSxTime {
+            tv_sec: attr.mtime as i64,
+            tv_nsec: attr.mtimensec,
+            reserved: 0,
+        },
+        rdev_major,
+        rdev_minor,
+        dev_major: 0,
+        dev_minor: 0,
+        spare2: [0; 14],
+    }
+}
+
+fn noop_waker() -> std::task::Waker {
+    unsafe fn clone(_: *const ()) -> std::task::RawWaker {
+        std::task::RawWaker::new(std::ptr::null(), &VTABLE)
+    }
+    unsafe fn wake(_: *const ()) {}
+    unsafe fn wake_by_ref(_: *const ()) {}
+    unsafe fn drop(_: *const ()) {}
+    static VTABLE: std::task::RawWakerVTable =
+        std::task::RawWakerVTable::new(clone, wake, wake_by_ref, drop);
+    unsafe { std::task::Waker::from_raw(std::task::RawWaker::new(std::ptr::null(), &VTABLE)) }
+}
+
+/// Poll `DataEngine::set_dirty_mtime` once without blocking. Returns `true` only when the
+/// call completed synchronously (`Poll::Ready(Ok(()))`, meaning no upload wave was actively
+/// in flight for `ino`); returns `false` if an upload wave is in flight or an error occurred.
+fn try_set_dirty_mtime_nowait(
+    eng: &DataEngine,
+    ino: u64,
+    mtime_mode: DirectMtimeMode,
+    mtime_ns: u64,
+) -> bool {
+    let waker = noop_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+    let fut = eng.set_dirty_mtime(ino, mtime_mode, mtime_ns);
+    tokio::pin!(fut);
+    matches!(fut.poll(&mut cx), std::task::Poll::Ready(Ok(())))
+}
+
+/// Classify an incoming server `FileStat` against cached `prev`, returning
+/// `(next_generation, remote_data_changed)`. Compares against `prev.effective_stat()`
+/// so our own background flush catching up on the server does not fire false invalidations,
+/// and absorbs server catchup for locally mutated directories (`prev.local_dir_mutated`).
+fn classify_server_stat_change(
+    prev: &InodeMeta,
+    stat: &FileStat,
+    is_dirty: bool,
+    from_local_mutation: bool,
+) -> (u64, bool) {
+    let eff = prev.effective_compact_stat();
+    let server_changed = prev.stat.size != stat.size || prev.stat.mtime_ns != stat.mtime_ns;
+    let remote_changed = eff.size != stat.size || eff.mtime_ns != stat.mtime_ns;
+    let any_changed = server_changed
+        || prev.stat.ctime_ns != stat.ctime_ns
+        || prev.stat.mode != stat.mode
+        || prev.stat.nlink != stat.nlink;
+    let local_dir_catchup = prev.local_dir_mutated() && is_dir_stat(stat);
+    if any_changed {
+        (
+            prev.generation.saturating_add(1),
+            remote_changed && !is_dirty && !from_local_mutation && !local_dir_catchup,
+        )
+    } else {
+        (prev.generation, false)
+    }
+}
+
+/// Normalize `user.sha256` xattr values into consistent 64-byte lowercase ASCII hex so
+/// server-returned 32-byte raw digests and client-computed 64-byte hex digests always match.
+fn normalize_sha256_xattr(raw: Vec<u8>) -> Vec<u8> {
+    if raw.len() == 32 {
+        hex::encode(&raw).into_bytes()
+    } else if raw.len() == 64 && raw.iter().all(|b| b.is_ascii_hexdigit()) {
+        raw.into_iter().map(|b| b.to_ascii_lowercase()).collect()
+    } else {
+        raw
+    }
+}
+
+/// Clamp `copy_file_range(2)` copy length to available source bytes `[off_in, src_size)`.
+#[inline]
+fn clamped_copy_len(req_len: u64, src_size: u64, off_in: u64) -> u64 {
+    req_len.min(src_size.saturating_sub(off_in))
+}
+
+/// Return `true` if two ranges `[off_in, off_in + len)` and `[off_out, off_out + len)` overlap.
+#[inline]
+fn copy_ranges_overlap(off_in: u64, off_out: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let src_end = off_in.saturating_add(len);
+    let dst_end = off_out.saturating_add(len);
+    off_in < dst_end && off_out < src_end
+}
+
+/// Evaluate POSIX `access(2)` permission bits for caller `(uid, gid)` against `CompactStat`.
+fn posix_access_check_compact(
+    uid: u32,
+    gid: u32,
+    stat: &CompactStat,
+    mask: i32,
+) -> std::result::Result<(), i32> {
+    let mut need = 0u32;
+    if (mask & libc::R_OK) != 0 {
+        need |= 4;
+    }
+    if (mask & libc::W_OK) != 0 {
+        need |= 2;
+    }
+    if (mask & libc::X_OK) != 0 {
+        need |= 1;
+    }
+    if need == 0 {
+        return Ok(());
+    }
+    if uid == 0 {
+        if (need & 1) != 0 && !stat.is_dir() && (stat.mode & 0o111) == 0 {
+            return Err(libc::EACCES);
+        }
+        return Ok(());
+    }
+    let perm = if uid == stat.uid {
+        (stat.mode >> 6) & 0o7
+    } else if gid == stat.gid {
+        (stat.mode >> 3) & 0o7
+    } else {
+        stat.mode & 0o7
+    };
+    if (perm & need) == need {
+        Ok(())
+    } else {
+        Err(libc::EACCES)
+    }
+}
+
+/// Evaluate POSIX `access(2)` permission bits for caller `(uid, gid)` against `stat`.
+fn posix_access_check(
+    uid: u32,
+    gid: u32,
+    stat: &FileStat,
+    mask: i32,
+) -> std::result::Result<(), i32> {
+    posix_access_check_compact(uid, gid, &CompactStat::from_file_stat(stat), mask)
+}
+
+fn format_xattr_reply(val: Vec<u8>, size: u32) -> std::result::Result<XattrReply, i32> {
+    if size == 0 {
+        Ok(XattrReply::Size(val.len() as u32))
+    } else if (size as usize) < val.len() {
+        Err(libc::ERANGE)
+    } else {
+        Ok(XattrReply::Data(val))
+    }
+}
+
+#[inline]
+fn errno_from_client(err: &dtfs_client::Error) -> i32 {
+    if (1..=4095).contains(&err.code) {
+        err.code
+    } else {
+        libc::EIO
+    }
+}
+
+#[inline]
+fn errno_from_core(err: &dtfs_core::Error) -> i32 {
+    if (1..=4095).contains(&err.code) {
+        err.code
+    } else {
+        libc::EIO
+    }
+}
+
+#[inline]
+fn client_to_core_err(err: dtfs_client::Error) -> Error {
+    Error::new(errno_from_client(&err), err.message)
+}
+
+async fn drive_shutdown_signals(shutdown_tx: watch::Sender<bool>) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        let mut sigint = signal(SignalKind::interrupt()).expect("install SIGINT handler");
+        // Keep signal streams alive across drain & `claim_release` so a second SIGTERM/SIGINT
+        // never aborts teardown before the exclusive lease is cleanly released.
+        loop {
+            tokio::select! {
+                _ = sigint.recv() => { let _ = shutdown_tx.send(true); }
+                _ = sigterm.recv() => { let _ = shutdown_tx.send(true); }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = shutdown_tx.send(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_stat(ino: u64, size: u64, mtime_ns: u64) -> FileStat {
+        FileStat {
+            ino,
+            kind: "file".to_owned(),
+            size,
+            mode: libc::S_IFREG | 0o644,
+            uid: 1000,
+            gid: 1000,
+            nlink: 1,
+            atime_ns: mtime_ns,
+            mtime_ns,
+            ctime_ns: mtime_ns,
+            blocks: Some(size.div_ceil(512)),
+            rdev: 0,
+            xattr_hint: 0,
+        }
+    }
+
+    fn build_test_handler(remote_root_ino: u64) -> DtfsFuseV2 {
+        let rt_handle = tokio::runtime::Handle::current();
+        let meta = Arc::new(
+            FuseClient::connect_with_handle(
+                "http://127.0.0.1:1",
+                String::new(),
+                Duration::from_secs(1),
+                1,
+                4,
+                rt_handle,
+            )
+            .expect("lazy client"),
+        );
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let data_plane = Arc::new(DirectDataPlane::external(Arc::new(Dtf1DataClient::new(
+            addr,
+            String::new(),
+            1,
+        ))));
+        let dev_null = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let passthrough = Arc::new(PassthroughManager::new(dev_null.into(), false, 16));
+        let metrics = Arc::new(FuseV2Metrics::new());
+        let cfg = FuseV2Config::default();
+        DtfsFuseV2::new(
+            cfg,
+            meta,
+            data_plane,
+            passthrough,
+            metrics,
+            remote_root_ino,
+            1,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn to_fuse_ino_prevents_global_root_aliasing_on_subtree_mounts() {
+        let root_fs = build_test_handler(FUSE_ROOT_ID);
+        assert_eq!(root_fs.to_fuse_ino(FUSE_ROOT_ID), Some(FUSE_ROOT_ID));
+        assert_eq!(root_fs.to_fuse_ino(42), Some(42));
+
+        let sub_fs = build_test_handler(42);
+        assert_eq!(sub_fs.to_fuse_ino(42), Some(FUSE_ROOT_ID));
+        assert_eq!(
+            sub_fs.to_fuse_ino(FUSE_ROOT_ID),
+            None,
+            "global root 1 must NOT alias to subtree FUSE_ROOT_ID"
+        );
+        assert_eq!(sub_fs.to_fuse_ino(99), Some(99));
+    }
+
+    #[tokio::test]
+    async fn record_server_stat_does_not_thrash_cache_on_self_flush_catchup() {
+        let fs = build_test_handler(FUSE_ROOT_ID);
+        // Initial clean file of size 0, mtime 100.
+        fs.record_server_stat(sample_stat(50, 0, 100), false);
+        fs.meta_cache
+            .put_xattr(50, "user.custom".into(), Some(b"ok".to_vec()), 1);
+
+        // Local buffered write advances local_size=4096, local_mtime=500.
+        fs.meta_cache.note_local_write(50, 4096, 500);
+
+        // Background flush commits (4096, 500) to server; subsequent getattr refreshes
+        // server stat with `from_local_mutation = false`. Because effective_stat() matches
+        // incoming stat (4096, 500), it must NOT treat this as a remote change!
+        let prev_before_catchup = fs.meta_cache.get_inode_any(50).unwrap();
+        let (_, self_flush_remote_changed) =
+            classify_server_stat_change(&prev_before_catchup, &sample_stat(50, 4096, 500), false, false);
+        assert!(
+            !self_flush_remote_changed,
+            "self-flush catchup must not trigger remote invalidation"
+        );
+        let after_self = fs.record_server_stat(sample_stat(50, 4096, 500), false);
+        assert_eq!(after_self.stat.size, 4096);
+        assert_eq!(after_self.stat.mtime_ns, 500);
+        // Local overrides should be cleared now that server caught up.
+        assert_eq!(after_self.local_size(), None);
+        assert_eq!(after_self.local_mtime_ns(), None);
+
+        // Now a genuine remote change (size=8192, mtime=900) MUST classify as remote_data_changed!
+        let (_, genuine_remote_changed) =
+            classify_server_stat_change(&after_self, &sample_stat(50, 8192, 900), false, false);
+        assert!(
+            genuine_remote_changed,
+            "genuine remote change must trigger invalidation"
+        );
+        let after_remote = fs.record_server_stat(sample_stat(50, 8192, 900), false);
+        assert_eq!(after_remote.stat.size, 8192);
+        assert!(after_remote.generation > after_self.generation);
+    }
+
+    #[test]
+    fn user_sha256_encoding_is_uniform_64_byte_lowercase_hex() {
+        let raw_32 = vec![0xab; 32];
+        let expected_hex = "ab".repeat(32);
+        assert_eq!(normalize_sha256_xattr(raw_32), expected_hex.as_bytes());
+
+        let upper_64 = "AB".repeat(32).into_bytes();
+        assert_eq!(normalize_sha256_xattr(upper_64), expected_hex.as_bytes());
+
+        let lower_64 = expected_hex.as_bytes().to_vec();
+        assert_eq!(normalize_sha256_xattr(lower_64), expected_hex.as_bytes());
+    }
+
+    #[test]
+    fn copy_file_range_overlap_uses_clamped_length() {
+        // File size 50, copy from off_in=0 to off_out=100 with req.len = u64::MAX:
+        // clamped length is 50 -> [0, 50) vs [100, 150) do NOT overlap!
+        let clamped = clamped_copy_len(u64::MAX, 50, 0);
+        assert_eq!(clamped, 50);
+        assert!(!copy_ranges_overlap(0, 100, clamped));
+
+        // [0, 50) vs [25, 75) DO overlap.
+        assert!(copy_ranges_overlap(0, 25, clamped));
+        // Adjacent ranges [0, 50) vs [50, 100) do NOT overlap.
+        assert!(!copy_ranges_overlap(0, 50, clamped));
+    }
+
+    #[test]
+    fn posix_access_check_enforces_uid_gid_and_root_exec() {
+        let mut st = sample_stat(10, 100, 1);
+        st.uid = 1000;
+        st.gid = 2000;
+        st.mode = libc::S_IFREG | 0o640;
+
+        // Owner can read+write, cannot exec.
+        assert_eq!(posix_access_check(1000, 9999, &st, libc::R_OK | libc::W_OK), Ok(()));
+        assert_eq!(posix_access_check(1000, 9999, &st, libc::X_OK), Err(libc::EACCES));
+
+        // Group can read, cannot write.
+        assert_eq!(posix_access_check(1001, 2000, &st, libc::R_OK), Ok(()));
+        assert_eq!(posix_access_check(1001, 2000, &st, libc::W_OK), Err(libc::EACCES));
+
+        // Other cannot read.
+        assert_eq!(posix_access_check(1001, 2001, &st, libc::R_OK), Err(libc::EACCES));
+
+        // Root can read+write, but X_OK on non-exec regular file returns EACCES.
+        assert_eq!(posix_access_check(0, 0, &st, libc::R_OK | libc::W_OK), Ok(()));
+        assert_eq!(posix_access_check(0, 0, &st, libc::X_OK), Err(libc::EACCES));
+
+        // Root X_OK on directory succeeds even without exec bits.
+        st.kind = "dir".to_owned();
+        st.mode = libc::S_IFDIR | 0o600;
+        assert_eq!(posix_access_check(0, 0, &st, libc::X_OK), Ok(()));
+    }
+
+    #[test]
+    fn fuse_v2_config_defaults_are_coherent_and_safe() {
+        let cfg = FuseV2Config::default();
+        assert_eq!(cfg.initial_coherence_mode, CoherenceMode::SharedCoherent);
+        assert!(!cfg.writeback_cache);
+        assert!(!cfg.passthrough);
+        assert!(!cfg.io_uring);
+    }
+
+    fn sample_dir_stat(ino: u64, nlink: u32, mtime_ns: u64) -> FileStat {
+        FileStat {
+            ino,
+            kind: "dir".to_owned(),
+            size: 0,
+            mode: libc::S_IFDIR | 0o755,
+            uid: 1000,
+            gid: 1000,
+            nlink,
+            atime_ns: mtime_ns,
+            mtime_ns,
+            ctime_ns: mtime_ns,
+            blocks: Some(0),
+            rdev: 0,
+            xattr_hint: 0,
+        }
+    }
+
+    fn make_ctx(nodeid: u64) -> RequestContext {
+        RequestContext {
+            unique: 1,
+            nodeid,
+            uid: 1000,
+            gid: 1000,
+            pid: 42,
+            opcode: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn local_dir_mutated_absorbs_server_catchup_without_false_invalidation() {
+        let fs = build_test_handler(FUSE_ROOT_ID);
+        fs.promote_single_writer();
+        fs.record_server_stat(sample_dir_stat(10, 2, 1000), false);
+
+        // Local dir mutation advances mtime/ctime/nlink in-place and sets `local_dir_mutated`.
+        fs.meta_cache.note_local_dir_mutation(10, 1, 2000);
+        let prev = fs.meta_cache.get_fresh_inode(10).expect("dir stays fresh");
+        assert!(prev.local_dir_mutated());
+        assert_eq!(prev.stat.nlink, 3);
+
+        // Authoritative server stat has slightly different timestamp (e.g. server clock 2050):
+        // must be absorbed WITHOUT triggering `remote_data_changed` (no NOTIFY_INVAL_INODE!).
+        let (_, remote_changed) =
+            classify_server_stat_change(&prev, &sample_dir_stat(10, 3, 2050), false, false);
+        assert!(
+            !remote_changed,
+            "local_dir_mutated directory catchup must not fire NOTIFY_INVAL_INODE"
+        );
+        let absorbed = fs.record_server_stat(sample_dir_stat(10, 3, 2050), false);
+        assert!(!absorbed.local_dir_mutated());
+        assert_eq!(absorbed.stat.mtime_ns, 2050);
+
+        // Subsequent remote mutation (when `local_dir_mutated == false`) MUST trigger invalidation.
+        let (_, genuine_remote) =
+            classify_server_stat_change(&absorbed, &sample_dir_stat(10, 4, 3000), false, false);
+        assert!(
+            genuine_remote,
+            "unmutated directory changed remotely must fire invalidation"
+        );
+
+        // If `invalidate_dir` explicitly invalidated the dir (remote coherence event),
+        // `local_dir_mutated` is cleared so the next server stat also detects remote change.
+        fs.meta_cache.note_local_dir_mutation(10, 0, 3500);
+        fs.meta_cache.invalidate_dir(10);
+        let after_inval = fs.meta_cache.get_inode_any(10).unwrap();
+        assert!(!after_inval.local_dir_mutated());
+        let (_, post_inval_remote) =
+            classify_server_stat_change(&after_inval, &sample_dir_stat(10, 4, 4000), false, false);
+        assert!(post_inval_remote);
+    }
+
+    struct MiniMockFuse {
+        open_calls: Arc<Mutex<Vec<u64>>>,
+        unlink_calls: Arc<Mutex<Vec<(u64, Vec<u8>)>>>,
+        batch_sizes: Arc<Mutex<Vec<usize>>>,
+        closed_fhs: Arc<Mutex<Vec<u64>>>,
+        setattr_calls: Arc<Mutex<Vec<(u64, u32, u32, u64, u64, u64)>>>,
+        removexattr_calls: Arc<Mutex<Vec<(u64, Vec<u8>)>>>,
+        getxattr_calls: Arc<Mutex<Vec<(u64, Vec<u8>)>>>,
+        claim_release_calls: Arc<Mutex<Vec<(u64, u64)>>>,
+        list_cookie_calls: Arc<Mutex<Vec<u64>>>,
+        inodes: Arc<Mutex<HashMap<u64, dtfs_client::pb::Stat>>>,
+        children: Arc<Mutex<HashMap<(u64, Vec<u8>), u64>>>,
+        xattrs: Arc<Mutex<HashMap<(u64, Vec<u8>), Vec<u8>>>>,
+        next_ino: AtomicU64,
+        next_fh: AtomicU64,
+    }
+
+    #[tonic::async_trait]
+    impl dtfs_client::pb::fuse_server::Fuse for MiniMockFuse {
+        async fn stat(
+            &self,
+            req: tonic::Request<dtfs_client::pb::StatRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::StatReply>, tonic::Status>
+        {
+            let ino = req.into_inner().ino;
+            let inodes = self.inodes.lock().unwrap();
+            let reply = match inodes.get(&ino).cloned() {
+                Some(stat) => dtfs_client::pb::StatReply {
+                    errno: 0,
+                    message: String::new(),
+                    stat: Some(stat),
+                },
+                None => dtfs_client::pb::StatReply {
+                    errno: libc::ENOENT,
+                    message: "not found".to_owned(),
+                    stat: None,
+                },
+            };
+            Ok(tonic::Response::new(reply))
+        }
+        async fn lookup(
+            &self,
+            req: tonic::Request<dtfs_client::pb::LookupRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::LookupReply>, tonic::Status>
+        {
+            let inner = req.into_inner();
+            let child = self
+                .children
+                .lock()
+                .unwrap()
+                .get(&(inner.parent, inner.name))
+                .copied();
+            let reply = match child.and_then(|ino| self.inodes.lock().unwrap().get(&ino).cloned()) {
+                Some(stat) => dtfs_client::pb::LookupReply {
+                    errno: 0,
+                    message: String::new(),
+                    stat: Some(stat),
+                },
+                None => dtfs_client::pb::LookupReply {
+                    errno: libc::ENOENT,
+                    message: "not found".to_owned(),
+                    stat: None,
+                },
+            };
+            Ok(tonic::Response::new(reply))
+        }
+        async fn list(
+            &self,
+            _: tonic::Request<dtfs_client::pb::ListRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::ListReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn create_open(
+            &self,
+            req: tonic::Request<dtfs_client::pb::CreateOpenRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::CreateOpenReply>, tonic::Status>
+        {
+            let inner = req.into_inner();
+            let existing = self
+                .children
+                .lock()
+                .unwrap()
+                .get(&(inner.parent, inner.name.clone()))
+                .copied();
+            let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+            if let Some(ino) = existing {
+                let stat = self.inodes.lock().unwrap().get(&ino).cloned();
+                return Ok(tonic::Response::new(dtfs_client::pb::CreateOpenReply {
+                    errno: 0,
+                    message: String::new(),
+                    stat,
+                    fh,
+                    created: false,
+                }));
+            }
+            let ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
+            let ts = now_ns();
+            let stat = dtfs_client::pb::Stat {
+                ino,
+                size: 0,
+                mode: libc::S_IFREG | (inner.mode & 0o7777),
+                uid: inner.uid as u32,
+                gid: inner.gid as u32,
+                nlink: 1,
+                kind: 1,
+                rdev: 0,
+                atime_ns: ts,
+                mtime_ns: ts,
+                ctime_ns: ts,
+                generation: 1,
+                xattr_hint: 1,
+            };
+            self.inodes.lock().unwrap().insert(ino, stat.clone());
+            self.children
+                .lock()
+                .unwrap()
+                .insert((inner.parent, inner.name), ino);
+            Ok(tonic::Response::new(dtfs_client::pb::CreateOpenReply {
+                errno: 0,
+                message: String::new(),
+                stat: Some(stat),
+                fh,
+                created: true,
+            }))
+        }
+        async fn mkdir(
+            &self,
+            _: tonic::Request<dtfs_client::pb::MkdirRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::MkdirReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn mknod(
+            &self,
+            _: tonic::Request<dtfs_client::pb::MknodRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::MknodReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn symlink(
+            &self,
+            _: tonic::Request<dtfs_client::pb::SymlinkRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::SymlinkReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn readlink(
+            &self,
+            _: tonic::Request<dtfs_client::pb::ReadlinkRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::ReadlinkReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn open(
+            &self,
+            req: tonic::Request<dtfs_client::pb::OpenRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::OpenReply>, tonic::Status>
+        {
+            let ino = req.into_inner().ino;
+            self.open_calls.lock().unwrap().push(ino);
+            let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+            Ok(tonic::Response::new(dtfs_client::pb::OpenReply {
+                errno: 0,
+                message: String::new(),
+                fh,
+            }))
+        }
+        async fn close(
+            &self,
+            req: tonic::Request<dtfs_client::pb::CloseRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::CloseReply>, tonic::Status>
+        {
+            let fh = req.into_inner().fh;
+            self.closed_fhs.lock().unwrap().push(fh);
+            Ok(tonic::Response::new(dtfs_client::pb::CloseReply {
+                errno: 0,
+                message: String::new(),
+            }))
+        }
+        async fn truncate(
+            &self,
+            req: tonic::Request<dtfs_client::pb::TruncateRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::TruncateReply>, tonic::Status>
+        {
+            let inner = req.into_inner();
+            let mut inodes = self.inodes.lock().unwrap();
+            let stat = if let Some(st) = inodes.get_mut(&inner.ino) {
+                st.size = inner.size;
+                let ts = now_ns();
+                st.mtime_ns = ts;
+                st.ctime_ns = ts;
+                Some(st.clone())
+            } else {
+                None
+            };
+            Ok(tonic::Response::new(dtfs_client::pb::TruncateReply {
+                errno: if stat.is_some() { 0 } else { libc::ENOENT },
+                message: String::new(),
+                stat,
+            }))
+        }
+        async fn set_attr(
+            &self,
+            req: tonic::Request<dtfs_client::pb::SetAttrRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::SetAttrReply>, tonic::Status>
+        {
+            let inner = req.into_inner();
+            self.setattr_calls.lock().unwrap().push((
+                inner.ino,
+                inner.valid,
+                inner.mode,
+                inner.size,
+                inner.atime_ns,
+                inner.mtime_ns,
+            ));
+            let mut inodes = self.inodes.lock().unwrap();
+            let stat = if let Some(st) = inodes.get_mut(&inner.ino) {
+                if (inner.valid & 1) != 0 {
+                    st.mode = (st.mode & libc::S_IFMT) | (inner.mode & 0o7777);
+                }
+                if (inner.valid & 2) != 0 {
+                    st.uid = inner.uid;
+                }
+                if (inner.valid & 4) != 0 {
+                    st.gid = inner.gid;
+                }
+                if (inner.valid & 8) != 0 {
+                    st.size = inner.size;
+                }
+                if (inner.valid & 16) != 0 {
+                    st.atime_ns = inner.atime_ns;
+                }
+                if (inner.valid & 32) != 0 {
+                    st.mtime_ns = inner.mtime_ns;
+                }
+                st.ctime_ns = now_ns();
+                Some(st.clone())
+            } else {
+                None
+            };
+            Ok(tonic::Response::new(dtfs_client::pb::SetAttrReply {
+                errno: if stat.is_some() { 0 } else { libc::ENOENT },
+                message: String::new(),
+                stat,
+            }))
+        }
+        async fn unlink(
+            &self,
+            req: tonic::Request<dtfs_client::pb::UnlinkRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::UnlinkReply>, tonic::Status>
+        {
+            let inner = req.into_inner();
+            self.unlink_calls
+                .lock()
+                .unwrap()
+                .push((inner.parent, inner.name.clone()));
+            if let Some(ino) = self
+                .children
+                .lock()
+                .unwrap()
+                .remove(&(inner.parent, inner.name))
+            {
+                if let Some(st) = self.inodes.lock().unwrap().get_mut(&ino) {
+                    st.nlink = st.nlink.saturating_sub(1);
+                }
+            }
+            Ok(tonic::Response::new(dtfs_client::pb::UnlinkReply {
+                errno: 0,
+                message: String::new(),
+            }))
+        }
+        async fn rename(
+            &self,
+            _: tonic::Request<dtfs_client::pb::RenameRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::RenameReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn link(
+            &self,
+            _: tonic::Request<dtfs_client::pb::LinkRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::LinkReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn flush(
+            &self,
+            _: tonic::Request<dtfs_client::pb::FlushRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::FlushReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn fsync(
+            &self,
+            _: tonic::Request<dtfs_client::pb::FsyncRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::FsyncReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn fallocate(
+            &self,
+            _: tonic::Request<dtfs_client::pb::FallocateRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::FallocateReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn lseek(
+            &self,
+            _: tonic::Request<dtfs_client::pb::LseekRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::LseekReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn access(
+            &self,
+            _: tonic::Request<dtfs_client::pb::AccessRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::AccessReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn stat_fs(
+            &self,
+            _: tonic::Request<dtfs_client::pb::StatFsRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::StatFsReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn get_xattr(
+            &self,
+            req: tonic::Request<dtfs_client::pb::XattrRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::XattrReply>, tonic::Status>
+        {
+            let inner = req.into_inner();
+            self.getxattr_calls
+                .lock()
+                .unwrap()
+                .push((inner.ino, inner.name.clone()));
+            let val = self
+                .xattrs
+                .lock()
+                .unwrap()
+                .get(&(inner.ino, inner.name))
+                .cloned();
+            let reply = match val {
+                Some(v) => dtfs_client::pb::XattrReply {
+                    errno: 0,
+                    message: String::new(),
+                    value: v,
+                },
+                None => dtfs_client::pb::XattrReply {
+                    errno: libc::ENODATA,
+                    message: "missing".to_owned(),
+                    value: Vec::new(),
+                },
+            };
+            Ok(tonic::Response::new(reply))
+        }
+        async fn set_xattr(
+            &self,
+            req: tonic::Request<dtfs_client::pb::XattrSetRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::XattrOpReply>, tonic::Status>
+        {
+            let inner = req.into_inner();
+            self.xattrs
+                .lock()
+                .unwrap()
+                .insert((inner.ino, inner.name), inner.value);
+            Ok(tonic::Response::new(dtfs_client::pb::XattrOpReply {
+                errno: 0,
+                message: String::new(),
+            }))
+        }
+        async fn list_xattr(
+            &self,
+            _: tonic::Request<dtfs_client::pb::XattrRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::XattrListReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn remove_xattr(
+            &self,
+            req: tonic::Request<dtfs_client::pb::XattrRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::XattrOpReply>, tonic::Status>
+        {
+            let inner = req.into_inner();
+            self.removexattr_calls
+                .lock()
+                .unwrap()
+                .push((inner.ino, inner.name.clone()));
+            let removed = self
+                .xattrs
+                .lock()
+                .unwrap()
+                .remove(&(inner.ino, inner.name))
+                .is_some();
+            Ok(tonic::Response::new(dtfs_client::pb::XattrOpReply {
+                errno: if removed { 0 } else { libc::ENODATA },
+                message: String::new(),
+            }))
+        }
+        async fn get_acl(
+            &self,
+            _: tonic::Request<dtfs_client::pb::AclRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::AclReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn set_acl(
+            &self,
+            _: tonic::Request<dtfs_client::pb::AclSetRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::AclReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn snapshot_create(
+            &self,
+            _: tonic::Request<dtfs_client::pb::SnapshotCreateRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::SnapshotOpReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn snapshot_list(
+            &self,
+            _: tonic::Request<dtfs_client::pb::SnapshotListRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::SnapshotListReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn snapshot_delete(
+            &self,
+            _: tonic::Request<dtfs_client::pb::SnapshotDeleteRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::SnapshotOpReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn clone(
+            &self,
+            _: tonic::Request<dtfs_client::pb::CloneRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::CloneReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn status(
+            &self,
+            _: tonic::Request<dtfs_client::pb::StatusRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::StatusReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn who_am_i(
+            &self,
+            _: tonic::Request<dtfs_client::pb::WhoAmIRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::WhoAmIReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn claim(
+            &self,
+            _: tonic::Request<dtfs_client::pb::ClaimRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::ClaimReply>, tonic::Status>
+        {
+            Ok(tonic::Response::new(dtfs_client::pb::ClaimReply {
+                errno: 0,
+                message: String::new(),
+                epoch: 7,
+                lease_seconds: 60,
+                granted_flags: 1,
+            }))
+        }
+        async fn claim_release(
+            &self,
+            req: tonic::Request<dtfs_client::pb::ClaimReleaseRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::ClaimReleaseReply>, tonic::Status>
+        {
+            let inner = req.into_inner();
+            self.claim_release_calls
+                .lock()
+                .unwrap()
+                .push((inner.ino, inner.mount));
+            Ok(tonic::Response::new(dtfs_client::pb::ClaimReleaseReply {
+                errno: 0,
+                message: String::new(),
+            }))
+        }
+        async fn metadata_batch(
+            &self,
+            req: tonic::Request<dtfs_client::pb::MetadataBatchRequest>,
+        ) -> std::result::Result<
+            tonic::Response<dtfs_client::pb::MetadataBatchReply>,
+            tonic::Status,
+        > {
+            use dtfs_client::pb::metadata_op::Op;
+            let ops = req.into_inner().ops;
+            self.batch_sizes.lock().unwrap().push(ops.len());
+            let mut results = Vec::with_capacity(ops.len());
+            for op in ops {
+                let res = match op.op {
+                    Some(Op::Close(c)) => {
+                        self.closed_fhs.lock().unwrap().push(c.fh);
+                        dtfs_client::pb::MetadataOpResult::default()
+                    }
+                    Some(Op::CreateOpen(inner)) => {
+                        let existing = self
+                            .children
+                            .lock()
+                            .unwrap()
+                            .get(&(inner.parent, inner.name.clone()))
+                            .copied();
+                        let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+                        if let Some(ino) = existing {
+                            let stat = self.inodes.lock().unwrap().get(&ino).cloned();
+                            dtfs_client::pb::MetadataOpResult {
+                                errno: 0,
+                                message: String::new(),
+                                stat,
+                                fh,
+                                created: false,
+                            }
+                        } else {
+                            let ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
+                            let ts = now_ns();
+                            let stat = dtfs_client::pb::Stat {
+                                ino,
+                                size: 0,
+                                mode: libc::S_IFREG | (inner.mode & 0o7777),
+                                uid: inner.uid as u32,
+                                gid: inner.gid as u32,
+                                nlink: 1,
+                                kind: 1,
+                                rdev: 0,
+                                atime_ns: ts,
+                                mtime_ns: ts,
+                                ctime_ns: ts,
+                                generation: 1,
+                                xattr_hint: 1,
+                            };
+                            self.inodes.lock().unwrap().insert(ino, stat.clone());
+                            self.children
+                                .lock()
+                                .unwrap()
+                                .insert((inner.parent, inner.name), ino);
+                            dtfs_client::pb::MetadataOpResult {
+                                errno: 0,
+                                message: String::new(),
+                                stat: Some(stat),
+                                fh,
+                                created: true,
+                            }
+                        }
+                    }
+                    Some(Op::Mkdir(inner)) => {
+                        let ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
+                        let ts = now_ns();
+                        let stat = dtfs_client::pb::Stat {
+                            ino,
+                            size: 0,
+                            mode: libc::S_IFDIR | (inner.mode & 0o7777),
+                            uid: inner.uid as u32,
+                            gid: inner.gid as u32,
+                            nlink: 2,
+                            kind: 2,
+                            rdev: 0,
+                            atime_ns: ts,
+                            mtime_ns: ts,
+                            ctime_ns: ts,
+                            generation: 1,
+                            xattr_hint: 1,
+                        };
+                        self.inodes.lock().unwrap().insert(ino, stat.clone());
+                        self.children
+                            .lock()
+                            .unwrap()
+                            .insert((inner.parent, inner.name), ino);
+                        dtfs_client::pb::MetadataOpResult {
+                            errno: 0,
+                            message: String::new(),
+                            stat: Some(stat),
+                            fh: 0,
+                            created: false,
+                        }
+                    }
+                    Some(Op::Mknod(inner)) => {
+                        let ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
+                        let ts = now_ns();
+                        let stat = dtfs_client::pb::Stat {
+                            ino,
+                            size: 0,
+                            mode: inner.mode,
+                            uid: if inner.set_owner { inner.uid as u32 } else { 0 },
+                            gid: if inner.set_owner { inner.gid as u32 } else { 0 },
+                            nlink: 1,
+                            kind: 1,
+                            rdev: inner.rdev,
+                            atime_ns: ts,
+                            mtime_ns: ts,
+                            ctime_ns: ts,
+                            generation: 1,
+                            xattr_hint: 1,
+                        };
+                        self.inodes.lock().unwrap().insert(ino, stat.clone());
+                        self.children
+                            .lock()
+                            .unwrap()
+                            .insert((inner.parent, inner.name), ino);
+                        dtfs_client::pb::MetadataOpResult {
+                            errno: 0,
+                            message: String::new(),
+                            stat: Some(stat),
+                            fh: 0,
+                            created: false,
+                        }
+                    }
+                    Some(Op::Symlink(inner)) => {
+                        let ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
+                        let ts = now_ns();
+                        let stat = dtfs_client::pb::Stat {
+                            ino,
+                            size: inner.target.len() as u64,
+                            mode: libc::S_IFLNK | 0o777,
+                            uid: if inner.set_owner { inner.uid as u32 } else { 0 },
+                            gid: if inner.set_owner { inner.gid as u32 } else { 0 },
+                            nlink: 1,
+                            kind: 3,
+                            rdev: 0,
+                            atime_ns: ts,
+                            mtime_ns: ts,
+                            ctime_ns: ts,
+                            generation: 1,
+                            xattr_hint: 1,
+                        };
+                        self.inodes.lock().unwrap().insert(ino, stat.clone());
+                        self.children
+                            .lock()
+                            .unwrap()
+                            .insert((inner.parent, inner.name), ino);
+                        dtfs_client::pb::MetadataOpResult {
+                            errno: 0,
+                            message: String::new(),
+                            stat: Some(stat),
+                            fh: 0,
+                            created: false,
+                        }
+                    }
+                    Some(Op::Unlink(inner)) => {
+                        self.unlink_calls
+                            .lock()
+                            .unwrap()
+                            .push((inner.parent, inner.name.clone()));
+                        if let Some(ino) = self
+                            .children
+                            .lock()
+                            .unwrap()
+                            .remove(&(inner.parent, inner.name))
+                        {
+                            if let Some(st) = self.inodes.lock().unwrap().get_mut(&ino) {
+                                st.nlink = st.nlink.saturating_sub(1);
+                            }
+                        }
+                        dtfs_client::pb::MetadataOpResult::default()
+                    }
+                    Some(Op::Rename(inner)) => {
+                        let mut children = self.children.lock().unwrap();
+                        if let Some(ino) = children.remove(&(inner.old_parent, inner.old_name)) {
+                            children.insert((inner.new_parent, inner.new_name), ino);
+                            dtfs_client::pb::MetadataOpResult::default()
+                        } else {
+                            dtfs_client::pb::MetadataOpResult {
+                                errno: libc::ENOENT,
+                                message: "missing".to_owned(),
+                                ..Default::default()
+                            }
+                        }
+                    }
+                    Some(Op::Link(inner)) => {
+                        let mut inodes = self.inodes.lock().unwrap();
+                        if let Some(st) = inodes.get_mut(&inner.ino) {
+                            st.nlink = st.nlink.saturating_add(1);
+                            let cloned = st.clone();
+                            drop(inodes);
+                            self.children
+                                .lock()
+                                .unwrap()
+                                .insert((inner.new_parent, inner.new_name), inner.ino);
+                            dtfs_client::pb::MetadataOpResult {
+                                errno: 0,
+                                message: String::new(),
+                                stat: Some(cloned),
+                                fh: 0,
+                                created: false,
+                            }
+                        } else {
+                            dtfs_client::pb::MetadataOpResult {
+                                errno: libc::ENOENT,
+                                message: "missing".to_owned(),
+                                ..Default::default()
+                            }
+                        }
+                    }
+                    Some(Op::SetAttr(inner)) => {
+                        self.setattr_calls.lock().unwrap().push((
+                            inner.ino,
+                            inner.valid,
+                            inner.mode,
+                            inner.size,
+                            inner.atime_ns,
+                            inner.mtime_ns,
+                        ));
+                        let mut inodes = self.inodes.lock().unwrap();
+                        let stat = if let Some(st) = inodes.get_mut(&inner.ino) {
+                            if (inner.valid & 1) != 0 {
+                                st.mode = (st.mode & libc::S_IFMT) | (inner.mode & 0o7777);
+                            }
+                            if (inner.valid & 2) != 0 {
+                                st.uid = inner.uid;
+                            }
+                            if (inner.valid & 4) != 0 {
+                                st.gid = inner.gid;
+                            }
+                            if (inner.valid & 8) != 0 {
+                                st.size = inner.size;
+                            }
+                            if (inner.valid & 16) != 0 {
+                                st.atime_ns = inner.atime_ns;
+                            }
+                            if (inner.valid & 32) != 0 {
+                                st.mtime_ns = inner.mtime_ns;
+                            }
+                            st.ctime_ns = now_ns();
+                            Some(st.clone())
+                        } else {
+                            None
+                        };
+                        dtfs_client::pb::MetadataOpResult {
+                            errno: if stat.is_some() { 0 } else { libc::ENOENT },
+                            message: String::new(),
+                            stat,
+                            fh: 0,
+                            created: false,
+                        }
+                    }
+                    None => dtfs_client::pb::MetadataOpResult {
+                        errno: libc::EINVAL,
+                        message: "empty op".to_owned(),
+                        ..Default::default()
+                    },
+                };
+                results.push(res);
+            }
+            Ok(tonic::Response::new(dtfs_client::pb::MetadataBatchReply {
+                errno: 0,
+                message: String::new(),
+                results,
+            }))
+        }
+        async fn admin_rpc(
+            &self,
+            _: tonic::Request<dtfs_client::pb::AdminRpcRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::AdminRpcReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        type MountPrefetchStream = Pin<
+            Box<
+                dyn tokio_stream::Stream<
+                        Item = std::result::Result<
+                            dtfs_client::pb::MountPrefetchItem,
+                            tonic::Status,
+                        >,
+                    > + Send
+                    + 'static,
+            >,
+        >;
+        async fn mount_prefetch(
+            &self,
+            _: tonic::Request<dtfs_client::pb::MountPrefetchRequest>,
+        ) -> std::result::Result<tonic::Response<Self::MountPrefetchStream>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn tmpfile(
+            &self,
+            _: tonic::Request<dtfs_client::pb::TmpfileRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::CreateOpenReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn clone_file(
+            &self,
+            _: tonic::Request<dtfs_client::pb::CloneFileRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::StatReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn list_cookie(
+            &self,
+            req: tonic::Request<dtfs_client::pb::ListCookieRequest>,
+        ) -> std::result::Result<tonic::Response<dtfs_client::pb::ListCookieReply>, tonic::Status>
+        {
+            let inner = req.into_inner();
+            self.list_cookie_calls.lock().unwrap().push(inner.ino);
+            let children = self.children.lock().unwrap();
+            let inodes = self.inodes.lock().unwrap();
+            let mut rows: Vec<(String, dtfs_client::pb::Stat)> = children
+                .iter()
+                .filter(|&((p, _), _)| *p == inner.ino)
+                .filter_map(|((_, name), child_ino)| {
+                    let st = inodes.get(child_ino)?.clone();
+                    Some((String::from_utf8_lossy(name).into_owned(), st))
+                })
+                .collect();
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut entries = Vec::new();
+            let mut next_cookie = inner.cookie;
+            for (idx, (name, st)) in rows.into_iter().enumerate() {
+                let cookie = (idx as u64) + 1;
+                if cookie <= inner.cookie {
+                    continue;
+                }
+                next_cookie = cookie;
+                entries.push(dtfs_client::pb::ListCookieEntry {
+                    cookie,
+                    name,
+                    stat: Some(st),
+                });
+            }
+            Ok(tonic::Response::new(dtfs_client::pb::ListCookieReply {
+                errno: 0,
+                message: String::new(),
+                entries,
+                next_cookie,
+                eof: true,
+            }))
+        }
+    }
+
+    struct RichMockState {
+        endpoint: String,
+        batch_sizes: Arc<Mutex<Vec<usize>>>,
+        setattr_calls: Arc<Mutex<Vec<(u64, u32, u32, u64, u64, u64)>>>,
+        removexattr_calls: Arc<Mutex<Vec<(u64, Vec<u8>)>>>,
+        getxattr_calls: Arc<Mutex<Vec<(u64, Vec<u8>)>>>,
+        claim_release_calls: Arc<Mutex<Vec<(u64, u64)>>>,
+        list_cookie_calls: Arc<Mutex<Vec<u64>>>,
+        inodes: Arc<Mutex<HashMap<u64, dtfs_client::pb::Stat>>>,
+        children: Arc<Mutex<HashMap<(u64, Vec<u8>), u64>>>,
+        xattrs: Arc<Mutex<HashMap<(u64, Vec<u8>), Vec<u8>>>>,
+        _stop: oneshot::Sender<()>,
+    }
+
+    async fn spawn_rich_mock() -> RichMockState {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let batch_sizes = Arc::new(Mutex::new(Vec::new()));
+        let setattr_calls = Arc::new(Mutex::new(Vec::new()));
+        let removexattr_calls = Arc::new(Mutex::new(Vec::new()));
+        let getxattr_calls = Arc::new(Mutex::new(Vec::new()));
+        let claim_release_calls = Arc::new(Mutex::new(Vec::new()));
+        let list_cookie_calls = Arc::new(Mutex::new(Vec::new()));
+        let inodes = Arc::new(Mutex::new(HashMap::new()));
+        let children = Arc::new(Mutex::new(HashMap::new()));
+        let xattrs = Arc::new(Mutex::new(HashMap::new()));
+        let ts = now_ns();
+        inodes.lock().unwrap().insert(
+            1,
+            dtfs_client::pb::Stat {
+                ino: 1,
+                size: 0,
+                mode: libc::S_IFDIR | 0o755,
+                uid: unsafe { libc::geteuid() },
+                gid: unsafe { libc::getegid() },
+                nlink: 2,
+                kind: 2,
+                rdev: 0,
+                atime_ns: ts,
+                mtime_ns: ts,
+                ctime_ns: ts,
+                generation: 1,
+                xattr_hint: 0,
+            },
+        );
+        let svc = MiniMockFuse {
+            open_calls: Arc::new(Mutex::new(Vec::new())),
+            unlink_calls: Arc::new(Mutex::new(Vec::new())),
+            batch_sizes: Arc::clone(&batch_sizes),
+            closed_fhs: Arc::new(Mutex::new(Vec::new())),
+            setattr_calls: Arc::clone(&setattr_calls),
+            removexattr_calls: Arc::clone(&removexattr_calls),
+            getxattr_calls: Arc::clone(&getxattr_calls),
+            claim_release_calls: Arc::clone(&claim_release_calls),
+            list_cookie_calls: Arc::clone(&list_cookie_calls),
+            inodes: Arc::clone(&inodes),
+            children: Arc::clone(&children),
+            xattrs: Arc::clone(&xattrs),
+            next_ino: AtomicU64::new(100),
+            next_fh: AtomicU64::new(500),
+        };
+        let (tx, rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+            let _ = tonic::transport::Server::builder()
+                .add_service(dtfs_client::pb::fuse_server::FuseServer::new(svc))
+                .serve_with_incoming_shutdown(incoming, async move {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        RichMockState {
+            endpoint: format!("http://{addr}"),
+            batch_sizes,
+            setattr_calls,
+            removexattr_calls,
+            getxattr_calls,
+            claim_release_calls,
+            list_cookie_calls,
+            inodes,
+            children,
+            xattrs,
+            _stop: tx,
+        }
+    }
+
+    async fn spawn_mini_mock() -> (
+        String,
+        Arc<Mutex<Vec<u64>>>,
+        Arc<Mutex<Vec<(u64, Vec<u8>)>>>,
+        Arc<Mutex<Vec<usize>>>,
+        Arc<Mutex<Vec<u64>>>,
+        oneshot::Sender<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let open_calls = Arc::new(Mutex::new(Vec::new()));
+        let unlink_calls = Arc::new(Mutex::new(Vec::new()));
+        let batch_sizes = Arc::new(Mutex::new(Vec::new()));
+        let closed_fhs = Arc::new(Mutex::new(Vec::new()));
+        let svc = MiniMockFuse {
+            open_calls: Arc::clone(&open_calls),
+            unlink_calls: Arc::clone(&unlink_calls),
+            batch_sizes: Arc::clone(&batch_sizes),
+            closed_fhs: Arc::clone(&closed_fhs),
+            setattr_calls: Arc::new(Mutex::new(Vec::new())),
+            removexattr_calls: Arc::new(Mutex::new(Vec::new())),
+            getxattr_calls: Arc::new(Mutex::new(Vec::new())),
+            claim_release_calls: Arc::new(Mutex::new(Vec::new())),
+            list_cookie_calls: Arc::new(Mutex::new(Vec::new())),
+            inodes: Arc::new(Mutex::new(HashMap::new())),
+            children: Arc::new(Mutex::new(HashMap::new())),
+            xattrs: Arc::new(Mutex::new(HashMap::new())),
+            next_ino: AtomicU64::new(100),
+            next_fh: AtomicU64::new(500),
+        };
+        let (tx, rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+            let _ = tonic::transport::Server::builder()
+                .add_service(dtfs_client::pb::fuse_server::FuseServer::new(svc))
+                .serve_with_incoming_shutdown(incoming, async move {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        (
+            format!("http://{addr}"),
+            open_calls,
+            unlink_calls,
+            batch_sizes,
+            closed_fhs,
+            tx,
+        )
+    }
+
+    fn build_test_handler_with_endpoint(endpoint: &str, writeback_cache: bool) -> DtfsFuseV2 {
+        let rt_handle = tokio::runtime::Handle::current();
+        let meta = Arc::new(
+            FuseClient::connect_with_handle(
+                endpoint,
+                String::new(),
+                Duration::from_secs(5),
+                1,
+                8,
+                rt_handle,
+            )
+            .expect("client"),
+        );
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let data_plane = Arc::new(DirectDataPlane::external(Arc::new(Dtf1DataClient::new(
+            addr,
+            String::new(),
+            1,
+        ))));
+        let dev_null = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let passthrough = Arc::new(PassthroughManager::new(dev_null.into(), false, 16));
+        let metrics = Arc::new(FuseV2Metrics::new());
+        let mut cfg = FuseV2Config::default();
+        cfg.initial_coherence_mode = CoherenceMode::SingleWriter;
+        cfg.metadata_ttl = Duration::from_secs(30);
+        cfg.writeback_cache = writeback_cache;
+        DtfsFuseV2::new(
+            cfg,
+            meta,
+            data_plane,
+            passthrough,
+            metrics,
+            FUSE_ROOT_ID,
+            1,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn close_batcher_coalesces_batches_and_drain_waits_for_completion() {
+        let (endpoint, _opens, _unlinks, batch_sizes, closed_fhs, _stop) = spawn_mini_mock().await;
+        let rt_handle = tokio::runtime::Handle::current();
+        let meta = Arc::new(
+            FuseClient::connect_with_handle(
+                &endpoint,
+                String::new(),
+                Duration::from_secs(5),
+                1,
+                8,
+                rt_handle.clone(),
+            )
+            .expect("client"),
+        );
+        let batcher = CloseBatcher::new(meta);
+        assert!(!batcher.is_active());
+        assert!(!batcher.enqueue(1));
+
+        batcher.start(&rt_handle);
+        assert!(batcher.is_active());
+
+        // Enqueue 100 handles -> should coalesce into <= 3 MetadataBatch RPCs (max 64 per batch).
+        for fh in 1..=100u64 {
+            assert!(batcher.enqueue(fh));
+        }
+        batcher.drain().await;
+
+        let mut got = closed_fhs.lock().unwrap().clone();
+        got.sort_unstable();
+        let expected: Vec<u64> = (1..=100u64).collect();
+        assert_eq!(got, expected, "all 100 handles must be closed after drain()");
+
+        let sizes = batch_sizes.lock().unwrap().clone();
+        assert!(
+            !sizes.is_empty() && sizes.len() <= 3,
+            "expected coalesced MetadataBatch RPCs, got batch sizes {:?}",
+            sizes
+        );
+        assert!(sizes.iter().all(|&n| n <= CLOSE_BATCH_MAX_ITEMS));
+
+        batcher.stop_and_drain().await;
+        assert!(!batcher.enqueue(999));
+    }
+
+    #[tokio::test]
+    async fn try_open_sync_lazy_open_unlink_pinning_and_recall() {
+        let (endpoint, open_calls, unlink_calls, _batch_sizes, closed_fhs, _stop) =
+            spawn_mini_mock().await;
+        let fs = build_test_handler_with_endpoint(&endpoint, true);
+        fs.start_close_batcher(&tokio::runtime::Handle::current());
+
+        // Seed parent root dir and two regular files.
+        fs.record_server_stat(sample_dir_stat(1, 2, 100), false);
+        fs.record_server_stat(sample_stat(50, 4096, 100), false);
+        fs.record_server_stat(sample_stat(51, 2048, 100), false);
+        fs.put_child_cached(1, "victim.txt".to_owned(), 50);
+        fs.put_child_cached(1, "pinned_on_recall.txt".to_owned(), 51);
+        fs.meta_cache.mark_dir_complete(1);
+        fs.meta_cache.set_no_security_xattrs(50, true);
+
+        // 1. Zero-RPC O_RDONLY open via try_open_sync -> 0 server Open RPCs!
+        let open_res = fs
+            .try_open_sync(
+                make_ctx(50),
+                FuseOpenIn {
+                    flags: libc::O_RDONLY as u32,
+                    open_flags: 0,
+                },
+            )
+            .expect("O_RDONLY SingleWriter fresh file must hit try_open_sync")
+            .expect("open ok");
+        assert_eq!(open_res.open_flags, FOPEN_NOFLUSH | FOPEN_KEEP_CACHE);
+        assert!(open_calls.lock().unwrap().is_empty());
+        assert_eq!(fs.lookup_remote_fh(open_res.fh), 0);
+
+        // O_WRONLY and O_DIRECT must NOT hit try_open_sync.
+        assert!(fs
+            .try_open_sync(
+                make_ctx(50),
+                FuseOpenIn {
+                    flags: libc::O_WRONLY as u32,
+                    open_flags: 0,
+                },
+            )
+            .is_none());
+        assert!(fs
+            .try_open_sync(
+                make_ctx(50),
+                FuseOpenIn {
+                    flags: (libc::O_RDONLY | libc::O_DIRECT) as u32,
+                    open_flags: 0,
+                },
+            )
+            .is_none());
+
+        // 2. Unlink while open: MUST lazily pin inode 50 on server BEFORE calling Unlink!
+        fs.unlink(make_ctx(1), b"victim.txt".to_vec())
+            .await
+            .expect("unlink ok");
+        assert_eq!(open_calls.lock().unwrap().as_slice(), &[50]);
+        assert_eq!(unlink_calls.lock().unwrap().len(), 1);
+        assert!(fs.has_pinned_remote_fh(50));
+        assert!(fs.meta_cache.is_unlinked_open(50));
+
+        // 3. Releasing an unlinked-open inode falls back from try_release_sync -> async release,
+        //    which closes the lazy pin_fh (500) on server!
+        let rel_req = FuseReleaseIn {
+            fh: open_res.fh,
+            flags: 0,
+            release_flags: 0,
+            lock_owner: 0,
+        };
+        assert!(
+            fs.try_release_sync(make_ctx(50), rel_req).is_none(),
+            "unlinked_open release must use async path to discard & close pin_fh"
+        );
+        fs.release(make_ctx(50), rel_req)
+            .await
+            .expect("release ok");
+        assert!(!fs.has_pinned_remote_fh(50));
+        assert!(closed_fhs.lock().unwrap().contains(&500));
+
+        // 4. Open inode 51 via try_open_sync, also enqueue a batched close (fh=777),
+        //    then verify RecallToShared pins inode 51, drains CloseBatcher, and clears
+        //    complete_dirs / no_security_xattrs!
+        let open51 = fs
+            .try_open_sync(
+                make_ctx(51),
+                FuseOpenIn {
+                    flags: libc::O_RDONLY as u32,
+                    open_flags: 0,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(fs.close_batcher.enqueue(777));
+
+        // RecallToShared (with empty mountpoint so syncfs is skipped; flush on external 127.0.0.1:1
+        // returns error after pinning + draining, so check side effects directly).
+        let _ = fs.recall_to_shared().await;
+        assert_eq!(fs.coherence_mode(), CoherenceMode::SharedCoherent);
+        assert!(!fs.meta_cache.is_dir_complete(1));
+        assert!(!fs.meta_cache.has_no_security_xattrs(50));
+        assert!(
+            fs.has_pinned_remote_fh(51),
+            "recall_to_shared must pin open unpinned FDs"
+        );
+        assert!(
+            closed_fhs.lock().unwrap().contains(&777),
+            "recall_to_shared must drain CloseBatcher"
+        );
+
+        // Clean up handle 51.
+        fs.release(
+            make_ctx(51),
+            FuseReleaseIn {
+                fh: open51.fh,
+                flags: 0,
+                release_flags: 0,
+                lock_owner: 0,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!fs.has_pinned_remote_fh(51));
+    }
+
+    #[tokio::test]
+    async fn sync_fast_paths_respect_single_writer_and_redline_invariants() {
+        let fs = build_test_handler_with_endpoint("http://127.0.0.1:1", true);
+
+        fs.record_server_stat(sample_dir_stat(1, 2, 100), false);
+        fs.record_server_stat(sample_stat(42, 4096, 1_000_000_000), false);
+        fs.put_child_cached(1, "hello.txt".to_owned(), 42);
+        fs.meta_cache.mark_dir_complete(1);
+        fs.meta_cache.set_no_security_xattrs(42, true);
+        fs.meta_cache
+            .put_xattr(42, "user.tag".into(), Some(b"abc".to_vec()), 1);
+        fs.meta_cache.put_symlink(42, "/target/path".into());
+
+        // try_getattr_sync & try_statx_sync
+        let attr = fs
+            .try_getattr_sync(make_ctx(42), FuseGetattrIn::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(attr.attr.size, 4096);
+        let sx = fs
+            .try_statx_sync(make_ctx(42), FuseStatxIn::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(sx.stat.size, 4096);
+        // AT_STATX_FORCE_SYNC must bypass sync cache.
+        assert!(fs
+            .try_statx_sync(
+                make_ctx(42),
+                FuseStatxIn {
+                    sx_flags: libc::AT_STATX_FORCE_SYNC as u32,
+                    ..FuseStatxIn::default()
+                },
+            )
+            .is_none());
+
+        // try_lookup_sync: positive hit & complete_dirs negative hit
+        let entry = fs
+            .try_lookup_sync(make_ctx(1), b"hello.txt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.nodeid, 42);
+        assert_eq!(
+            fs.try_lookup_sync(make_ctx(1), b"absent.txt"),
+            Some(Err(libc::ENOENT))
+        );
+
+        // try_getxattr_sync: security.* fast negative & cached positive (Size, Data, ERANGE)
+        assert_eq!(
+            fs.try_getxattr_sync(make_ctx(42), b"security.capability", 0)
+                .map(|r| r.unwrap_err()),
+            Some(libc::ENODATA)
+        );
+        match fs
+            .try_getxattr_sync(make_ctx(42), b"user.tag", 0)
+            .unwrap()
+            .unwrap()
+        {
+            XattrReply::Size(n) => assert_eq!(n, 3),
+            _ => panic!("expected Size(3)"),
+        }
+        assert_eq!(
+            fs.try_getxattr_sync(make_ctx(42), b"user.tag", 2)
+                .map(|r| r.unwrap_err()),
+            Some(libc::ERANGE)
+        );
+        match fs
+            .try_getxattr_sync(make_ctx(42), b"user.tag", 16)
+            .unwrap()
+            .unwrap()
+        {
+            XattrReply::Data(d) => assert_eq!(d, b"abc"),
+            _ => panic!("expected Data"),
+        }
+
+        // try_access_sync, try_readlink_sync, try_ioctl_sync, try_opendir/releasedir, try_flush
+        assert_eq!(
+            fs.try_access_sync(
+                make_ctx(42),
+                FuseAccessIn {
+                    mask: (libc::R_OK | libc::W_OK) as u32,
+                    padding: 0,
+                },
+            ),
+            Some(Ok(()))
+        );
+        fs.meta_cache.set_has_posix_acl(42, true);
+        assert!(fs
+            .try_access_sync(
+                make_ctx(42),
+                FuseAccessIn {
+                    mask: libc::R_OK as u32,
+                    padding: 0,
+                },
+            )
+            .is_none());
+
+        assert_eq!(
+            fs.try_readlink_sync(make_ctx(42)),
+            Some(Ok(b"/target/path".to_vec()))
+        );
+        assert_eq!(
+            fs.try_ioctl_sync(
+                make_ctx(42),
+                FuseIoctlIn {
+                    cmd: FICLONE as u32,
+                    ..FuseIoctlIn::default()
+                },
+            )
+            .map(|r| r.unwrap_err()),
+            Some(libc::EOPNOTSUPP)
+        );
+        assert_eq!(
+            fs.try_ioctl_sync(
+                make_ctx(42),
+                FuseIoctlIn {
+                    cmd: 0x1234,
+                    ..FuseIoctlIn::default()
+                },
+            )
+            .map(|r| r.unwrap_err()),
+            Some(libc::ENOTTY)
+        );
+
+        let dir_out = fs
+            .try_opendir_sync(make_ctx(1), FuseOpenIn::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(dir_out.open_flags, FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE);
+        assert_eq!(
+            fs.try_releasedir_sync(
+                make_ctx(1),
+                FuseReleaseIn {
+                    fh: dir_out.fh,
+                    flags: 0,
+                    release_flags: 0,
+                    lock_owner: 0,
+                },
+            ),
+            Some(Ok(()))
+        );
+        assert_eq!(
+            fs.try_flush_sync(make_ctx(42), FuseFlushIn::default()),
+            Some(Ok(()))
+        );
+
+        // try_setattr_sync: pure kernel relatime FATTR_ATIME succeeds locally,
+        // while explicit utimensat (FATTR_ATIME | FATTR_CTIME), FATTR_MODE, and shrink fallback!
+        let atime_out = fs
+            .try_setattr_sync(
+                make_ctx(42),
+                FuseSetattrIn {
+                    valid: FATTR_ATIME,
+                    atime: 99,
+                    atimensec: 5,
+                    ..FuseSetattrIn::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(atime_out.attr.atime, 99);
+        assert_eq!(atime_out.attr.atimensec, 5);
+
+        // Explicit utimensat sets FATTR_CTIME -> MUST NOT hit pure-ATIME fast path.
+        assert!(fs
+            .try_setattr_sync(
+                make_ctx(42),
+                FuseSetattrIn {
+                    valid: FATTR_ATIME | FATTR_CTIME,
+                    atime: 100,
+                    ..FuseSetattrIn::default()
+                },
+            )
+            .is_none());
+        // Shrink / MODE / UID / GID MUST always fall back to async setattr.
+        assert!(fs
+            .try_setattr_sync(
+                make_ctx(42),
+                FuseSetattrIn {
+                    valid: FATTR_SIZE,
+                    size: 10,
+                    ..FuseSetattrIn::default()
+                },
+            )
+            .is_none());
+        assert!(fs
+            .try_setattr_sync(
+                make_ctx(42),
+                FuseSetattrIn {
+                    valid: FATTR_MODE,
+                    mode: 0o600,
+                    ..FuseSetattrIn::default()
+                },
+            )
+            .is_none());
+
+        // Switching to SharedCoherent keeps fresh try_getattr_sync/try_statx_sync hits
+        // within SharedCoherent's short TTL cap while disabling SingleWriter-only fast paths.
+        fs.coherence_mode
+            .store(CoherenceMode::SharedCoherent as u8, Ordering::Release);
+        assert!(fs
+            .try_getattr_sync(make_ctx(42), FuseGetattrIn::default())
+            .is_some());
+        assert!(fs
+            .try_statx_sync(make_ctx(42), FuseStatxIn::default())
+            .is_some());
+        assert!(fs.try_lookup_sync(make_ctx(1), b"absent.txt").is_none());
+        assert!(fs
+            .try_getxattr_sync(make_ctx(42), b"security.capability", 0)
+            .is_none());
+        assert!(fs.try_flush_sync(make_ctx(42), FuseFlushIn::default()).is_none());
+    }
+
+    #[tokio::test]
+    async fn try_setattr_sync_coalesces_dirty_writeback_and_guards_redline2() {
+        let workdir = std::env::temp_dir().join(format!(
+            "dtfs-fuse-v2-setattr-test-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let cache_dir = workdir.join("cache");
+        let bos_dir = workdir.join("bos");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&bos_dir).unwrap();
+
+        let mut cd_cfg = ClientdConfig::for_embedded(
+            "http://127.0.0.1:1".to_owned(),
+            "test-token".to_owned(),
+            cache_dir.to_string_lossy().to_string(),
+        );
+        cd_cfg.normalize_embedded().unwrap();
+        let cd_cfg = Arc::new(cd_cfg);
+        let cd_metrics = Arc::new(ClientdMetrics::default());
+        let cache = CacheManager::open(&cache_dir, 8 * 1024 * 1024, 16 * 1024 * 1024, Arc::clone(&cd_metrics)).unwrap();
+        let meta_http = Arc::new(
+            MetaClient::new(
+                "http://127.0.0.1:1".to_owned(),
+                "test-token".to_owned(),
+                1000,
+                Arc::clone(&cd_metrics),
+            )
+            .unwrap(),
+        );
+        let layout = dtfs_core::direct::DirectStorageLayout {
+            layout_epoch: 1,
+            chunk_bytes: CHUNK,
+            max_pack_bytes: dtfs_core::direct::DIRECT_MAX_PACK_BYTES,
+            gc_grace_seconds: 900,
+            metadata_only: true,
+            targets: Vec::new(),
+            local_backend: Some(bos_dir.to_string_lossy().to_string()),
+        };
+        let bos = Arc::new(BosPool::from_config_and_layout(&cd_cfg, &layout, Arc::clone(&cd_metrics)).unwrap());
+        let eng = DataEngine::new(
+            Arc::clone(&cd_cfg),
+            meta_http,
+            bos,
+            cache,
+            cd_metrics,
+            layout.max_pack_bytes,
+        )
+        .unwrap();
+        let data_plane = Arc::new(DirectDataPlane::embedded(Arc::clone(&eng)));
+
+        let rt_handle = tokio::runtime::Handle::current();
+        let meta = Arc::new(
+            FuseClient::connect_with_handle(
+                "http://127.0.0.1:1",
+                String::new(),
+                Duration::from_secs(1),
+                1,
+                4,
+                rt_handle,
+            )
+            .expect("client"),
+        );
+        let dev_null = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let passthrough = Arc::new(PassthroughManager::new(dev_null.into(), false, 16));
+        let metrics = Arc::new(FuseV2Metrics::new());
+        let mut cfg = FuseV2Config::default();
+        cfg.initial_coherence_mode = CoherenceMode::SingleWriter;
+        cfg.metadata_ttl = Duration::from_secs(30);
+        cfg.writeback_cache = true;
+        let fs = DtfsFuseV2::new(
+            cfg,
+            meta,
+            data_plane,
+            passthrough,
+            metrics,
+            FUSE_ROOT_ID,
+            1,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        );
+
+        // File created at t=10s, size=0.
+        fs.record_server_stat(sample_stat(60, 0, 10_000_000_000), false);
+        fs.meta_cache.set_no_security_xattrs(60, true);
+
+        // Clean file: writeback setattr(SIZE|MTIME|CTIME) with mtime shifted >50 ms MUST fallback.
+        assert!(fs
+            .try_setattr_sync(
+                make_ctx(60),
+                FuseSetattrIn {
+                    valid: FATTR_SIZE | FATTR_MTIME | FATTR_CTIME,
+                    size: 0,
+                    mtime: 11,
+                    mtimensec: 0,
+                    ctime: 11,
+                    ctimensec: 0,
+                    ..FuseSetattrIn::default()
+                },
+            )
+            .is_none());
+
+        // Clean file: Linux 6.8 `fuse_evict_inode()` -> `fuse_flush_times()` (e.g., UNLINK 500
+        // after relatime reads, with `mtime` within 50 ms coarse-clock tolerance and `ctime`
+        // advanced by `drop_nlink`) MUST hit inline fast path with 0 gRPC!
+        let clean_evict = fs
+            .try_setattr_sync(
+                make_ctx(60),
+                FuseSetattrIn {
+                    valid: FATTR_ATIME | FATTR_MTIME | FATTR_CTIME,
+                    atime: 15,
+                    atimensec: 0,
+                    mtime: 9,
+                    mtimensec: 997_000_000, // 3 ms behind stat.mtime_ns = 10s (CLOCK_REALTIME_COARSE)
+                    ctime: 25,
+                    ctimensec: 0,
+                    ..FuseSetattrIn::default()
+                },
+            )
+            .expect("clean fuse_flush_times with mtime within 50 ms must coalesce inline")
+            .expect("ok");
+        assert_eq!(clean_evict.attr.atime, 15);
+        assert_eq!(clean_evict.attr.mtime, 10);
+
+        // Clean file: `FATTR_ATIME | FATTR_MTIME` (no CTIME) also coalesces inline.
+        let clean_no_ct = fs
+            .try_setattr_sync(
+                make_ctx(60),
+                FuseSetattrIn {
+                    valid: FATTR_ATIME | FATTR_MTIME,
+                    atime: 16,
+                    mtime: 10,
+                    mtimensec: 2_000_000,
+                    ..FuseSetattrIn::default()
+                },
+            )
+            .expect("clean FATTR_ATIME|FATTR_MTIME within 50 ms must coalesce inline")
+            .expect("ok");
+        assert_eq!(clean_no_ct.attr.atime, 16);
+
+        // Clean file: `utimensat` rewinding `atime` into the past (>50 ms behind eff.atime_ns)
+        // MUST fallback (Red-Line #2)!
+        assert!(fs
+            .try_setattr_sync(
+                make_ctx(60),
+                FuseSetattrIn {
+                    valid: FATTR_ATIME | FATTR_MTIME | FATTR_CTIME,
+                    atime: 5,
+                    mtime: 10,
+                    ctime: 16,
+                    ..FuseSetattrIn::default()
+                },
+            )
+            .is_none());
+
+        // Clean file: `FATTR_ATIME_NOW | FATTR_MTIME_NOW` MUST ALWAYS fallback!
+        assert!(fs
+            .try_setattr_sync(
+                make_ctx(60),
+                FuseSetattrIn {
+                    valid: FATTR_ATIME_NOW | FATTR_MTIME_NOW | FATTR_CTIME,
+                    ..FuseSetattrIn::default()
+                },
+            )
+            .is_none());
+
+        // Clean file: redundant post-flush `FATTR_SIZE | FATTR_MTIME | FATTR_CTIME` with exact
+        // size match and mtime within 50 ms coalesces when `no_security_xattrs == true`,
+        // but falls back when `no_security_xattrs == false` (KILLPRIV_V2 safety!).
+        assert!(fs
+            .try_setattr_sync(
+                make_ctx(60),
+                FuseSetattrIn {
+                    valid: FATTR_SIZE | FATTR_MTIME | FATTR_CTIME,
+                    size: 0,
+                    mtime: 10,
+                    mtimensec: 1_000_000,
+                    ctime: 10,
+                    ..FuseSetattrIn::default()
+                },
+            )
+            .is_some());
+        fs.meta_cache.set_no_security_xattrs(60, false);
+        assert!(fs
+            .try_setattr_sync(
+                make_ctx(60),
+                FuseSetattrIn {
+                    valid: FATTR_SIZE | FATTR_MTIME | FATTR_CTIME,
+                    size: 0,
+                    mtime: 10,
+                    mtimensec: 1_000_000,
+                    ctime: 10,
+                    ..FuseSetattrIn::default()
+                },
+            )
+            .is_none());
+        fs.meta_cache.set_no_security_xattrs(60, true);
+
+        // Buffer 4096 dirty bytes in embedded DataEngine.
+        eng.write(60, 0, &vec![0x5Au8; 4096], DirectMtimeMode::Set, 12_000_000_000, 1)
+            .unwrap();
+        fs.meta_cache.note_local_write(60, 4096, 12_000_000_000);
+
+        // Case A: Non-shrinking dirty writeback `FATTR_SIZE | FATTR_MTIME | FATTR_CTIME`
+        // matching pending dirty size (4096) coalesces inline with 0 gRPC!
+        let out = fs
+            .try_setattr_sync(
+                make_ctx(60),
+                FuseSetattrIn {
+                    valid: FATTR_SIZE | FATTR_MTIME | FATTR_CTIME,
+                    size: 4096,
+                    mtime: 11,
+                    mtimensec: 500,
+                    ctime: 11,
+                    ctimensec: 500,
+                    ..FuseSetattrIn::default()
+                },
+            )
+            .expect("dirty writeback setattr must coalesce")
+            .expect("ok");
+        assert_eq!(out.attr.size, 4096);
+        assert_eq!(out.attr.mtime, 11);
+        assert_eq!(out.attr.mtimensec, 500);
+
+        // Coarse-clock dirty writeback (`mtime` 3 ms behind `meta.stat.mtime_ns = 10s`)
+        // with Linux 6.8 `FATTR_MTIME | FATTR_CTIME | FATTR_FH` AND `FATTR_ATIME | FATTR_MTIME
+        // | FATTR_CTIME` MUST coalesce inline without regressing mtime below `stat.mtime_ns`!
+        let out_coarse_fh = fs
+            .try_setattr_sync(
+                make_ctx(60),
+                FuseSetattrIn {
+                    valid: FATTR_MTIME | FATTR_CTIME | FATTR_FH,
+                    fh: 1,
+                    mtime: 9,
+                    mtimensec: 997_000_000,
+                    ctime: 9,
+                    ctimensec: 997_000_000,
+                    ..FuseSetattrIn::default()
+                },
+            )
+            .expect("coarse-clock dirty FATTR_MTIME|FATTR_CTIME|FATTR_FH must coalesce")
+            .expect("ok");
+        assert_eq!(out_coarse_fh.attr.mtime, 10);
+        assert_eq!(out_coarse_fh.attr.mtimensec, 0);
+
+        // Note: `meta.stat.atime_ns` was advanced to 16s by the clean-inode relatime test above;
+        // send both `atime` and `mtime` 3 ms behind `meta.stat` (CLOCK_REALTIME_COARSE lag).
+        let out_coarse_all = fs
+            .try_setattr_sync(
+                make_ctx(60),
+                FuseSetattrIn {
+                    valid: FATTR_ATIME | FATTR_MTIME | FATTR_CTIME,
+                    atime: 15,
+                    atimensec: 997_000_000,
+                    mtime: 9,
+                    mtimensec: 997_000_000,
+                    ctime: 10,
+                    ctimensec: 0,
+                    ..FuseSetattrIn::default()
+                },
+            )
+            .expect("coarse-clock dirty FATTR_ATIME|FATTR_MTIME|FATTR_CTIME must coalesce")
+            .expect("ok");
+        assert_eq!(out_coarse_all.attr.mtime, 10);
+
+        // Case B2: Pure kernel `fuse_flush_times` (`FATTR_ATIME | FATTR_MTIME`, no CTIME) coalesces!
+        let out_b2 = fs
+            .try_setattr_sync(
+                make_ctx(60),
+                FuseSetattrIn {
+                    valid: FATTR_ATIME | FATTR_MTIME,
+                    atime: 15,
+                    atimensec: 7,
+                    mtime: 14,
+                    mtimensec: 9,
+                    ..FuseSetattrIn::default()
+                },
+            )
+            .expect("pure fuse_flush_times on dirty inode must coalesce")
+            .expect("ok");
+        assert_eq!(out_b2.attr.atime, 15);
+        assert_eq!(out_b2.attr.mtime, 14);
+        assert_eq!(out_b2.attr.mtimensec, 9);
+
+        // Shrink (req.size < 4096) MUST fallback!
+        assert!(fs
+            .try_setattr_sync(
+                make_ctx(60),
+                FuseSetattrIn {
+                    valid: FATTR_SIZE | FATTR_MTIME | FATTR_CTIME,
+                    size: 1024,
+                    mtime: 15,
+                    ..FuseSetattrIn::default()
+                },
+            )
+            .is_none());
+
+        // Sparse growth beyond dirty data (req.size > 4096) MUST fallback!
+        assert!(fs
+            .try_setattr_sync(
+                make_ctx(60),
+                FuseSetattrIn {
+                    valid: FATTR_SIZE | FATTR_MTIME | FATTR_CTIME,
+                    size: 8192,
+                    mtime: 15,
+                    ..FuseSetattrIn::default()
+                },
+            )
+            .is_none());
+
+        // Backwards explicit mtime (< stat.mtime_ns - 50 ms) MUST fallback (Red-Line #2)!
+        assert!(fs
+            .try_setattr_sync(
+                make_ctx(60),
+                FuseSetattrIn {
+                    valid: FATTR_MTIME | FATTR_CTIME,
+                    mtime: 5,
+                    ..FuseSetattrIn::default()
+                },
+            )
+            .is_none());
+
+        // Explicit `os.utime(path, (atime, mtime))` shifting mtime by 6s -> MUST fallback!
+        assert!(fs
+            .try_setattr_sync(
+                make_ctx(60),
+                FuseSetattrIn {
+                    valid: FATTR_ATIME | FATTR_MTIME | FATTR_CTIME,
+                    atime: 20,
+                    mtime: 20,
+                    ..FuseSetattrIn::default()
+                },
+            )
+            .is_none());
+
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+
+    #[tokio::test]
+    async fn kill_priv_v2_fast_path_and_contract_points() {
+        // 1. Pure Linux VFS SUID/SGID mask semantics.
+        assert_eq!(kill_suidgid_mask(libc::S_IFREG | 0o0644), 0);
+        assert_eq!(kill_suidgid_mask(libc::S_IFREG | 0o4644), libc::S_ISUID);
+        assert_eq!(kill_suidgid_mask(libc::S_IFREG | 0o2755), libc::S_ISGID);
+        assert_eq!(
+            kill_suidgid_mask(libc::S_IFREG | 0o2644),
+            0,
+            "SGID without S_IXGRP (mandatory locking) must NOT be stripped"
+        );
+        assert_eq!(
+            kill_suidgid_mask(libc::S_IFREG | 0o6755),
+            libc::S_ISUID | libc::S_ISGID
+        );
+
+        let mock = spawn_rich_mock().await;
+        let workdir = std::env::temp_dir().join(format!(
+            "dtfs-fuse-v2-killpriv-test-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let cache_dir = workdir.join("cache");
+        let bos_dir = workdir.join("bos");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&bos_dir).unwrap();
+
+        let mut cd_cfg = ClientdConfig::for_embedded(
+            "http://127.0.0.1:1".to_owned(),
+            "test-token".to_owned(),
+            cache_dir.to_string_lossy().to_string(),
+        );
+        cd_cfg.normalize_embedded().unwrap();
+        let cd_cfg = Arc::new(cd_cfg);
+        let cd_metrics = Arc::new(ClientdMetrics::default());
+        let cache = CacheManager::open(
+            &cache_dir,
+            8 * 1024 * 1024,
+            16 * 1024 * 1024,
+            Arc::clone(&cd_metrics),
+        )
+        .unwrap();
+        let meta_http = Arc::new(
+            MetaClient::new(
+                "http://127.0.0.1:1".to_owned(),
+                "test-token".to_owned(),
+                1000,
+                Arc::clone(&cd_metrics),
+            )
+            .unwrap(),
+        );
+        let layout = dtfs_core::direct::DirectStorageLayout {
+            layout_epoch: 1,
+            chunk_bytes: CHUNK,
+            max_pack_bytes: dtfs_core::direct::DIRECT_MAX_PACK_BYTES,
+            gc_grace_seconds: 900,
+            metadata_only: true,
+            targets: Vec::new(),
+            local_backend: Some(bos_dir.to_string_lossy().to_string()),
+        };
+        let bos =
+            Arc::new(BosPool::from_config_and_layout(&cd_cfg, &layout, Arc::clone(&cd_metrics)).unwrap());
+        let eng = DataEngine::new(
+            Arc::clone(&cd_cfg),
+            meta_http,
+            bos,
+            cache,
+            cd_metrics,
+            layout.max_pack_bytes,
+        )
+        .unwrap();
+        let data_plane = Arc::new(DirectDataPlane::embedded(Arc::clone(&eng)));
+        let rt_handle = tokio::runtime::Handle::current();
+        let meta = Arc::new(
+            FuseClient::connect_with_handle(
+                &mock.endpoint,
+                String::new(),
+                Duration::from_secs(5),
+                1,
+                8,
+                rt_handle,
+            )
+            .unwrap(),
+        );
+        let dev_null = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let passthrough = Arc::new(PassthroughManager::new(dev_null.into(), false, 16));
+        let metrics = Arc::new(FuseV2Metrics::new());
+        let mut cfg = FuseV2Config::default();
+        cfg.initial_coherence_mode = CoherenceMode::SingleWriter;
+        cfg.metadata_ttl = Duration::from_secs(30);
+        cfg.writeback_cache = true;
+        let fs = DtfsFuseV2::new(
+            cfg,
+            meta,
+            data_plane,
+            passthrough,
+            metrics,
+            FUSE_ROOT_ID,
+            1,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        );
+
+        let seed_mock_file = |ino: u64, name: &[u8], mode: u32, with_cap: bool| {
+            let ts = now_ns();
+            let pb_stat = dtfs_client::pb::Stat {
+                ino,
+                size: 4096,
+                mode,
+                uid: 1000,
+                gid: 1000,
+                nlink: 1,
+                kind: 1,
+                rdev: 0,
+                atime_ns: ts,
+                mtime_ns: ts,
+                ctime_ns: ts,
+                generation: 1,
+                xattr_hint: 0,
+            };
+            mock.inodes.lock().unwrap().insert(ino, pb_stat);
+            mock.children
+                .lock()
+                .unwrap()
+                .insert((1, name.to_vec()), ino);
+            if with_cap {
+                mock.xattrs
+                    .lock()
+                    .unwrap()
+                    .insert((ino, b"security.capability".to_vec()), vec![1, 2, 3, 4]);
+            }
+            let mut st = sample_stat(ino, 4096, ts);
+            st.mode = mode;
+            fs.record_server_stat(st, false);
+        };
+
+        // 2. Zero-RPC fast path when `no_security_xattrs == true` in SingleWriter.
+        seed_mock_file(200, b"fast.bin", libc::S_IFREG | 0o644, false);
+        fs.meta_cache.set_no_security_xattrs(200, true);
+        fs.kill_security_capability_if_present(200).await;
+        assert!(
+            mock.removexattr_calls.lock().unwrap().is_empty(),
+            "no_security_xattrs == true must skip removexattr RPC"
+        );
+
+        // 3. Pre-existing file without cap: first call sends 1 removexattr -> ENODATA -> sets
+        //    no_security_xattrs == true -> second call sends 0 RPCs!
+        seed_mock_file(201, b"preexist.bin", libc::S_IFREG | 0o644, false);
+        fs.kill_security_capability_if_present(201).await;
+        assert_eq!(mock.removexattr_calls.lock().unwrap().len(), 1);
+        assert!(fs.meta_cache.has_no_security_xattrs(201));
+        fs.kill_security_capability_if_present(201).await;
+        assert_eq!(
+            mock.removexattr_calls.lock().unwrap().len(),
+            1,
+            "second kill_security_capability_if_present must hit zero-RPC cache"
+        );
+
+        // 4. Contract A (FUSE_WRITE): empty write is a no-op; non-empty write with
+        //    FUSE_WRITE_KILL_SUIDGID clears BOTH security.capability and SUID/SGID!
+        seed_mock_file(202, b"suid_write.bin", libc::S_IFREG | 0o6755, true);
+        let empty_n = fs
+            .write(
+                make_ctx(202),
+                FuseWriteIn {
+                    fh: 0,
+                    offset: 0,
+                    size: 0,
+                    write_flags: FUSE_WRITE_KILL_SUIDGID,
+                    lock_owner: 0,
+                    flags: libc::O_RDWR as u32,
+                    padding: 0,
+                },
+                Bytes::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_n, 0);
+        assert!(
+            mock.xattrs
+                .lock()
+                .unwrap()
+                .contains_key(&(202, b"security.capability".to_vec())),
+            "empty write must not strip privileges"
+        );
+        let n = fs
+            .write(
+                make_ctx(202),
+                FuseWriteIn {
+                    fh: 0,
+                    offset: 0,
+                    size: 4,
+                    write_flags: FUSE_WRITE_KILL_SUIDGID,
+                    lock_owner: 0,
+                    flags: libc::O_RDWR as u32,
+                    padding: 0,
+                },
+                Bytes::from_static(b"abcd"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(n, 4);
+        assert!(
+            !mock
+                .xattrs
+                .lock()
+                .unwrap()
+                .contains_key(&(202, b"security.capability".to_vec())),
+            "FUSE_WRITE must remove security.capability"
+        );
+        let mode_202 = mock.inodes.lock().unwrap().get(&202).unwrap().mode;
+        assert_eq!(
+            mode_202 & (libc::S_ISUID | libc::S_ISGID),
+            0,
+            "FUSE_WRITE_KILL_SUIDGID must clear SUID+SGID"
+        );
+
+        // 5. Contract B (FUSE_SETATTR with FATTR_SIZE | FATTR_KILL_SUIDGID):
+        seed_mock_file(203, b"suid_trunc.bin", libc::S_IFREG | 0o4755, true);
+        let st_203 = fs
+            .setattr(
+                make_ctx(203),
+                FuseSetattrIn {
+                    valid: FATTR_SIZE | FATTR_KILL_SUIDGID,
+                    size: 0,
+                    ..FuseSetattrIn::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_203.attr.mode & libc::S_ISUID, 0);
+        assert!(!mock
+            .xattrs
+            .lock()
+            .unwrap()
+            .contains_key(&(203, b"security.capability".to_vec())));
+
+        // 6. Contract C (FUSE_OPEN with O_TRUNC + FUSE_OPEN_KILL_SUIDGID):
+        seed_mock_file(204, b"suid_open_trunc.bin", libc::S_IFREG | 0o4755, true);
+        let _open_204 = fs
+            .open(
+                make_ctx(204),
+                FuseOpenIn {
+                    flags: (libc::O_WRONLY | libc::O_TRUNC) as u32,
+                    open_flags: FUSE_OPEN_KILL_SUIDGID,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            mock.inodes.lock().unwrap().get(&204).unwrap().mode & libc::S_ISUID,
+            0,
+            "FUSE_OPEN(O_TRUNC | FUSE_OPEN_KILL_SUIDGID) must clear SUID"
+        );
+        assert!(!mock
+            .xattrs
+            .lock()
+            .unwrap()
+            .contains_key(&(204, b"security.capability".to_vec())));
+
+        // 7. Contract D (FUSE_CREATE with O_TRUNC + FUSE_OPEN_KILL_SUIDGID on existing file):
+        seed_mock_file(205, b"suid_create_trunc.bin", libc::S_IFREG | 0o4755, true);
+        let create_205 = fs
+            .create(
+                make_ctx(1),
+                FuseCreateIn {
+                    flags: (libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC) as u32,
+                    mode: 0o644,
+                    umask: 0,
+                    open_flags: FUSE_OPEN_KILL_SUIDGID,
+                },
+                b"suid_create_trunc.bin".to_vec(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_205.entry.attr.mode & libc::S_ISUID, 0);
+        assert!(!mock
+            .xattrs
+            .lock()
+            .unwrap()
+            .contains_key(&(205, b"security.capability".to_vec())));
+
+        // 8. SharedCoherent must NOT skip on cached `no_security_xattrs`.
+        fs.coherence_mode
+            .store(CoherenceMode::SharedCoherent as u8, Ordering::Release);
+        let before_shared = mock.removexattr_calls.lock().unwrap().len();
+        fs.kill_security_capability_if_present(200).await;
+        assert_eq!(
+            mock.removexattr_calls.lock().unwrap().len(),
+            before_shared + 1,
+            "SharedCoherent must never trust SingleWriter no_security_xattrs"
+        );
+
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn live_linux6_writeback_setattr_coalescing_and_killpriv_v2() {
+        if !std::path::Path::new("/dev/fuse").exists() {
+            return;
+        }
+        let mock = spawn_rich_mock().await;
+        let workdir = std::env::temp_dir().join(format!(
+            "dtfs-fuse-v2-wb-live-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let mp = workdir.join("mnt");
+        let cache_dir = workdir.join("cache");
+        let bos_dir = workdir.join("bos");
+        std::fs::create_dir_all(&mp).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&bos_dir).unwrap();
+
+        let mut cd_cfg = ClientdConfig::for_embedded(
+            "http://127.0.0.1:1".to_owned(),
+            "test-token".to_owned(),
+            cache_dir.to_string_lossy().to_string(),
+        );
+        cd_cfg.normalize_embedded().unwrap();
+        let cd_cfg = Arc::new(cd_cfg);
+        let cd_metrics = Arc::new(ClientdMetrics::default());
+        let cache = CacheManager::open(
+            &cache_dir,
+            8 * 1024 * 1024,
+            16 * 1024 * 1024,
+            Arc::clone(&cd_metrics),
+        )
+        .unwrap();
+        let meta_http = Arc::new(
+            MetaClient::new(
+                "http://127.0.0.1:1".to_owned(),
+                "test-token".to_owned(),
+                1000,
+                Arc::clone(&cd_metrics),
+            )
+            .unwrap(),
+        );
+        let layout = dtfs_core::direct::DirectStorageLayout {
+            layout_epoch: 1,
+            chunk_bytes: CHUNK,
+            max_pack_bytes: dtfs_core::direct::DIRECT_MAX_PACK_BYTES,
+            gc_grace_seconds: 900,
+            metadata_only: true,
+            targets: Vec::new(),
+            local_backend: Some(bos_dir.to_string_lossy().to_string()),
+        };
+        let bos =
+            Arc::new(BosPool::from_config_and_layout(&cd_cfg, &layout, Arc::clone(&cd_metrics)).unwrap());
+        let eng = DataEngine::new(
+            Arc::clone(&cd_cfg),
+            meta_http,
+            bos,
+            cache,
+            cd_metrics,
+            layout.max_pack_bytes,
+        )
+        .unwrap();
+        let data_plane = Arc::new(DirectDataPlane::embedded(Arc::clone(&eng)));
+
+        let rt_handle = tokio::runtime::Handle::current();
+        let meta = Arc::new(
+            FuseClient::connect_with_handle(
+                &mock.endpoint,
+                String::new(),
+                Duration::from_secs(5),
+                1,
+                8,
+                rt_handle.clone(),
+            )
+            .unwrap(),
+        );
+        let mount = Arc::new(FuseMount::mount(&MountConfig::new(&mp)).unwrap());
+        let pt_fd = mount.dup_dev_fd().unwrap();
+        let passthrough = Arc::new(PassthroughManager::new(pt_fd, false, 16));
+        let metrics = Arc::new(FuseV2Metrics::new());
+        let mut cfg = FuseV2Config::default();
+        cfg.initial_coherence_mode = CoherenceMode::SingleWriter;
+        cfg.metadata_ttl = Duration::from_secs(30);
+        cfg.writeback_cache = true;
+        cfg.fsync_memory = true;
+        let (init_tx, init_rx) = oneshot::channel();
+        let handler = Arc::new(DtfsFuseV2::new(
+            cfg,
+            meta,
+            data_plane,
+            passthrough,
+            Arc::clone(&metrics),
+            FUSE_ROOT_ID,
+            1,
+            Arc::new(AtomicBool::new(false)),
+            Some(init_tx),
+        ));
+        handler.record_server_stat_with_lookup(sample_dir_stat(1, 2, now_ns()), false, 1);
+        handler.start_close_batcher(&rt_handle);
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut init_cfg = FuseInitConfig::default();
+        init_cfg.writeback_cache = true;
+        let session_cfg = FuseSessionConfig {
+            init: init_cfg,
+            num_workers: 2,
+            ..FuseSessionConfig::default()
+        };
+        let session = FuseSession::new(session_cfg, Arc::clone(&metrics));
+        let m_clone = Arc::clone(&mount);
+        let h_clone = Arc::clone(&handler);
+        let s_rt = rt_handle.clone();
+        let sess_task = tokio::task::spawn_blocking(move || {
+            session.run(m_clone, h_clone, s_rt, shutdown_rx)
+        });
+
+        let caps = tokio::time::timeout(Duration::from_secs(5), init_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(caps.writeback_cache, "writeback_cache must negotiate");
+        assert!(
+            caps.handle_killpriv_v2,
+            "FUSE_HANDLE_KILLPRIV_V2 must negotiate on Linux 6.x"
+        );
+
+        let mp_ops = mp.clone();
+        let eng_clone = Arc::clone(&eng);
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            // 1. WRITE 10x8K (create + write + close) -> 0 server SetAttr RPCs!
+            for i in 0..10 {
+                let p = mp_ops.join(format!("w_{i}.bin"));
+                let mut f = std::fs::File::create(&p).unwrap();
+                f.write_all(&vec![0xABu8; 8192]).unwrap();
+            }
+            // 2. READ + UNLINK (5 dirty + 5 clean) -> 0 server SetAttr RPCs!
+            for i in 0..5 {
+                let p = mp_ops.join(format!("w_{i}.bin"));
+                let mut buf = Vec::new();
+                std::fs::File::open(&p).unwrap().read_to_end(&mut buf).unwrap();
+                std::fs::remove_file(&p).unwrap();
+            }
+            for i in 5..10 {
+                let p = mp_ops.join(format!("w_{i}.bin"));
+                std::thread::sleep(Duration::from_millis(2));
+                let mut buf = Vec::new();
+                std::fs::File::open(&p).unwrap().read_to_end(&mut buf).unwrap();
+                for ino in 100..120 {
+                    eng_clone.discard(ino);
+                }
+                std::fs::remove_file(&p).unwrap();
+            }
+            // 3. 200x 4K RandWrite -> ZERO per-write FUSE_GETXATTR("security.capability")!
+            let rw = mp_ops.join("randwrite.bin");
+            {
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .open(&rw)
+                    .unwrap();
+                let blk = [0xCDu8; 4096];
+                for i in 0..200u64 {
+                    f.seek(SeekFrom::Start((i % 16) * 4096)).unwrap();
+                    f.write_all(&blk).unwrap();
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            mock.setattr_calls.lock().unwrap().len(),
+            0,
+            "WRITE 10x8K + UNLINK 10 + 200x 4K RandWrite must trigger 0 server SetAttr RPCs"
+        );
+        assert_eq!(
+            mock.getxattr_calls.lock().unwrap().len(),
+            0,
+            "must trigger 0 server getxattr RPCs"
+        );
+        assert_eq!(
+            mock.removexattr_calls.lock().unwrap().len(),
+            0,
+            "newly created files must trigger 0 server removexattr RPCs"
+        );
+        let total_getxattr_ops = metrics.op_count(crate::v2::abi::FUSE_GETXATTR);
+        assert!(
+            total_getxattr_ops < 25,
+            "FUSE_HANDLE_KILLPRIV_V2 must eliminate per-write FUSE_GETXATTR storm (got {total_getxattr_ops} across 200+ writes)"
+        );
+
+        // 4. Red-Line #2: explicit futimens (past, UTIME_NOW, mtime-only, atime-only) MUST all
+        //    bypass `try_setattr_sync` and persist on server!
+        let mp_ut = mp.clone();
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let ut = mp_ut.join("utime.bin");
+            let mut f = std::fs::File::create(&ut).unwrap();
+            f.write_all(&[1u8; 4096]).unwrap();
+            let ts_past = [
+                libc::timespec { tv_sec: 1_700_000_000, tv_nsec: 123 },
+                libc::timespec { tv_sec: 1_700_000_100, tv_nsec: 456 },
+            ];
+            assert_eq!(unsafe { libc::futimens(f.as_raw_fd(), ts_past.as_ptr()) }, 0);
+            let ts_now = [
+                libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_NOW },
+                libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_NOW },
+            ];
+            assert_eq!(unsafe { libc::futimens(f.as_raw_fd(), ts_now.as_ptr()) }, 0);
+            let ts_mtime_only = [
+                libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
+                libc::timespec { tv_sec: 1_600_000_000, tv_nsec: 789 },
+            ];
+            assert_eq!(unsafe { libc::futimens(f.as_raw_fd(), ts_mtime_only.as_ptr()) }, 0);
+            let ts_atime_only = [
+                libc::timespec { tv_sec: 1_650_000_000, tv_nsec: 321 },
+                libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
+            ];
+            assert_eq!(unsafe { libc::futimens(f.as_raw_fd(), ts_atime_only.as_ptr()) }, 0);
+        })
+        .await
+        .unwrap();
+
+        let calls = mock.setattr_calls.lock().unwrap().clone();
+        assert_eq!(
+            calls.len(),
+            4,
+            "all 4 explicit futimens calls must persist via server SetAttr, got {:?}",
+            calls
+        );
+        assert_eq!(calls[0].4, 1_700_000_000_000_000_123);
+        assert_eq!(calls[0].5, 1_700_000_100_000_000_456);
+        assert_eq!(calls[2].5, 1_600_000_000_000_000_789);
+        assert_eq!(calls[3].4, 1_650_000_000_000_000_321);
+
+        let _ = shutdown_tx.send(true);
+        let _ = mount.unmount(true);
+        let _ = sess_task.await;
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+
+    #[tokio::test]
+    async fn recall_to_shared_bounds_slow_flush_to_budget_and_completes_detached_flush() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let commits_completed = Arc::new(AtomicU64::new(0));
+        let commits_srv = Arc::clone(&commits_completed);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let commits = Arc::clone(&commits_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 2048];
+                    let header_end;
+                    loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let hdr = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = hdr.lines();
+                    let req_line = lines.next().unwrap_or("");
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                    let mut content_len = 0usize;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = buf[header_end..].to_vec();
+                    while body.len() < content_len {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+                    body.truncate(content_len);
+
+                    let resp_body = match path {
+                        dtfs_core::direct::DIRECT_CHECK_DIGESTS_PATH => {
+                            serde_json::to_string(&dtfs_core::direct::DirectCheckDigestsReply {
+                                durable: Vec::new(),
+                            })
+                            .unwrap()
+                        }
+                        dtfs_core::direct::DIRECT_UPLOAD_LEASE_PATH => {
+                            serde_json::to_string(&dtfs_core::direct::DirectUploadLeaseReply {
+                                lease_id: "recall-test-lease".to_owned(),
+                                expires_at_ns: now_ns() + 300_000_000_000,
+                                pinned_keys: 1,
+                            })
+                            .unwrap()
+                        }
+                        dtfs_core::direct::DIRECT_COMMIT_BATCH_PATH => {
+                            let req: dtfs_core::direct::DirectCommitBatchRequest =
+                                serde_json::from_slice(&body).unwrap();
+                            // Simulate a slow commit/checkpoint stall exceeding RECALL_TOTAL_BUDGET (1100ms).
+                            tokio::time::sleep(Duration::from_millis(1_600)).await;
+                            let results: Vec<dtfs_core::direct::DirectWriteCommitResult> = req
+                                .writes
+                                .iter()
+                                .map(|w| dtfs_core::direct::DirectWriteCommitResult {
+                                    ino: w.ino,
+                                    chunk_index: w.chunk_index,
+                                    errno: 0,
+                                    generation: 2,
+                                    file_size: w.chunk_len as u64,
+                                    unlinked: false,
+                                })
+                                .collect();
+                            commits.fetch_add(results.len() as u64, Ordering::AcqRel);
+                            serde_json::to_string(&dtfs_core::direct::DirectCommitBatchReply {
+                                packs_registered: req.packs.len(),
+                                durable_marked: results.len(),
+                                committed: results.len(),
+                                failed: 0,
+                                results,
+                            })
+                            .unwrap()
+                        }
+                        _ => {
+                            let r = "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                            let _ = sock.write_all(r.as_bytes()).await;
+                            return;
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let workdir = std::env::temp_dir().join(format!(
+            "dtfs-fuse-v2-recall-budget-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let cache_dir = workdir.join("cache");
+        let bos_dir = workdir.join("bos");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&bos_dir).unwrap();
+
+        let meta_url = format!("http://{addr}");
+        let mut cd_cfg = ClientdConfig::for_embedded(
+            meta_url.clone(),
+            "test-token".to_owned(),
+            cache_dir.to_string_lossy().to_string(),
+        );
+        cd_cfg.normalize_embedded().unwrap();
+        let cd_cfg = Arc::new(cd_cfg);
+        let cd_metrics = Arc::new(ClientdMetrics::default());
+        let cache = CacheManager::open(
+            &cache_dir,
+            8 * 1024 * 1024,
+            16 * 1024 * 1024,
+            Arc::clone(&cd_metrics),
+        )
+        .unwrap();
+        let meta_http = Arc::new(
+            MetaClient::new(meta_url, "test-token".to_owned(), 1000, Arc::clone(&cd_metrics))
+                .unwrap(),
+        );
+        let layout = dtfs_core::direct::DirectStorageLayout {
+            layout_epoch: 1,
+            chunk_bytes: CHUNK,
+            max_pack_bytes: dtfs_core::direct::DIRECT_MAX_PACK_BYTES,
+            gc_grace_seconds: 900,
+            metadata_only: true,
+            targets: Vec::new(),
+            local_backend: Some(bos_dir.to_string_lossy().to_string()),
+        };
+        let bos = Arc::new(
+            BosPool::from_config_and_layout(&cd_cfg, &layout, Arc::clone(&cd_metrics)).unwrap(),
+        );
+        let eng = DataEngine::new(
+            Arc::clone(&cd_cfg),
+            meta_http,
+            bos,
+            cache,
+            cd_metrics,
+            layout.max_pack_bytes,
+        )
+        .unwrap();
+        eng.mark_fresh_inode(42);
+        eng.write_async(42, 0, &[0x5Au8; 4096], DirectMtimeMode::Now, 0, 1)
+            .await
+            .unwrap();
+        assert!(eng.has_dirty_inode(42));
+
+        let data_plane = Arc::new(DirectDataPlane::embedded(Arc::clone(&eng)));
+        let rt_handle = tokio::runtime::Handle::current();
+        let meta = Arc::new(
+            FuseClient::connect_with_handle(
+                "http://127.0.0.1:1",
+                String::new(),
+                Duration::from_secs(5),
+                1,
+                8,
+                rt_handle,
+            )
+            .unwrap(),
+        );
+        let dev_null = std::fs::File::open("/dev/null").unwrap();
+        let passthrough = Arc::new(PassthroughManager::new(dev_null.into(), false, 16));
+        let metrics = Arc::new(FuseV2Metrics::new());
+        let mut cfg = FuseV2Config::default();
+        cfg.initial_coherence_mode = CoherenceMode::SingleWriter;
+        let fs = DtfsFuseV2::new(
+            cfg,
+            meta,
+            data_plane,
+            passthrough,
+            metrics,
+            FUSE_ROOT_ID,
+            1,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        );
+
+        // recall_to_shared MUST return ETIMEDOUT at ~1.1s (well before server's 1.5s fence).
+        let started = Instant::now();
+        let err = fs
+            .recall_to_shared()
+            .await
+            .expect_err("slow flush must hit RECALL_TOTAL_BUDGET");
+        let elapsed = started.elapsed();
+        assert_eq!(err.code, libc::ETIMEDOUT);
+        assert_eq!(fs.coherence_mode(), CoherenceMode::SharedCoherent);
+        assert!(
+            elapsed >= Duration::from_millis(950) && elapsed < Duration::from_millis(1_400),
+            "recall_to_shared must return near 1.1s budget, took {elapsed:?}"
+        );
+
+        // Detached background flush task MUST still finish committing cleanly with zero data loss
+        // and leave DataEngine.state.inflight completely drained!
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < wait_deadline {
+            if commits_completed.load(Ordering::Acquire) >= 1 && !eng.has_dirty_inode(42) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            commits_completed.load(Ordering::Acquire),
+            1,
+            "detached recall flush must complete commit cleanly"
+        );
+        assert!(
+            !eng.has_dirty_inode(42),
+            "detached recall flush must clear dirty/inflight state"
+        );
+        tokio::time::timeout(Duration::from_secs(2), eng.flush(0, true))
+            .await
+            .expect("subsequent flush must not deadlock on stuck inflight batch")
+            .expect("subsequent flush must succeed");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn apply_remote_invalidation_skips_foreign_unknown_inodes_and_invalidates_known() {
+        use std::os::fd::FromRawFd;
+
+        // Create a writable sink fd so FuseNotifier::send_notify succeeds and increments
+        // `metrics.notify_inval_total` cleanly without needing a real /dev/fuse mount.
+        let dev_null_w = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .expect("open /dev/null rw");
+        let sink_fd = Arc::new(unsafe {
+            std::os::fd::OwnedFd::from_raw_fd(libc::dup(dev_null_w.as_raw_fd()))
+        });
+
+        let fs = build_test_handler(500); // Subtree mount rooted at remote_root_ino = 500
+        fs.promote_single_writer();
+        *fs.notifier.write().unwrap() = Some(FuseNotifier::new(
+            Arc::clone(&sink_fd),
+            true,
+            Arc::clone(&fs.metrics),
+        ));
+
+        // 1. Foreign PVC inodes (and global root 1 outside subtree 500) MUST produce 0 kernel notifies.
+        for i in 0..16u64 {
+            fs.apply_remote_invalidation(900_000 + i, Some(800_000 + i), Some("foreign.bin"));
+        }
+        fs.apply_remote_invalidation(1, None, None);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            fs.metrics.notify_inval_total.load(Ordering::Acquire),
+            0,
+            "foreign unknown PVC inodes must never trigger FUSE_NOTIFY_INVAL kernel calls"
+        );
+        assert_eq!(fs.metrics.notify_inval_errors.load(Ordering::Acquire), 0);
+
+        // 2. Tracked inode + parent dir MUST invalidate meta_cache and notify kernel.
+        fs.record_server_stat(sample_dir_stat(510, 2, 1000), false);
+        fs.record_server_stat(sample_stat(520, 4096, 1000), false);
+        fs.put_child_cached(510, "known.bin".to_owned(), 520);
+        assert!(fs.meta_cache.get_fresh_inode(520).is_some());
+        assert_eq!(
+            fs.meta_cache.lookup_child(510, "known.bin"),
+            DirLookupResult::Hit(520)
+        );
+
+        fs.apply_remote_invalidation(520, Some(510), Some("known.bin"));
+        assert!(
+            fs.meta_cache.get_fresh_inode(520).is_none(),
+            "known inode must be invalidated in MetaCache"
+        );
+        assert_eq!(
+            fs.meta_cache.lookup_child(510, "known.bin"),
+            DirLookupResult::Miss,
+            "known parent dentry must be removed from MetaCache"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fs.metrics.notify_inval_total.load(Ordering::Acquire) < 3 && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            fs.metrics.notify_inval_total.load(Ordering::Acquire),
+            3,
+            "known (ino, parent, name) must send inval_inode(ino) + inval_inode(parent) + inval_entry"
+        );
+
+        // 3. New unknown child created remotely inside a KNOWN parent dir: skips unknown child,
+        //    still invalidates known parent dir + entry (+2 notifies).
+        fs.apply_remote_invalidation(777_777, Some(510), Some("created_remotely.bin"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fs.metrics.notify_inval_total.load(Ordering::Acquire) < 5 && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(fs.metrics.notify_inval_total.load(Ordering::Acquire), 5);
+
+        // 4. Subtree root (500) and MetaCache-only inode (555, inserted directly without track_known_inode)
+        //    MUST still invalidate & notify (+1 each -> 7 total).
+        fs.apply_remote_invalidation(500, None, None);
+        fs.meta_cache
+            .upsert_inode(sample_stat(555, 128, 1000), 1, Duration::from_secs(30));
+        fs.apply_remote_invalidation(555, None, None);
+        assert!(fs.meta_cache.get_fresh_inode(555).is_none());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fs.metrics.notify_inval_total.load(Ordering::Acquire) < 7 && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(fs.metrics.notify_inval_total.load(Ordering::Acquire), 7);
+    }
+
+    #[tokio::test]
+    async fn is_fast_negative_xattr_and_single_writer_enodata_caching() {
+        for name in [
+            "security.capability",
+            "security.selinux",
+            "security.ima",
+            "system.posix_acl_access",
+            "system.posix_acl_default",
+        ] {
+            assert!(
+                is_fast_negative_xattr(name),
+                "is_fast_negative_xattr must cover {name}"
+            );
+        }
+        assert!(!is_fast_negative_xattr("user.sha256"));
+        assert!(!is_fast_negative_xattr("user.custom"));
+
+        let mock = spawn_rich_mock().await;
+        let fs = build_test_handler_with_endpoint(&mock.endpoint, true);
+        fs.record_server_stat(sample_stat(77, 100, 1000), false);
+
+        // First getxattr("system.posix_acl_access") hits server, receives ENODATA, and caches None.
+        let err = fs
+            .getxattr(make_ctx(77), b"system.posix_acl_access".to_vec(), 0)
+            .await
+            .unwrap_err();
+        assert_eq!(err, libc::ENODATA);
+        assert_eq!(mock.getxattr_calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            fs.meta_cache.get_xattr(77, "system.posix_acl_access"),
+            Some(None),
+            "ENODATA in SingleWriter must cache negative None entry in MetaCache"
+        );
+
+        // Subsequent try_getxattr_sync returns Some(Err(ENODATA)) with 0 extra RPCs!
+        assert_eq!(
+            fs.try_getxattr_sync(make_ctx(77), b"system.posix_acl_access", 0)
+                .map(|r| r.unwrap_err()),
+            Some(libc::ENODATA)
+        );
+        assert_eq!(mock.getxattr_calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn try_write_sync_fast_path_and_safety_fallbacks() {
+        let workdir = std::env::temp_dir().join(format!(
+            "dtfs-fuse-v2-try-write-sync-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let cache_dir = workdir.join("cache");
+        let bos_dir = workdir.join("bos");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&bos_dir).unwrap();
+
+        let mut cd_cfg = ClientdConfig::for_embedded(
+            "http://127.0.0.1:1".to_owned(),
+            "test-token".to_owned(),
+            cache_dir.to_string_lossy().to_string(),
+        );
+        cd_cfg.normalize_embedded().unwrap();
+        let cd_cfg = Arc::new(cd_cfg);
+        let cd_metrics = Arc::new(ClientdMetrics::default());
+        let cache = CacheManager::open(
+            &cache_dir,
+            8 * 1024 * 1024,
+            16 * 1024 * 1024,
+            Arc::clone(&cd_metrics),
+        )
+        .unwrap();
+        let meta_http = Arc::new(
+            MetaClient::new(
+                "http://127.0.0.1:1".to_owned(),
+                "test-token".to_owned(),
+                1000,
+                Arc::clone(&cd_metrics),
+            )
+            .unwrap(),
+        );
+        let layout = dtfs_core::direct::DirectStorageLayout {
+            layout_epoch: 1,
+            chunk_bytes: CHUNK,
+            max_pack_bytes: dtfs_core::direct::DIRECT_MAX_PACK_BYTES,
+            gc_grace_seconds: 900,
+            metadata_only: true,
+            targets: Vec::new(),
+            local_backend: Some(bos_dir.to_string_lossy().to_string()),
+        };
+        let bos = Arc::new(
+            BosPool::from_config_and_layout(&cd_cfg, &layout, Arc::clone(&cd_metrics)).unwrap(),
+        );
+        let eng = DataEngine::new(
+            Arc::clone(&cd_cfg),
+            meta_http,
+            bos,
+            cache,
+            cd_metrics,
+            layout.max_pack_bytes,
+        )
+        .unwrap();
+        let data_plane = Arc::new(DirectDataPlane::embedded(Arc::clone(&eng)));
+
+        let rt_handle = tokio::runtime::Handle::current();
+        let meta = Arc::new(
+            FuseClient::connect_with_handle(
+                "http://127.0.0.1:1",
+                String::new(),
+                Duration::from_secs(1),
+                1,
+                4,
+                rt_handle,
+            )
+            .unwrap(),
+        );
+        let dev_null = std::fs::File::open("/dev/null").unwrap();
+        let passthrough = Arc::new(PassthroughManager::new(dev_null.into(), false, 16));
+        let metrics = Arc::new(FuseV2Metrics::new());
+        let mut cfg = FuseV2Config::default();
+        cfg.initial_coherence_mode = CoherenceMode::SingleWriter;
+        cfg.metadata_ttl = Duration::from_secs(30);
+        cfg.writeback_cache = true;
+        let fs = DtfsFuseV2::new(
+            cfg,
+            meta,
+            data_plane,
+            passthrough,
+            metrics,
+            FUSE_ROOT_ID,
+            1,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        );
+
+        let ino = 88u64;
+        fs.record_server_stat(sample_stat(ino, 0, 1_000_000_000), false);
+        fs.meta_cache.set_no_security_xattrs(ino, true);
+        eng.mark_fresh_inode(ino);
+
+        let dirty_flag = Arc::new(AtomicBool::new(false));
+        let fh = 5001u64;
+        fs.insert_handle(
+            fh,
+            OpenHandle {
+                remote_ino: ino,
+                remote_fh: 1,
+                flags: libc::O_WRONLY as u32,
+                write_opened: true,
+                direct_io: false,
+                io_mode: OpenIoMode::Cached,
+                dirty_written: Arc::clone(&dirty_flag),
+            },
+        );
+
+        let payload = vec![0x5Bu8; 4096];
+        let base_req = FuseWriteIn {
+            fh,
+            offset: 0,
+            size: payload.len() as u32,
+            write_flags: 0,
+            lock_owner: 0,
+            flags: 0,
+            padding: 0,
+        };
+
+        // 1. Happy path: SingleWriter + writeback + no_security_xattrs + clean flags -> inline Hit!
+        let seq_before = fs.inflight_writes_seq.load(Ordering::Acquire);
+        let written = fs
+            .try_write_sync(make_ctx(ino), base_req, &payload)
+            .expect("expected inline try_write_sync hit")
+            .expect("expected Ok(4096)");
+        assert_eq!(written, 4096);
+        assert!(dirty_flag.load(Ordering::Acquire));
+        assert!(fs.inflight_writes_seq.load(Ordering::Acquire) > seq_before);
+        assert_eq!(
+            fs.meta_cache.get_inode_any(ino).unwrap().effective_stat().size,
+            4096
+        );
+        assert!(eng.has_dirty_inode(ino));
+
+        // 2. Fallback on O_SYNC and O_DSYNC (per-request flags).
+        for flag in [libc::O_SYNC as u32, libc::O_DSYNC as u32, libc::O_DIRECT as u32] {
+            let mut r = base_req;
+            r.flags = flag;
+            assert!(
+                fs.try_write_sync(make_ctx(ino), r, &payload).is_none(),
+                "flag 0x{flag:x} must bypass try_write_sync"
+            );
+        }
+
+        // 3. Fallback on FUSE_WRITE_KILL_SUIDGID.
+        let mut kill_req = base_req;
+        kill_req.write_flags = FUSE_WRITE_KILL_SUIDGID;
+        assert!(
+            fs.try_write_sync(make_ctx(ino), kill_req, &payload).is_none(),
+            "FUSE_WRITE_KILL_SUIDGID must bypass try_write_sync"
+        );
+
+        // 4. Fallback when security.capability absence is NOT proven in SingleWriter cache.
+        fs.meta_cache.set_no_security_xattrs(ino, false);
+        assert!(
+            fs.try_write_sync(make_ctx(ino), base_req, &payload).is_none(),
+            "unknown security.capability state must bypass try_write_sync"
+        );
+        fs.meta_cache.set_no_security_xattrs(ino, true);
+
+        // 5. Fallback when per-inode ordering barrier is write-locked (truncate/fsync/release).
+        {
+            let barrier = fs.meta_cache.inode_barrier(ino);
+            let _wguard = barrier.write_owned().await;
+            assert!(
+                fs.try_write_sync(make_ctx(ino), base_req, &payload).is_none(),
+                "contended inode_barrier must bypass try_write_sync without blocking"
+            );
+        }
+
+        // 6. Fallback in SharedCoherent mode.
+        fs.coherence_mode
+            .store(CoherenceMode::SharedCoherent as u8, Ordering::Release);
+        assert!(
+            fs.try_write_sync(make_ctx(ino), base_req, &payload).is_none(),
+            "SharedCoherent must bypass try_write_sync"
+        );
+        fs.coherence_mode
+            .store(CoherenceMode::SingleWriter as u8, Ordering::Release);
+
+        // 7. Fallback when writeback_cache is disabled.
+        let (_, _, mut no_wb_caps) = crate::v2::abi::negotiate_init(
+            &crate::v2::abi::FuseInitIn {
+                major: 7,
+                minor: 42,
+                max_readahead: 131_072,
+                flags: 0,
+                flags2: 0,
+                unused: [0; 11],
+            },
+            &FuseInitConfig::default(),
+        )
+        .unwrap();
+        no_wb_caps.writeback_cache = false;
+        *fs.caps.write().unwrap() = Some(no_wb_caps);
+        assert!(
+            fs.try_write_sync(make_ctx(ino), base_req, &payload).is_none(),
+            "inactive writeback_cache must bypass try_write_sync"
+        );
+
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+
+    #[tokio::test]
+    async fn inline_sync_no_xattrs_listxattr_and_shared_coherent_getattr_statx() {
+        let mock = spawn_rich_mock().await;
+        let fs = build_test_handler_with_endpoint(&mock.endpoint, true);
+
+        // 1. Seed inode with `XATTR_HINT_NONE` -> `no_xattrs = true`.
+        let mut st = sample_stat(91, 512, 10_000);
+        st.xattr_hint = dtfs_client::XATTR_HINT_NONE;
+        fs.record_server_stat(st, false);
+        assert!(fs.meta_cache.has_no_xattrs(91));
+
+        // All non-virtual xattrs short-circuit to -ENODATA inline with 0 RPCs!
+        for name in [
+            b"security.capability".as_slice(),
+            b"security.selinux".as_slice(),
+            b"system.posix_acl_access".as_slice(),
+            b"system.posix_acl_default".as_slice(),
+            b"user.custom".as_slice(),
+        ] {
+            assert_eq!(
+                fs.try_getxattr_sync(make_ctx(91), name, 0)
+                    .map(|r| r.unwrap_err()),
+                Some(libc::ENODATA),
+                "no_xattrs must fast-negative {name:?}"
+            );
+        }
+        // Virtual `user.sha256` and `dtfs.*` must NOT be falsely rejected as -ENODATA.
+        assert!(fs.try_getxattr_sync(make_ctx(91), b"user.sha256", 0).is_none());
+        assert!(fs.try_getxattr_sync(make_ctx(91), b"dtfs.virtual", 0).is_none());
+
+        // `try_listxattr_sync` returns empty reply for both `size == 0` and `size > 0`.
+        assert!(matches!(
+            fs.try_listxattr_sync(make_ctx(91), 0),
+            Some(Ok(XattrReply::Size(0)))
+        ));
+        assert!(matches!(
+            fs.try_listxattr_sync(make_ctx(91), 64),
+            Some(Ok(XattrReply::Data(ref d))) if d.is_empty()
+        ));
+        assert!(mock.getxattr_calls.lock().unwrap().is_empty());
+
+        // `setxattr` clears `no_xattrs`, so inline `try_listxattr_sync` / `try_getxattr_sync` miss.
+        fs.setxattr(
+            make_ctx(91),
+            FuseSetxattrIn::default(),
+            b"user.tag".to_vec(),
+            b"hello".to_vec(),
+        )
+        .await
+        .unwrap();
+        assert!(!fs.meta_cache.has_no_xattrs(91));
+        assert!(fs.try_listxattr_sync(make_ctx(91), 0).is_none());
+        assert!(fs.try_getxattr_sync(make_ctx(91), b"user.tag", 0).is_none());
+
+        // `XATTR_HINT_PRESENT` also ensures `no_xattrs = false`.
+        let mut st_present = sample_stat(92, 128, 10_000);
+        st_present.xattr_hint = dtfs_client::XATTR_HINT_PRESENT;
+        fs.record_server_stat(st_present, false);
+        assert!(!fs.meta_cache.has_no_xattrs(92));
+        assert!(fs.try_listxattr_sync(make_ctx(92), 0).is_none());
+
+        // 2. SharedCoherent `try_getattr_sync` / `try_statx_sync` serve fresh cache hits
+        //    respecting dirty writeback `local_size`/`local_mtime_ns`, and expire after 50ms.
+        fs.coherence_mode
+            .store(CoherenceMode::SharedCoherent as u8, Ordering::Release);
+        fs.record_server_stat(sample_stat(93, 100, 1_000), false);
+        fs.meta_cache.note_local_write(93, 2048, 9_999);
+        let ga = fs
+            .try_getattr_sync(make_ctx(93), FuseGetattrIn::default())
+            .expect("SharedCoherent fresh getattr hit")
+            .unwrap();
+        assert_eq!(ga.attr.size, 2048);
+        assert_eq!(ga.attr.mtimensec, 9_999);
+        let sx = fs
+            .try_statx_sync(make_ctx(93), FuseStatxIn::default())
+            .expect("SharedCoherent fresh statx hit")
+            .unwrap();
+        assert_eq!(sx.stat.size, 2048);
+        assert!(fs
+            .try_statx_sync(
+                make_ctx(93),
+                FuseStatxIn {
+                    sx_flags: libc::AT_STATX_FORCE_SYNC as u32,
+                    ..FuseStatxIn::default()
+                },
+            )
+            .is_none());
+
+        // After SharedCoherent TTL (50ms) elapses, both return None.
+        tokio::time::sleep(Duration::from_millis(65)).await;
+        assert!(fs.try_getattr_sync(make_ctx(93), FuseGetattrIn::default()).is_none());
+        assert!(fs.try_statx_sync(make_ctx(93), FuseStatxIn::default()).is_none());
+    }
+
+    #[tokio::test]
+    async fn notify_worker_delivers_on_single_dedicated_thread_and_shuts_down_cleanly() {
+        use std::os::fd::FromRawFd;
+
+        let dev_null_w = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .expect("open /dev/null");
+        let sink_fd = Arc::new(unsafe {
+            std::os::fd::OwnedFd::from_raw_fd(libc::dup(dev_null_w.as_raw_fd()))
+        });
+
+        let fs = build_test_handler(1);
+        assert!(
+            !fs.notify_worker.is_running(),
+            "notify worker must start lazily only on first kernel notification"
+        );
+        *fs.notifier.write().unwrap() = Some(FuseNotifier::new(
+            Arc::clone(&sink_fd),
+            true,
+            Arc::clone(&fs.metrics),
+        ));
+
+        fs.notify_inval_inode_async(10, 0, 0);
+        fs.notify_inval_entry_async(1, b"child.txt".to_vec(), false);
+        assert!(
+            fs.notify_worker.is_running(),
+            "dedicated dtfs-fuse-notify OS thread must be active after enqueue"
+        );
+
+        // Also test full-resync batch dispatch through the same dedicated thread.
+        fs.record_server_stat(sample_stat(11, 64, 100), false);
+        fs.record_server_stat(sample_stat(12, 64, 100), false);
+        fs.apply_full_resync();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fs.metrics.notify_inval_total.load(Ordering::Acquire) < 4 && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            fs.metrics.notify_inval_total.load(Ordering::Acquire) >= 4,
+            "dedicated dtfs-fuse-notify thread must deliver inode, entry, and batch notifies"
+        );
+        assert_eq!(fs.metrics.notify_inval_dropped.load(Ordering::Acquire), 0);
+
+        // `destroy()` cleanly drops channel and joins `dtfs-fuse-notify` thread.
+        fs.destroy().await;
+        assert!(
+            !fs.notify_worker.is_running(),
+            "destroy() must cleanly shut down and join dtfs-fuse-notify"
+        );
+    }
+
+    #[tokio::test]
+    async fn async_meta_batcher_wires_mutations_fresh_inode_and_bounded_tracking() {
+        let workdir = std::env::temp_dir().join(format!(
+            "dtfs-fuse-v2-batcher-test-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let cache_dir = workdir.join("cache");
+        let bos_dir = workdir.join("bos");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&bos_dir).unwrap();
+
+        let mock = spawn_rich_mock().await;
+
+        let mut cd_cfg = ClientdConfig::for_embedded(
+            "http://127.0.0.1:1".to_owned(),
+            "test-token".to_owned(),
+            cache_dir.to_string_lossy().to_string(),
+        );
+        cd_cfg.normalize_embedded().unwrap();
+        let cd_cfg = Arc::new(cd_cfg);
+        let cd_metrics = Arc::new(ClientdMetrics::default());
+        let cache = CacheManager::open(
+            &cache_dir,
+            8 * 1024 * 1024,
+            16 * 1024 * 1024,
+            Arc::clone(&cd_metrics),
+        )
+        .unwrap();
+        let meta_http = Arc::new(
+            MetaClient::new(
+                "http://127.0.0.1:1".to_owned(),
+                "test-token".to_owned(),
+                1000,
+                Arc::clone(&cd_metrics),
+            )
+            .unwrap(),
+        );
+        let layout = dtfs_core::direct::DirectStorageLayout {
+            layout_epoch: 1,
+            chunk_bytes: CHUNK,
+            max_pack_bytes: dtfs_core::direct::DIRECT_MAX_PACK_BYTES,
+            gc_grace_seconds: 900,
+            metadata_only: true,
+            targets: Vec::new(),
+            local_backend: Some(bos_dir.to_string_lossy().to_string()),
+        };
+        let bos = Arc::new(
+            BosPool::from_config_and_layout(&cd_cfg, &layout, Arc::clone(&cd_metrics)).unwrap(),
+        );
+        let eng = DataEngine::new(
+            Arc::clone(&cd_cfg),
+            meta_http,
+            bos,
+            cache,
+            cd_metrics,
+            layout.max_pack_bytes,
+        )
+        .unwrap();
+        let data_plane = Arc::new(DirectDataPlane::embedded(Arc::clone(&eng)));
+
+        let rt_handle = tokio::runtime::Handle::current();
+        let meta = Arc::new(
+            FuseClient::connect_with_handle(
+                &mock.endpoint,
+                String::new(),
+                Duration::from_secs(5),
+                2,
+                32,
+                rt_handle,
+            )
+            .unwrap(),
+        );
+        let dev_null = std::fs::File::open("/dev/null").unwrap();
+        let passthrough = Arc::new(PassthroughManager::new(dev_null.into(), false, 16));
+        let metrics = Arc::new(FuseV2Metrics::new());
+        let mut cfg = FuseV2Config::default();
+        cfg.initial_coherence_mode = CoherenceMode::SingleWriter;
+        cfg.metadata_ttl = Duration::from_secs(30);
+        cfg.writeback_cache = true;
+        let fs = Arc::new(DtfsFuseV2::new(
+            cfg,
+            meta,
+            data_plane,
+            passthrough,
+            metrics,
+            FUSE_ROOT_ID,
+            1,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        ));
+        fs.record_server_stat_with_lookup(sample_dir_stat(1, 2, 1000), false, 1);
+
+        // 1. `mkdir` through AsyncMetaBatcher sets `no_xattrs = true` and tracks dir parent.
+        let dir_out = fs
+            .mkdir(
+                make_ctx(1),
+                FuseMkdirIn {
+                    mode: 0o755,
+                    umask: 0,
+                },
+                b"sub".to_vec(),
+            )
+            .await
+            .unwrap();
+        let dir_ino = dir_out.nodeid;
+        assert!(fs.meta_cache.has_no_xattrs(dir_ino));
+        assert_eq!(fs.parent_fuse_ino(dir_ino), 1);
+
+        // 2. `create` (new file -> `created == true`) sets `no_xattrs = true` AND calls
+        //    `data_plane.mark_fresh_inode` (so inline `try_write_sync` succeeds with 0 HTTP reads!).
+        let created_out = fs
+            .create(
+                make_ctx(dir_ino),
+                FuseCreateIn {
+                    flags: (libc::O_CREAT | libc::O_RDWR) as u32,
+                    mode: libc::S_IFREG | 0o644,
+                    umask: 0,
+                    open_flags: 0,
+                },
+                b"fresh.bin".to_vec(),
+            )
+            .await
+            .unwrap();
+        let file_ino = created_out.entry.nodeid;
+        assert!(fs.meta_cache.has_no_xattrs(file_ino));
+        assert_eq!(
+            fs.try_getxattr_sync(make_ctx(file_ino), b"system.posix_acl_access", 0)
+                .map(|r| r.unwrap_err()),
+            Some(libc::ENODATA)
+        );
+        // Fresh inode allows immediate partial-chunk write via DataEngine without hitting
+        // unreachable `http://127.0.0.1:1` for a ReadPlan!
+        let written = fs
+            .try_write_sync(
+                make_ctx(file_ino),
+                FuseWriteIn {
+                    fh: created_out.open.fh,
+                    offset: 0,
+                    size: 16,
+                    write_flags: 0,
+                    lock_owner: 0,
+                    flags: 0,
+                    padding: 0,
+                },
+                b"0123456789abcdef",
+            )
+            .expect("fresh inode from batched create must allow inline write")
+            .unwrap();
+        assert_eq!(written, 16);
+
+        // 3. `symlink` and `mknod` route through AsyncMetaBatcher with caller uid/gid & `no_xattrs=true`.
+        let mut sym_ctx = make_ctx(dir_ino);
+        sym_ctx.uid = 2026;
+        sym_ctx.gid = 3036;
+        let sym_out = fs
+            .symlink(sym_ctx, b"lnk".to_vec(), b"fresh.bin".to_vec())
+            .await
+            .unwrap();
+        assert!(fs.meta_cache.has_no_xattrs(sym_out.nodeid));
+        assert_eq!(sym_out.attr.uid, 2026);
+        assert_eq!(sym_out.attr.gid, 3036);
+
+        let mknod_out = fs
+            .mknod(
+                sym_ctx,
+                FuseMknodIn {
+                    mode: libc::S_IFREG | 0o600,
+                    rdev: 0,
+                    umask: 0,
+                    padding: 0,
+                },
+                b"nod".to_vec(),
+            )
+            .await
+            .unwrap();
+        assert!(fs.meta_cache.has_no_xattrs(mknod_out.nodeid));
+        assert_eq!(mknod_out.attr.uid, 2026);
+        assert_eq!(mknod_out.attr.gid, 3036);
+
+        // 4. `link`, metadata-only `setattr`, `rename`, `unlink`, `rmdir` all traverse AsyncMetaBatcher.
+        let link_out = fs
+            .link(make_ctx(dir_ino), mknod_out.nodeid, b"nod_hard".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(link_out.nodeid, mknod_out.nodeid);
+
+        let chmod_out = fs
+            .setattr(
+                make_ctx(mknod_out.nodeid),
+                FuseSetattrIn {
+                    valid: FATTR_MODE,
+                    mode: 0o640,
+                    ..FuseSetattrIn::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(chmod_out.attr.mode & 0o777, 0o640);
+
+        fs.rename(
+            make_ctx(dir_ino),
+            dir_ino,
+            0,
+            b"nod_hard".to_vec(),
+            b"nod_moved".to_vec(),
+        )
+        .await
+        .unwrap();
+        fs.unlink(make_ctx(dir_ino), b"nod_moved".to_vec())
+            .await
+            .unwrap();
+        fs.unlink(make_ctx(dir_ino), b"nod".to_vec())
+            .await
+            .unwrap();
+        fs.unlink(make_ctx(dir_ino), b"lnk".to_vec())
+            .await
+            .unwrap();
+
+        // 5. Concurrent symlink burst coalesces multiple items into shared MetadataBatch RPCs!
+        let mut futs = Vec::new();
+        for i in 0..24usize {
+            let fs_c = Arc::clone(&fs);
+            futs.push(tokio::spawn(async move {
+                fs_c.symlink(
+                    make_ctx(dir_ino),
+                    format!("burst_{i}").into_bytes(),
+                    b"fresh.bin".to_vec(),
+                )
+                .await
+                .unwrap()
+            }));
+        }
+        for f in futs {
+            let _ = f.await.unwrap();
+        }
+        let stats = fs.meta_batcher().stats();
+        assert!(
+            stats.items_submitted >= 33,
+            "expected >= 33 batched metadata ops, got {stats:?}"
+        );
+        assert!(
+            stats.batches_sent > 0 && stats.batches_sent < stats.items_submitted,
+            "concurrent symlink burst must coalesce into fewer MetadataBatch RPCs: {stats:?}"
+        );
+        assert!(
+            !mock.batch_sizes.lock().unwrap().is_empty(),
+            "mock server must receive MetadataBatch RPCs"
+        );
+
+        // 6. `rmdir` prunes `known_dirs` & `parent_map`; `record_server_stat_for_readdir`
+        //    does NOT insert untracked non-looked-up files into `known_inodes`!
+        let empty_dir = fs
+            .mkdir(
+                make_ctx(1),
+                FuseMkdirIn {
+                    mode: 0o755,
+                    umask: 0,
+                },
+                b"tmp_empty".to_vec(),
+            )
+            .await
+            .unwrap()
+            .nodeid;
+        assert!(fs.is_known_dir(empty_dir));
+        fs.rmdir(make_ctx(1), b"tmp_empty".to_vec()).await.unwrap();
+        assert!(!fs.is_known_dir(empty_dir));
+
+        let untracked_file = 99_123u64;
+        fs.record_server_stat_for_readdir(sample_stat(untracked_file, 10, 100));
+        assert!(
+            !fs.is_known_inode(untracked_file),
+            "non-looked-up readdir child must not bloat known_inodes"
+        );
+
+        // `forget` prunes pinned inode from `known_inodes`.
+        assert!(fs.is_known_inode(sym_out.nodeid));
+        fs.forget(sym_out.nodeid, 1);
+        assert!(!fs.is_known_inode(sym_out.nodeid));
+
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+
+    #[tokio::test]
+    async fn claim_release_runs_on_early_setup_error_and_guard_drop() {
+        let mock = spawn_rich_mock().await;
+        let rt_handle = tokio::runtime::Handle::current();
+
+        // 1. `ClaimReleaseGuard` releases claim automatically if dropped while armed.
+        let meta = Arc::new(
+            FuseClient::connect_with_handle(
+                &mock.endpoint,
+                String::new(),
+                Duration::from_secs(5),
+                1,
+                4,
+                rt_handle.clone(),
+            )
+            .unwrap(),
+        );
+        {
+            let _guard = ClaimReleaseGuard::new(rt_handle.clone(), Arc::clone(&meta), 1, 7777);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while mock.claim_release_calls.lock().unwrap().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(*mock.claim_release_calls.lock().unwrap(), vec![(1, 7777)]);
+
+        // 2. `run_v2_async_with_ready` acquires exclusive claim and MUST release it cleanly
+        //    even when a subsequent step (ExternalClientd connect on unreachable port) fails!
+        mock.claim_release_calls.lock().unwrap().clear();
+        let (_tx, rx) = watch::channel(false);
+        let mut cfg = FuseV2Config::default();
+        cfg.meta_grpc_endpoint = mock.endpoint.clone();
+        cfg.exclusive = true;
+        cfg.coherence_endpoint = Some("off".to_owned());
+        cfg.data_plane_mode = DataPlaneMode::ExternalClientd("127.0.0.1:1".parse().unwrap());
+        let res = run_v2_async_with_ready(cfg, rx, None).await;
+        assert!(res.is_err(), "unreachable external clientd must fail setup");
+        let calls = mock.claim_release_calls.lock().unwrap().clone();
+        assert_eq!(
+            calls.len(),
+            1,
+            "run_v2_async_with_ready must release acquired exclusive claim on early failure"
+        );
+        assert_eq!(calls[0].0, 1);
+        assert_ne!(calls[0].1, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_writer_suppresses_false_notify_inval_while_shared_coherent_invalidates() {
+        use std::os::fd::FromRawFd;
+
+        // Also verify `FuseV2Config::new` wires compact embedded RAM defaults (Goal 2).
+        let compact_cfg = FuseV2Config::new(
+            "http://127.0.0.1:7940",
+            "http://127.0.0.1:7941",
+            "tok",
+            "/mnt/dtfs",
+            "/tmp/dtfs-cache",
+        );
+        assert_eq!(compact_cfg.clientd_config.ram_write_bytes, 128 * 1024 * 1024);
+        assert_eq!(compact_cfg.clientd_config.ram_read_bytes, 256 * 1024 * 1024);
+        assert_eq!(
+            compact_cfg.clientd_config.pack_buf_pool_max_bytes,
+            32 * 1024 * 1024
+        );
+        assert_eq!(
+            compact_cfg.clientd_config.pack_blob_cache_max_bytes,
+            32 * 1024 * 1024
+        );
+        assert_eq!(compact_cfg.clientd_config.durable_lru_max_digests, 128_000);
+
+        let dev_null_w = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .expect("open /dev/null");
+        let sink_fd = Arc::new(unsafe {
+            std::os::fd::OwnedFd::from_raw_fd(libc::dup(dev_null_w.as_raw_fd()))
+        });
+
+        let fs = build_test_handler(FUSE_ROOT_ID);
+        *fs.notifier.write().unwrap() = Some(FuseNotifier::new(
+            Arc::clone(&sink_fd),
+            true,
+            Arc::clone(&fs.metrics),
+        ));
+
+        // 1. In `SingleWriter`, writeback mtime jitter / O_TRUNC / size drift in
+        //    `record_server_stat` MUST NOT emit `notify_inval_inode_async`!
+        fs.promote_single_writer();
+        let ino = 701u64;
+        fs.record_server_stat(sample_stat(ino, 4096, 10_000_000_000), false);
+        // Simulate writeback mtime skew (server mtime differs by 5ms) and O_TRUNC (size -> 0).
+        fs.record_server_stat(sample_stat(ino, 4096, 10_005_000_000), false);
+        fs.record_server_stat(sample_stat(ino, 0, 10_010_000_000), false);
+        // Simulate clean `try_setattr_sync` (must NOT allocate `InodeCold` / `barrier`!).
+        let clean_ino = 702u64;
+        fs.record_server_stat(sample_stat(clean_ino, 1024, 20_000_000_000), false);
+        let (_, _, mut wb_caps) = crate::v2::abi::negotiate_init(
+            &crate::v2::abi::FuseInitIn {
+                major: 7,
+                minor: 42,
+                max_readahead: 131_072,
+                flags: 0,
+                flags2: 0,
+                unused: [0; 11],
+            },
+            &FuseInitConfig::default(),
+        )
+        .unwrap();
+        wb_caps.writeback_cache = true;
+        *fs.caps.write().unwrap() = Some(wb_caps);
+        let attr_out = fs
+            .try_setattr_sync(
+                make_ctx(clean_ino),
+                FuseSetattrIn {
+                    valid: FATTR_MTIME,
+                    mtime: 20,
+                    mtimensec: 1_000_000,
+                    ..FuseSetattrIn::default()
+                },
+            )
+            .expect("clean inode mtime within coarse tolerance must succeed inline")
+            .unwrap();
+        assert_eq!(attr_out.attr.size, 1024);
+        assert!(
+            fs.meta_cache.try_get_inode_barrier(clean_ino).is_none(),
+            "try_setattr_sync on clean inode must NOT allocate a barrier"
+        );
+        assert!(
+            !fs.meta_cache.get_inode_any(clean_ino).unwrap().has_cold(),
+            "try_setattr_sync on clean inode must keep cold = None"
+        );
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            fs.metrics.notify_inval_total.load(Ordering::Acquire),
+            0,
+            "SingleWriter must emit ZERO self-inflicted notify_inval calls on stat refresh"
+        );
+
+        // 2. In `SharedCoherent`, a remote size/mtime change MUST STILL emit `notify_inval_inode_async`!
+        fs.coherence_mode
+            .store(CoherenceMode::SharedCoherent as u8, Ordering::Release);
+        fs.record_server_stat(sample_stat(ino, 8192, 11_000_000_000), false);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fs.metrics.notify_inval_total.load(Ordering::Acquire) < 1 && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            fs.metrics.notify_inval_total.load(Ordering::Acquire),
+            1,
+            "SharedCoherent MUST emit notify_inval_inode on remote size/mtime change"
+        );
+        fs.destroy().await;
+    }
+
+    fn parse_dirent_names(buf: &[u8], plus: bool) -> Vec<(u64, u64, u32, String)> {
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        while off < buf.len() {
+            let (dirent, hdr_sz) = if plus {
+                let (dp, _) =
+                    crate::v2::abi::read_struct::<FuseDirentPlus>(&buf[off..]).unwrap();
+                (dp.dirent, std::mem::size_of::<FuseDirentPlus>())
+            } else {
+                let (d, _) =
+                    crate::v2::abi::read_struct::<crate::v2::abi::FuseDirent>(&buf[off..]).unwrap();
+                (d, std::mem::size_of::<crate::v2::abi::FuseDirent>())
+            };
+            let nlen = dirent.namelen as usize;
+            let name = String::from_utf8(buf[off + hdr_sz..off + hdr_sz + nlen].to_vec()).unwrap();
+            out.push((dirent.ino, dirent.off, dirent.typ, name));
+            let rec = ((hdr_sz + nlen) + 7) & !7;
+            off += rec;
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn incremental_dir_snapshot_mkdir_empty_seed_and_inline_sync_readdirplus() {
+        let mock = spawn_rich_mock().await;
+        let fs = build_test_handler_with_endpoint(&mock.endpoint, true);
+        fs.record_server_stat_with_lookup(sample_dir_stat(1, 2, 1000), false, 1);
+
+        // 1. `mkdir` seeds empty `DirSnapshot` + `complete_dirs` -> `try_readdirplus_sync`
+        //    hits inline sync with 0 `ListCookie` RPCs!
+        let dir_ino = fs
+            .mkdir(
+                make_ctx(1),
+                FuseMkdirIn {
+                    mode: 0o755,
+                    umask: 0,
+                },
+                b"work".to_vec(),
+            )
+            .await
+            .unwrap()
+            .nodeid;
+        assert!(fs.meta_cache.get_dir_snapshot(dir_ino).is_some());
+        assert!(fs.meta_cache.is_dir_complete(dir_ino));
+
+        let dh = fs
+            .try_opendir_sync(make_ctx(dir_ino), FuseOpenIn::default())
+            .unwrap()
+            .unwrap()
+            .fh;
+        let rd_empty = fs
+            .try_readdirplus_sync(
+                make_ctx(dir_ino),
+                FuseReadIn {
+                    fh: dh,
+                    offset: 0,
+                    size: 8192,
+                    read_flags: 0,
+                    lock_owner: 0,
+                    flags: 0,
+                    padding: 0,
+                },
+            )
+            .expect("mkdir-seeded empty dir must hit try_readdirplus_sync inline")
+            .unwrap();
+        let names = parse_dirent_names(&rd_empty, true);
+        assert_eq!(
+            names.iter().map(|e| e.3.as_str()).collect::<Vec<_>>(),
+            vec![".", ".."]
+        );
+        // Second call at offset=2 hits EOF inline sync with 0 RPCs!
+        let rd_eof = fs
+            .try_readdirplus_sync(
+                make_ctx(dir_ino),
+                FuseReadIn {
+                    fh: dh,
+                    offset: 2,
+                    size: 8192,
+                    read_flags: 0,
+                    lock_owner: 0,
+                    flags: 0,
+                    padding: 0,
+                },
+            )
+            .expect("EOF follow-up must hit try_readdirplus_sync inline")
+            .unwrap();
+        assert!(rd_eof.is_empty());
+        assert!(
+            mock.list_cookie_calls.lock().unwrap().is_empty(),
+            "empty mkdir dir must serve readdirplus with 0 ListCookie RPCs"
+        );
+
+        // 2. Add symlinks, regular file, and subdir -> incremental `DirSnapshot` updates
+        //    in-place so `try_readdirplus_sync` STILL serves inline sync with 0 RPCs!
+        let sym1 = fs
+            .symlink(make_ctx(dir_ino), b"s1".to_vec(), b"/dst/1".to_vec())
+            .await
+            .unwrap()
+            .nodeid;
+        let f1 = fs
+            .create(
+                make_ctx(dir_ino),
+                FuseCreateIn {
+                    flags: (libc::O_CREAT | libc::O_RDWR) as u32,
+                    mode: libc::S_IFREG | 0o644,
+                    umask: 0,
+                    open_flags: 0,
+                },
+                b"f1.txt".to_vec(),
+            )
+            .await
+            .unwrap()
+            .entry
+            .nodeid;
+        let sub1 = fs
+            .mkdir(
+                make_ctx(dir_ino),
+                FuseMkdirIn {
+                    mode: 0o755,
+                    umask: 0,
+                },
+                b"sub".to_vec(),
+            )
+            .await
+            .unwrap()
+            .nodeid;
+
+        let rd_plus = fs
+            .try_readdirplus_sync(
+                make_ctx(dir_ino),
+                FuseReadIn {
+                    fh: dh,
+                    offset: 0,
+                    size: 16_384,
+                    read_flags: 0,
+                    lock_owner: 0,
+                    flags: 0,
+                    padding: 0,
+                },
+            )
+            .expect("incrementally updated dir must hit try_readdirplus_sync inline")
+            .unwrap();
+        let parsed = parse_dirent_names(&rd_plus, true);
+        assert_eq!(
+            parsed
+                .iter()
+                .map(|(ino, _, typ, name)| (*ino, *typ, name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (dir_ino, libc::DT_DIR as u32, "."),
+                (1, libc::DT_DIR as u32, ".."),
+                (sym1, libc::DT_LNK as u32, "s1"),
+                (f1, libc::DT_REG as u32, "f1.txt"),
+                (sub1, libc::DT_DIR as u32, "sub"),
+            ]
+        );
+        // Cookies must be strictly increasing.
+        assert!(parsed.windows(2).all(|w| w[0].1 < w[1].1));
+        assert!(
+            mock.list_cookie_calls.lock().unwrap().is_empty(),
+            "local symlink/create/mkdir + readdirplus must issue 0 ListCookie RPCs"
+        );
+
+        // 3. Remove `f1.txt` via `unlink` -> incremental removal preserves `DirSnapshot`
+        //    and ascending cookies, serving exact remaining entries inline sync with 0 RPCs!
+        fs.unlink(make_ctx(dir_ino), b"f1.txt".to_vec())
+            .await
+            .unwrap();
+        let rd_after_unlink = fs
+            .try_readdirplus_sync(
+                make_ctx(dir_ino),
+                FuseReadIn {
+                    fh: dh,
+                    offset: 0,
+                    size: 16_384,
+                    read_flags: 0,
+                    lock_owner: 0,
+                    flags: 0,
+                    padding: 0,
+                },
+            )
+            .expect("unlink must keep DirSnapshot warm for inline readdirplus")
+            .unwrap();
+        let parsed_after = parse_dirent_names(&rd_after_unlink, true);
+        assert_eq!(
+            parsed_after.iter().map(|e| e.3.as_str()).collect::<Vec<_>>(),
+            vec![".", "..", "s1", "sub"]
+        );
+        assert!(parsed_after.windows(2).all(|w| w[0].1 < w[1].1));
+        assert!(mock.list_cookie_calls.lock().unwrap().is_empty());
+
+        // 4. Invalidate `sym1`'s `InodeMeta`: `try_readdirplus_sync` MUST fall back (`None`)
+        //    WITHOUT leaking `lookup_count` on `sub1`, while `try_readdir_sync` STILL hits inline!
+        let sub1_nlookup_before = fs.meta_cache.get_inode_any(sub1).unwrap().lookup_count;
+        fs.meta_cache.invalidate_inode(sym1);
+        assert!(
+            fs.try_readdirplus_sync(
+                make_ctx(dir_ino),
+                FuseReadIn {
+                    fh: dh,
+                    offset: 0,
+                    size: 16_384,
+                    read_flags: 0,
+                    lock_owner: 0,
+                    flags: 0,
+                    padding: 0,
+                },
+            )
+            .is_none(),
+            "stale child meta must cause try_readdirplus_sync to fall back cleanly"
+        );
+        assert_eq!(
+            fs.meta_cache.get_inode_any(sub1).unwrap().lookup_count,
+            sub1_nlookup_before,
+            "fallback must NOT leak nlookup on sibling entries"
+        );
+        // `try_readdir_sync` (no attrs needed) still succeeds inline!
+        let rd_plain = fs
+            .try_readdir_sync(
+                make_ctx(dir_ino),
+                FuseReadIn {
+                    fh: dh,
+                    offset: 0,
+                    size: 16_384,
+                    read_flags: 0,
+                    lock_owner: 0,
+                    flags: 0,
+                    padding: 0,
+                },
+            )
+            .expect("try_readdir_sync must hit inline from DirSnapshot")
+            .unwrap();
+        assert_eq!(
+            parse_dirent_names(&rd_plain, false)
+                .iter()
+                .map(|e| e.3.as_str())
+                .collect::<Vec<_>>(),
+            vec![".", "..", "s1", "sub"]
+        );
+
+        // 5. Cold dir fallback via `do_readdir` -> fetches 1 `ListCookie`, populates atomically,
+        //    and subsequent `try_readdirplus_sync` hits inline with 0 extra RPCs!
+        fs.meta_cache.invalidate_dir(dir_ino);
+        let cold_bytes = fs
+            .readdirplus(
+                make_ctx(dir_ino),
+                FuseReadIn {
+                    fh: dh,
+                    offset: 0,
+                    size: 16_384,
+                    read_flags: 0,
+                    lock_owner: 0,
+                    flags: 0,
+                    padding: 0,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(mock.list_cookie_calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            parse_dirent_names(&cold_bytes, true)
+                .iter()
+                .map(|e| e.3.as_str())
+                .collect::<Vec<_>>(),
+            vec![".", "..", "s1", "sub"]
+        );
+        let warm_bytes = fs
+            .try_readdirplus_sync(
+                make_ctx(dir_ino),
+                FuseReadIn {
+                    fh: dh,
+                    offset: 0,
+                    size: 16_384,
+                    read_flags: 0,
+                    lock_owner: 0,
+                    flags: 0,
+                    padding: 0,
+                },
+            )
+            .expect("post-ListCookie dir must hit try_readdirplus_sync inline")
+            .unwrap();
+        assert_eq!(mock.list_cookie_calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            parse_dirent_names(&warm_bytes, true)
+                .iter()
+                .map(|e| e.3.as_str())
+                .collect::<Vec<_>>(),
+            vec![".", "..", "s1", "sub"]
+        );
+    }
+
+    #[tokio::test]
+    async fn read_serves_ram_hot_clean_bytes_before_splice_fd_and_respects_coherence() {
+        use dtfs_core::direct::{
+            DirectCheckDigestsReply, DirectCommitBatchReply, DirectCommitBatchRequest,
+            DirectObjectLoc, DirectReadExtent, DirectReadPlan, DirectReadPlanBatchReply,
+            DirectReadPlanBatchRequest, DirectStorageLayout, DirectUploadLeaseReply,
+            DirectWriteCommitResult, DIRECT_CHECK_DIGESTS_PATH, DIRECT_COMMIT_BATCH_PATH,
+            DIRECT_READ_PLAN_BATCH_PATH, DIRECT_UPLOAD_LEASE_PATH,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Default)]
+        struct DirectMockState {
+            read_plan_calls: usize,
+            files: HashMap<u64, (u64, u64, DirectObjectLoc)>,
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(DirectMockState::default()));
+        let srv_state = Arc::clone(&state);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let st_arc = Arc::clone(&srv_state);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let hdr_end = loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
+                    let path = hdr_str
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_owned();
+                    let content_len: usize = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < hdr_end + content_len {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = &buf[hdr_end..hdr_end + content_len];
+                    let resp_json = match path.as_str() {
+                        DIRECT_CHECK_DIGESTS_PATH => serde_json::to_string(
+                            &DirectCheckDigestsReply {
+                                durable: Vec::new(),
+                            },
+                        )
+                        .unwrap(),
+                        DIRECT_UPLOAD_LEASE_PATH => serde_json::to_string(
+                            &DirectUploadLeaseReply {
+                                lease_id: "lease-ram-fast".to_owned(),
+                                expires_at_ns: 9_000_000_000_000_000_000,
+                                pinned_keys: 1,
+                            },
+                        )
+                        .unwrap(),
+                        DIRECT_COMMIT_BATCH_PATH => {
+                            let req: DirectCommitBatchRequest =
+                                serde_json::from_slice(body).unwrap();
+                            let mut st = st_arc.lock().unwrap();
+                            let mut pack_locs = HashMap::new();
+                            for p in &req.packs {
+                                for m in &p.members {
+                                    pack_locs.insert(
+                                        m.id.clone(),
+                                        DirectObjectLoc::Packed {
+                                            digest: m.id.clone(),
+                                            pack: p.pack.clone(),
+                                            pack_offset: m.offset,
+                                            pack_len: m.len,
+                                        },
+                                    );
+                                }
+                            }
+                            let mut results = Vec::new();
+                            for w in &req.writes {
+                                let loc = pack_locs.get(&w.digest).cloned().unwrap_or_else(|| {
+                                    DirectObjectLoc::Chunk {
+                                        digest: w.digest.clone(),
+                                    }
+                                });
+                                st.files.insert(w.ino, (w.file_size, 2, loc));
+                                results.push(DirectWriteCommitResult {
+                                    ino: w.ino,
+                                    chunk_index: w.chunk_index,
+                                    errno: 0,
+                                    generation: 2,
+                                    file_size: w.file_size,
+                                    unlinked: false,
+                                });
+                            }
+                            serde_json::to_string(&DirectCommitBatchReply {
+                                packs_registered: req.packs.len(),
+                                durable_marked: results.len(),
+                                committed: results.len(),
+                                failed: 0,
+                                results,
+                            })
+                            .unwrap()
+                        }
+                        DIRECT_READ_PLAN_BATCH_PATH => {
+                            let req: DirectReadPlanBatchRequest =
+                                serde_json::from_slice(body).unwrap();
+                            let mut st = st_arc.lock().unwrap();
+                            st.read_plan_calls += 1;
+                            let plans = req
+                                .reads
+                                .into_iter()
+                                .map(|r| {
+                                    if let Some((fsize, gen, loc)) = st.files.get(&r.ino).cloned() {
+                                        let len =
+                                            r.size.min(fsize.saturating_sub(r.offset) as usize);
+                                        DirectReadPlan {
+                                            ino: r.ino,
+                                            errno: 0,
+                                            file_size: fsize,
+                                            generation: gen,
+                                            read_size: len,
+                                            extents: vec![DirectReadExtent {
+                                                chunk_index: 0,
+                                                inside_offset: r.offset as usize,
+                                                len,
+                                                extent_size: fsize as usize,
+                                                base: Some(loc),
+                                                overlay: None,
+                                                overlay_pages: Vec::new(),
+                                            }],
+                                        }
+                                    } else {
+                                        DirectReadPlan {
+                                            ino: r.ino,
+                                            errno: libc::ENOENT,
+                                            file_size: 0,
+                                            generation: 0,
+                                            read_size: 0,
+                                            extents: Vec::new(),
+                                        }
+                                    }
+                                })
+                                .collect();
+                            serde_json::to_string(&DirectReadPlanBatchReply { plans }).unwrap()
+                        }
+                        _ => "{}".to_owned(),
+                    };
+                    let wire = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_json.len(),
+                        resp_json
+                    );
+                    let _ = sock.write_all(wire.as_bytes()).await;
+                });
+            }
+        });
+
+        let workdir = std::env::temp_dir().join(format!(
+            "dtfs-fuse-v2-ram-read-fast-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let cache_dir = workdir.join("cache");
+        let bos_dir = workdir.join("bos");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&bos_dir).unwrap();
+
+        let http_url = format!("http://{http_addr}");
+        let mut cd_cfg = ClientdConfig::for_embedded_compact(
+            http_url.clone(),
+            "test-token".to_owned(),
+            cache_dir.to_string_lossy().to_string(),
+        );
+        cd_cfg.normalize_embedded().unwrap();
+        let cd_cfg = Arc::new(cd_cfg);
+        let cd_metrics = Arc::new(ClientdMetrics::default());
+        let cache = CacheManager::open(
+            &cache_dir,
+            8 * 1024 * 1024,
+            16 * 1024 * 1024,
+            Arc::clone(&cd_metrics),
+        )
+        .unwrap();
+        let meta_http = Arc::new(
+            MetaClient::new(
+                http_url,
+                "test-token".to_owned(),
+                30_000,
+                Arc::clone(&cd_metrics),
+            )
+            .unwrap(),
+        );
+        let layout = DirectStorageLayout {
+            layout_epoch: 1,
+            chunk_bytes: CHUNK,
+            max_pack_bytes: dtfs_core::direct::DIRECT_MAX_PACK_BYTES,
+            gc_grace_seconds: 900,
+            metadata_only: true,
+            targets: Vec::new(),
+            local_backend: Some(bos_dir.to_string_lossy().to_string()),
+        };
+        let bos = Arc::new(
+            BosPool::from_config_and_layout(&cd_cfg, &layout, Arc::clone(&cd_metrics)).unwrap(),
+        );
+        let eng = DataEngine::new(
+            Arc::clone(&cd_cfg),
+            meta_http,
+            bos,
+            cache,
+            Arc::clone(&cd_metrics),
+            layout.max_pack_bytes,
+        )
+        .unwrap();
+        let data_plane = Arc::new(DirectDataPlane::embedded(Arc::clone(&eng)));
+
+        let rt_handle = tokio::runtime::Handle::current();
+        let meta = Arc::new(
+            FuseClient::connect_with_handle(
+                "http://127.0.0.1:1",
+                String::new(),
+                Duration::from_secs(1),
+                1,
+                4,
+                rt_handle,
+            )
+            .unwrap(),
+        );
+        let dev_null = std::fs::File::open("/dev/null").unwrap();
+        let passthrough = Arc::new(PassthroughManager::new(dev_null.into(), false, 16));
+        let metrics = Arc::new(FuseV2Metrics::new());
+        let mut cfg = FuseV2Config::default();
+        cfg.initial_coherence_mode = CoherenceMode::SingleWriter;
+        cfg.metadata_ttl = Duration::from_secs(30);
+        let fs = DtfsFuseV2::new(
+            cfg,
+            meta,
+            data_plane,
+            passthrough,
+            metrics,
+            FUSE_ROOT_ID,
+            1,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        );
+        // Explicitly enable `splice_write` so a >= 32 KiB read WOULD take `SpliceFd` if
+        // the Tier-1 RAM fast path did not run first!
+        let (_, _, mut caps) = crate::v2::abi::negotiate_init(
+            &crate::v2::abi::FuseInitIn {
+                major: 7,
+                minor: 42,
+                max_readahead: 131_072,
+                flags: 0,
+                flags2: 0,
+                unused: [0; 11],
+            },
+            &FuseInitConfig::default(),
+        )
+        .unwrap();
+        caps.splice_write = true;
+        *fs.caps.write().unwrap() = Some(caps);
+
+        // Write 64 KiB (`>= SPLICE_MIN_READ_BYTES`) and flush -> populates Tier-1 RAM LRU,
+        // Tier-3 NVMe CAS, and `ReadPlanCache`.
+        let ino = 4242u64;
+        let payload: Vec<u8> = (0..65_536usize)
+            .map(|i| ((i.wrapping_mul(17).wrapping_add(3)) & 0xFF) as u8)
+            .collect();
+        fs.record_server_stat(sample_stat(ino, payload.len() as u64, 1000), false);
+        eng.mark_fresh_inode(ino);
+        eng.write_async(ino, 0, &payload, DirectMtimeMode::Set, 1000, 1)
+            .await
+            .unwrap();
+        eng.flush(ino, true).await.unwrap();
+        assert!(!eng.has_dirty_inode(ino));
+
+        let rp_before = state.lock().unwrap().read_plan_calls;
+        let bos_gets_before = cd_metrics.bos_get_requests_total.load(Ordering::Relaxed);
+
+        // 1. Clean SingleWriter 64 KiB read MUST serve `ReadReply::Bytes` directly from
+        //    Tier-1 RAM (`try_read_from_ram_sync_verified`) WITHOUT invoking `SpliceFd`,
+        //    `get_read_plan_batch`, or BOS!
+        let reply = fs
+            .read(
+                make_ctx(ino),
+                FuseReadIn {
+                    fh: 0,
+                    offset: 0,
+                    size: payload.len() as u32,
+                    read_flags: 0,
+                    lock_owner: 0,
+                    flags: 0,
+                    padding: 0,
+                },
+            )
+            .await
+            .unwrap();
+        match reply {
+            ReadReply::Bytes(got) => assert_eq!(got, payload),
+            ReadReply::SpliceFd { .. } => {
+                panic!("RAM-hot read must hit Tier-1 RAM fast path before SpliceFd!")
+            }
+            ReadReply::Shared(_) => panic!("unexpected Shared reply"),
+        }
+        assert_eq!(
+            state.lock().unwrap().read_plan_calls,
+            rp_before,
+            "RAM-hot clean read must issue 0 ReadPlan RPCs"
+        );
+        assert_eq!(
+            cd_metrics.bos_get_requests_total.load(Ordering::Relaxed),
+            bos_gets_before,
+            "RAM-hot clean read must issue 0 BOS GETs"
+        );
+
+        // 2. In `SharedCoherent` mode, `min_generation = Some(u64::MAX)` bypasses unverified
+        //    RAM fast path and verifies generation via `read-plan-batch` while keeping bytes exact!
+        fs.coherence_mode
+            .store(CoherenceMode::SharedCoherent as u8, Ordering::Release);
+        let shared_reply = fs
+            .read(
+                make_ctx(ino),
+                FuseReadIn {
+                    fh: 0,
+                    offset: 0,
+                    size: payload.len() as u32,
+                    read_flags: 0,
+                    lock_owner: 0,
+                    flags: 0,
+                    padding: 0,
+                },
+            )
+            .await
+            .unwrap();
+        match shared_reply {
+            ReadReply::Bytes(got) => assert_eq!(got, payload),
+            _ => panic!("expected ReadReply::Bytes in SharedCoherent"),
+        }
+        assert_eq!(
+            state.lock().unwrap().read_plan_calls,
+            rp_before + 1,
+            "SharedCoherent must still verify generation via ReadPlan RPC"
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+
+    #[tokio::test]
+    async fn wave6_claim_renewal_survives_server_restart_epoch_move_and_extended_outage() {
+        use std::collections::VecDeque;
+
+        let script: Arc<Mutex<VecDeque<std::result::Result<ClaimGrant, Error>>>> =
+            Arc::new(Mutex::new(VecDeque::from([
+                // 1. Normal same-epoch renewal -> healthy, 0 epoch moves.
+                Ok(ClaimGrant {
+                    epoch: 100,
+                    lease_seconds: 0,
+                    granted: true,
+                    granted_flags: 1,
+                }),
+                // 2. Brief server restart (EHOSTUNREACH) then re-grant at strictly newer epoch 200.
+                Err(Error::new(libc::EHOSTUNREACH, "server restarting")),
+                Ok(ClaimGrant {
+                    epoch: 200,
+                    lease_seconds: 0,
+                    granted: true,
+                    granted_flags: 1,
+                }),
+                // 3. Extended outage exceeding 35ms lease_dur -> fail-closed degraded, then self-heals at epoch 300!
+                Err(Error::new(libc::ECONNREFUSED, "server reloading checkpoint")),
+                Err(Error::new(libc::ECONNREFUSED, "server reloading checkpoint")),
+                Err(Error::new(libc::ECONNREFUSED, "server reloading checkpoint")),
+                Err(Error::new(libc::ECONNREFUSED, "server reloading checkpoint")),
+                Err(Error::new(libc::ECONNREFUSED, "server reloading checkpoint")),
+                Err(Error::new(libc::ECONNREFUSED, "server reloading checkpoint")),
+                Err(Error::new(libc::ECONNREFUSED, "server reloading checkpoint")),
+                Err(Error::new(libc::ECONNREFUSED, "server reloading checkpoint")),
+                Ok(ClaimGrant {
+                    epoch: 300,
+                    lease_seconds: 60,
+                    granted: true,
+                    granted_flags: 1,
+                }),
+            ])));
+        let claim_epoch = Arc::new(AtomicU64::new(100));
+        let claim_degraded = Arc::new(AtomicBool::new(false));
+        let metrics = Arc::new(FuseV2Metrics::new());
+        let renew_notify = Arc::new(Notify::new());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let epoch_moves: Arc<Mutex<Vec<(u64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed_degraded_during_outage = Arc::new(AtomicBool::new(false));
+
+        let script_cl = Arc::clone(&script);
+        let deg_obs = Arc::clone(&observed_degraded_during_outage);
+        let deg_chk = Arc::clone(&claim_degraded);
+        let ep_moves_cb = Arc::clone(&epoch_moves);
+        let task = tokio::spawn(run_claim_renewal_loop(
+            move || {
+                let s = Arc::clone(&script_cl);
+                let deg_obs = Arc::clone(&deg_obs);
+                let deg_chk = Arc::clone(&deg_chk);
+                async move {
+                    if deg_chk.load(Ordering::Acquire) {
+                        deg_obs.store(true, Ordering::Release);
+                    }
+                    s.lock().unwrap().pop_front().unwrap_or(Ok(ClaimGrant {
+                        epoch: 300,
+                        lease_seconds: 60,
+                        granted: true,
+                        granted_flags: 1,
+                    }))
+                }
+            },
+            Arc::clone(&claim_epoch),
+            Arc::clone(&claim_degraded),
+            Duration::from_millis(35),
+            Duration::from_millis(25),
+            Duration::from_millis(12),
+            Arc::clone(&renew_notify),
+            shutdown_rx,
+            Arc::clone(&metrics),
+            move |old_ep, new_ep| {
+                ep_moves_cb.lock().unwrap().push((old_ep, new_ep));
+            },
+        ));
+
+        // Phase 1+2: wake promptly via `renew_notify`; Phase 3: let natural retry backoff cross `lease_dur`.
+        renew_notify.notify_one();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while claim_epoch.load(Ordering::Acquire) < 300 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let _ = shutdown_tx.send(true);
+        task.await.unwrap();
+
+        assert_eq!(claim_epoch.load(Ordering::Acquire), 300);
+        assert!(
+            observed_degraded_during_outage.load(Ordering::Acquire),
+            "mount must fail-closed (degraded=true) once extended outage exceeds lease_dur"
+        );
+        assert!(
+            !claim_degraded.load(Ordering::Acquire),
+            "mount must self-heal after server returns and re-grants exclusive claim"
+        );
+        assert_eq!(metrics.claim_degraded.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.claim_epoch_moves.load(Ordering::Relaxed), 2);
+        assert_eq!(*epoch_moves.lock().unwrap(), vec![(100, 200), (200, 300)]);
+    }
+
+    #[tokio::test]
+    async fn wave6_claim_renewal_permanently_fences_on_ebusy_conflict() {
+        let claim_epoch = Arc::new(AtomicU64::new(50));
+        let claim_degraded = Arc::new(AtomicBool::new(false));
+        let metrics = Arc::new(FuseV2Metrics::new());
+        let renew_notify = Arc::new(Notify::new());
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_cl = Arc::clone(&calls);
+
+        let task = tokio::spawn(run_claim_renewal_loop(
+            move || {
+                let c = Arc::clone(&calls_cl);
+                async move {
+                    c.fetch_add(1, Ordering::Relaxed);
+                    Err(Error::new(
+                        libc::EBUSY,
+                        "claim denied: an intersecting root is already claimed",
+                    ))
+                }
+            },
+            Arc::clone(&claim_epoch),
+            Arc::clone(&claim_degraded),
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+            Duration::from_millis(10),
+            Arc::clone(&renew_notify),
+            shutdown_rx,
+            Arc::clone(&metrics),
+            |_, _| panic!("EBUSY conflict must never invoke on_epoch_move"),
+        ));
+
+        renew_notify.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("renewal loop must terminate immediately on EBUSY fence")
+            .unwrap();
+
+        assert!(claim_degraded.load(Ordering::Acquire));
+        assert_eq!(metrics.claim_degraded.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.claim_epoch_moves.load(Ordering::Relaxed), 0);
+        assert_eq!(claim_epoch.load(Ordering::Acquire), 50);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+}

@@ -13,10 +13,20 @@ use std::time::Duration;
 /// failure. Callers retry with [`Backoff`] and must not translate these into
 /// EIO.
 pub fn is_transient(error: &Error) -> bool {
-    matches!(
-        error.code,
-        libc::EAGAIN | libc::EBUSY | libc::ETIMEDOUT | libc::EHOSTUNREACH | libc::ECONNRESET
-    )
+    error.code == libc::EWOULDBLOCK
+        || matches!(
+            error.code,
+            libc::EAGAIN
+                | libc::EBUSY
+                | libc::EINTR
+                | libc::ETIMEDOUT
+                | libc::EHOSTUNREACH
+                | libc::ENETUNREACH
+                | libc::ECONNRESET
+                | libc::ECONNREFUSED
+                | libc::EPIPE
+                | libc::ENOTCONN
+        )
 }
 
 /// Errors that permanently invalidate a claim or mount session.
@@ -148,9 +158,16 @@ mod tests {
     fn transient_pressure_is_never_a_data_error() {
         for code in [
             libc::EAGAIN,
+            libc::EWOULDBLOCK,
             libc::EBUSY,
+            libc::EINTR,
             libc::ETIMEDOUT,
             libc::EHOSTUNREACH,
+            libc::ENETUNREACH,
+            libc::ECONNRESET,
+            libc::ECONNREFUSED,
+            libc::EPIPE,
+            libc::ENOTCONN,
         ] {
             assert!(is_transient(&Error::new(code, "pressure")), "errno {code}");
         }
@@ -160,6 +177,10 @@ mod tests {
             libc::ESTALE,
             libc::EPROTO,
             libc::EINVAL,
+            libc::ENOENT,
+            libc::EACCES,
+            libc::EPERM,
+            libc::EROFS,
         ] {
             assert!(!is_transient(&Error::new(code, "fatal")), "errno {code}");
         }

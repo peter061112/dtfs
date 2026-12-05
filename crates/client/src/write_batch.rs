@@ -218,6 +218,20 @@ impl Client {
                 idx = end;
                 continue;
             }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                out.extend((0..slice.len()).map(|_| Err(deadline_error())));
+                idx = end;
+                continue;
+            }
+            let _permit = match self.0.data_gate.acquire(remaining) {
+                Ok(permit) => permit,
+                Err(err) => {
+                    out.extend((0..slice.len()).map(|_| Err(err.clone())));
+                    idx = end;
+                    continue;
+                }
+            };
             match self.send_write_batch(&mut writes, deadline) {
                 Ok(batch_res) => out.extend(batch_res),
                 Err(err) => out.extend((0..slice.len()).map(|_| Err(err.clone()))),
@@ -484,7 +498,7 @@ impl Client {
                 "{}{path}",
                 self.0.config.endpoints[0].trim_end_matches('/')
             ))
-            .timeout(remaining)
+            .timeout(remaining.min(self.0.config.timeout))
             .header("content-type", content_type)
             .body(frame);
         if !self.0.config.token.is_empty() {
@@ -1003,5 +1017,95 @@ mod tests {
         assert!(listener
             .accept()
             .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock));
+    }
+
+    // P1-9: `write_many_at` must acquire `data_gate` like single writes.
+    #[test]
+    fn write_many_at_enforces_data_gate() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let client = Client::new(Config {
+            endpoints: vec![format!("http://{}", listener.local_addr().unwrap())],
+            timeout: Duration::from_secs(3),
+            token: "write-batch-test".into(),
+            max_inflight: 1,
+            raw_http_io: true,
+            raw_write_batch: true,
+            ..Config::default()
+        })
+        .unwrap();
+
+        // Hold the sole data_gate permit.
+        let permit = client.0.data_gate.acquire(Duration::from_secs(1)).unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut socket, _headers, body) = request(&listener, "/api/v1/write-batch");
+            assert_eq!(&body[..8], MAGIC);
+            let mut reply = MAGIC.to_vec();
+            for len in [4u32, 4u32] {
+                reply.extend_from_slice(&0u32.to_le_bytes());
+                reply.extend_from_slice(&len.to_le_bytes());
+            }
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                reply.len()
+            )
+            .unwrap();
+            socket.write_all(&reply).unwrap();
+        });
+
+        let writer = client.clone();
+        let worker = thread::spawn(move || {
+            writer.write_many_at(7, &[(1, 0, 0, b"aaaa"), (1, 4, 0, b"bbbb")])
+        });
+
+        // While the permit is held, `write_many_at` must block on `data_gate`.
+        thread::sleep(Duration::from_millis(80));
+        assert!(
+            !worker.is_finished(),
+            "write_many_at bypassed data_gate while permit was held"
+        );
+        drop(permit);
+
+        let results = worker.join().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].as_ref().copied().unwrap(), 4);
+        assert_eq!(results[1].as_ref().copied().unwrap(), 4);
+        server.join().unwrap();
+    }
+
+    // P1-9: `exchange_write_frame` must cap per-HTTP timeout to `config.timeout`,
+    // not stretch to the 120s `pressure_timeout()`.
+    #[test]
+    fn write_many_at_caps_request_timeout_to_config_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            // Blackhole the TCP stream longer than config.timeout (200ms).
+            thread::sleep(Duration::from_millis(700));
+            drop(stream);
+        });
+        let client = Client::new(Config {
+            endpoints: vec![format!("http://{addr}")],
+            timeout: Duration::from_millis(200),
+            raw_http_io: true,
+            raw_write_batch: true,
+            ..Config::default()
+        })
+        .unwrap();
+        let started = Instant::now();
+        let results = client.write_many_at(7, &[(1, 0, 0, b"aaaa"), (1, 4, 0, b"bbbb")]);
+        assert_eq!(results.len(), 2);
+        for res in results {
+            assert_eq!(res.unwrap_err().code, libc::ETIMEDOUT);
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(1200),
+            "write_many_at ignored config.timeout: {:?}",
+            started.elapsed()
+        );
+        server.join().unwrap();
     }
 }

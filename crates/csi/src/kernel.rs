@@ -64,6 +64,7 @@ pub fn parse_allowed_prefixes(raw: &str) -> Result<Vec<String>, Status> {
 #[derive(Clone)]
 pub struct KernelMount {
     pub(crate) server: SocketAddrV4,
+    pub(crate) data_server: Option<SocketAddrV4>,
     guard_binary: PathBuf,
     allowed_prefixes: Vec<String>,
     node_policy: KernelNodePolicy,
@@ -102,10 +103,27 @@ impl KernelMount {
         }
         Ok(Self {
             server,
+            data_server: None,
             guard_binary,
             allowed_prefixes: default_allowed_prefixes(),
             node_policy: KernelNodePolicy::default(),
         })
+    }
+    pub fn with_data_server(mut self, data_server: &str) -> Result<Self, Status> {
+        let addr = data_server.parse::<SocketAddrV4>().map_err(|_| {
+            Status::invalid_argument("DTFS_KERNEL_DATA_SERVER must be an explicit IPv4:port")
+        })?;
+        if addr.port() == 0
+            || addr.ip().is_unspecified()
+            || addr.ip().is_multicast()
+            || addr.ip().is_broadcast()
+        {
+            return Err(Status::invalid_argument(
+                "kernel data server must be unicast with a nonzero port",
+            ));
+        }
+        self.data_server = Some(addr);
+        Ok(self)
     }
     pub fn with_policy(
         mut self,
@@ -429,5 +447,22 @@ mod tests {
             assert!(KernelMount::new(addr, "/opt/dtfs/kernel/preflight.py".into()).is_err());
         }
         assert!(KernelMount::new("192.0.2.10:9841", "./preflight.py".into()).is_err());
+        let with_data = KernelMount::new("192.0.2.10:7942", "/opt/dtfs/kernel/guard.sh".into())
+            .unwrap()
+            .with_data_server("127.0.0.1:7945")
+            .unwrap();
+        assert_eq!(
+            with_data.data_server.map(|a| a.to_string()).as_deref(),
+            Some("127.0.0.1:7945")
+        );
+        for bad in ["0.0.0.0:7945", "127.0.0.1:0", "localhost:7945", "127.0.0.1"] {
+            assert!(
+                KernelMount::new("192.0.2.10:7942", "/opt/dtfs/kernel/guard.sh".into())
+                    .unwrap()
+                    .with_data_server(bad)
+                    .is_err(),
+                "accepted invalid data server {bad:?}"
+            );
+        }
     }
 }

@@ -389,10 +389,10 @@ int dts_snap_state_import(u64 seq, u64 root_ino, u64 created_ns, u64 inodes,
 		dts_snap_next_seq = seq + 1;
 	/* The inode reference taken above becomes the registry pin (the entry
 	 * keeps the whole subtree alive, exactly like dts_snap_create). */
-	mutex_unlock(&dts_snap_lock);
 	dts_snap_stats_account(entry, 1);
 	atomic64_inc(&dtfs_srv.stats.snapshots_live);
 	atomic64_inc(&dtfs_srv.stats.snapshot_creates);
+	mutex_unlock(&dts_snap_lock);
 	dts_export_note_snapshot();
 	return 0;
 }

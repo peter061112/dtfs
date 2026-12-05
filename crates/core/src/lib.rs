@@ -5,6 +5,7 @@ pub mod bw;
 mod checkpoint_codec;
 mod checkpoint_delta;
 pub mod dedup;
+pub mod direct;
 pub mod fencing;
 pub mod fs;
 pub mod gc;

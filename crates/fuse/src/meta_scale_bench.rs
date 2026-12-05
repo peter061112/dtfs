@@ -53,6 +53,7 @@ fn bench_stat(ino: u64, kind: u32) -> pb::Stat {
         mtime_ns: 2,
         ctime_ns: 3,
         generation: 1,
+        xattr_hint: 0,
     }
 }
 
@@ -413,6 +414,7 @@ impl pb::fuse_server::Fuse for Mock {
                                 message: "exists".into(),
                                 stat: None,
                                 fh: 0,
+                                created: false,
                             }
                         } else {
                             match state.create(create.parent, &create.name) {
@@ -424,6 +426,7 @@ impl pb::fuse_server::Fuse for Mock {
                                         message: String::new(),
                                         stat: Some(stat),
                                         fh,
+                                        created: !exists,
                                     }
                                 }
                                 Err(errno) => pb::MetadataOpResult {
@@ -431,6 +434,7 @@ impl pb::fuse_server::Fuse for Mock {
                                     message: "create failed".into(),
                                     stat: None,
                                     fh: 0,
+                                    created: false,
                                 },
                             }
                         }
@@ -442,12 +446,14 @@ impl pb::fuse_server::Fuse for Mock {
                                 message: String::new(),
                                 stat: None,
                                 fh: 0,
+                                created: false,
                             },
                             Err(errno) => pb::MetadataOpResult {
                                 errno,
                                 message: "no such entry".into(),
                                 stat: None,
                                 fh: 0,
+                                created: false,
                             },
                         }
                     }
@@ -458,6 +464,7 @@ impl pb::fuse_server::Fuse for Mock {
                             message: String::new(),
                             stat: None,
                             fh: 0,
+                            created: false,
                         }
                     }
                     // Not used by this benchmark; ENOSYS makes the client
@@ -467,6 +474,7 @@ impl pb::fuse_server::Fuse for Mock {
                         message: "bench: unsupported batch op".into(),
                         stat: None,
                         fh: 0,
+                        created: false,
                     },
                 });
             }
@@ -671,6 +679,27 @@ impl pb::fuse_server::Fuse for Mock {
         &self,
         _: Request<pb::StatusRequest>,
     ) -> std::result::Result<Response<pb::StatusReply>, Status> {
+        Err(Status::unimplemented("bench"))
+    }
+
+    async fn tmpfile(
+        &self,
+        _: Request<pb::TmpfileRequest>,
+    ) -> std::result::Result<Response<pb::CreateOpenReply>, Status> {
+        Err(Status::unimplemented("bench"))
+    }
+
+    async fn clone_file(
+        &self,
+        _: Request<pb::CloneFileRequest>,
+    ) -> std::result::Result<Response<pb::StatReply>, Status> {
+        Err(Status::unimplemented("bench"))
+    }
+
+    async fn list_cookie(
+        &self,
+        _: Request<pb::ListCookieRequest>,
+    ) -> std::result::Result<Response<pb::ListCookieReply>, Status> {
         Err(Status::unimplemented("bench"))
     }
 }
@@ -1843,6 +1872,7 @@ fn bench_file_stat(ino: u64) -> FileStat {
         ctime_ns: 3,
         blocks: None,
         rdev: 0,
+        xattr_hint: 0,
     }
 }
 

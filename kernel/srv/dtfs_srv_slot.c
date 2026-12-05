@@ -27,6 +27,7 @@
 #include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/net.h>
+#include <linux/overflow.h>
 #include <linux/slab.h>
 #include <linux/utsname.h>
 #include <linux/vmalloc.h>
@@ -210,7 +211,7 @@ static int dts_slot_park(u64 deadline_ms)
 	ret = dts_slot_inject_stall(DTS_INJ_PARK, deadline);
 	if (ret)
 		return ret;
-	dts_slot.handover = true;
+	WRITE_ONCE(dts_slot.handover, true);
 	ret = dts_server_park(deadline);
 	if (ret)
 		return ret;
@@ -244,6 +245,7 @@ static int dts_slot_build_env(u8 **out_buf, u32 *out_len)
 	struct dtfs_state_handover_env *h;
 	struct dtfs_slot_conn_env *ce;
 	u32 count = 0, bytes = 0, i, total;
+	u64 total64;
 	u64 listener_token = 0;
 	u8 *buf, *p;
 	int ret;
@@ -263,7 +265,14 @@ static int dts_slot_build_env(u8 **out_buf, u32 *out_len)
 				    &bytes);
 	if (ret)
 		goto out_free;
-	total = sizeof(*h) + count * sizeof(*ce) + bytes;
+	if (check_add_overflow((u64)sizeof(*h), (u64)count * sizeof(*ce),
+			       &total64) ||
+	    check_add_overflow(total64, (u64)bytes, &total64) ||
+	    total64 > U32_MAX) {
+		ret = -E2BIG;
+		goto out_free;
+	}
+	total = (u32)total64;
 	buf = kvzalloc(total, GFP_KERNEL);
 	if (!buf) {
 		ret = -ENOMEM;
@@ -275,7 +284,7 @@ static int dts_slot_build_env(u8 **out_buf, u32 *out_len)
 	h->conn_count = count;
 	h->bytes_len = bytes;
 	ce = (struct dtfs_slot_conn_env *)(h + 1);
-	p = (u8 *)ce + count * sizeof(*ce);
+	p = (u8 *)ce + (size_t)count * sizeof(*ce);
 	for (i = 0; i < count; i++) {
 		u32 phase;
 
@@ -301,7 +310,8 @@ static int dts_slot_build_env(u8 **out_buf, u32 *out_len)
 				      snaps[i].mid_frame ? snaps[i].payload_len : 0);
 		dts_slot_cursor_put32(ce[i].rx_cursor + 12,
 				      snaps[i].mid_frame ? snaps[i].payload_have : 0);
-		dts_slot_cursor_put32(ce[i].rx_cursor + 16, 0);
+		dts_slot_cursor_put32(ce[i].rx_cursor + 16,
+				      snaps[i].caps_granted);
 		dts_slot_cursor_put32(ce[i].rx_cursor + 20, 0);
 		if (snaps[i].mid_frame && snaps[i].head_have) {
 			memcpy(p, snaps[i].head, snaps[i].head_have);
@@ -452,14 +462,17 @@ static int dts_slot_import_state(u64 blob)
 	bytes = (const u8 *)(ce + h->conn_count);
 	left = h->bytes_len;
 	for (i = 0; i < h->conn_count; i++) {
-		u32 need = dts_slot_cursor_le32(ce[i].rx_cursor + 4) +
-			   dts_slot_cursor_le32(ce[i].rx_cursor + 12);
+		u32 head_have = dts_slot_cursor_le32(ce[i].rx_cursor + 4);
+		u32 payload_have = dts_slot_cursor_le32(ce[i].rx_cursor + 12);
+		u64 need;
 
-		if (!ce[i].sock_token || need > left) {
+		if (!ce[i].sock_token ||
+		    check_add_overflow((u64)head_have, (u64)payload_have, &need) ||
+		    need > left) {
 			ret = -EPROTO;
 			goto out_free;
 		}
-		left -= need;
+		left -= (u32)need;
 	}
 	if (left) {
 		ret = -EPROTO;
@@ -510,6 +523,7 @@ static int dts_slot_adopt_env(struct dtfs_slot_env *env)
 		u32 head_have = dts_slot_cursor_le32(ce->rx_cursor + 4);
 		u32 payload_len = dts_slot_cursor_le32(ce->rx_cursor + 8);
 		u32 payload_have = dts_slot_cursor_le32(ce->rx_cursor + 12);
+		u32 caps_granted = dts_slot_cursor_le32(ce->rx_cursor + 16);
 		bool mid_frame = phase != DTFS_ABI_RX_PHASE_IDLE;
 		struct dts_conn *conn;
 
@@ -521,14 +535,15 @@ static int dts_slot_adopt_env(struct dtfs_slot_env *env)
 		}
 		conn = dts_conn_adopt(sock, ce->mount_id, ce->uid,
 				      !!(ce->flags & DTFS_ABI_CONN_F_AUTHED),
-				      mid_frame, head_have, payload_len,
-				      payload_have, p, p + head_have);
+				      caps_granted, mid_frame, head_have,
+				      payload_len, payload_have, p,
+				      p + head_have);
 		if (IS_ERR(conn)) {
 			dts_slot.core->handle_put(ce->sock_token);
 			ret = PTR_ERR(conn);
 			break;
 		}
-		p += head_have + payload_have;
+		p += (size_t)head_have + (size_t)payload_have;
 	}
 	if (ret) {
 		/* Discard everything adopted so far; the sockets stay with
@@ -642,9 +657,9 @@ static int dts_slot_resume(void)
 {
 	int ret;
 
-	dts_slot.handover = false;
 	dts_slot_drop_pending();
 	dts_server_resume();
+	WRITE_ONCE(dts_slot.handover, false);
 	/* The aborted handover gives the export device back to this slot. */
 	ret = dts_control_dev_register();
 	dts_slot.state = DTFS_SLOT_STATE_ACTIVE;
@@ -654,12 +669,19 @@ static int dts_slot_resume(void)
 static int dts_slot_retire(u32 reason)
 {
 	pr_info("dtfs_srv(%s): retire reason=%u\n", KBUILD_MODNAME, reason);
-	dts_slot.handover = false;
 	dts_slot_drop_pending();
 	dts_control_dev_unregister();
-	/* Detach-only: the successor owns every socket that was handed over;
-	 * release() frees local structures without closing them. */
-	dts_server_detach_all();
+	if (reason == DTFS_ARB_RETIRE_SHUTDOWN) {
+		/* Shutdown tears down the whole slot: close the listener and
+		 * every client socket owned by this slot so none leak. */
+		dts_server_stop();
+	} else {
+		/* Handover retire is detach-only: the successor owns every
+		 * socket that was handed over; release() frees local
+		 * structures without closing them. */
+		dts_server_detach_all();
+	}
+	WRITE_ONCE(dts_slot.handover, false);
 	dts_slot_state_teardown();
 	dts_slot.epoch_blk = NULL;
 	dts_slot.ring = NULL;

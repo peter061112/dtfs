@@ -807,10 +807,11 @@ static int dts_export_release(struct inode *inode, struct file *file)
 }
 
 /* Read one KEP record (CHECKPOINT) or one staged chunk's bytes (CONTENT)
- * into the caller's buffer after the 16-byte export frame header. */
-static ssize_t dts_export_read_record(struct dts_export_file *state,
-				      char __user *ubuf, size_t count,
-				      bool content)
+ * into the caller's buffer after the 16-byte export frame header.
+ * Caller holds state->lock. */
+static ssize_t dts_export_read_record_locked(struct dts_export_file *state,
+					     char __user *ubuf, size_t count,
+					     bool content)
 {
 	struct dtfs_srv_export_rec rec;
 	size_t alloc_len;
@@ -822,14 +823,11 @@ static ssize_t dts_export_read_record(struct dts_export_file *state,
 	if (count < sizeof(rec) + 1)
 		return -EMSGSIZE;
 	alloc_len = min_t(size_t, count, SZ_16M);
-	mutex_lock(&state->lock);
 	if (alloc_len > state->buf_cap) {
 		u8 *nbuf = kvmalloc(alloc_len, GFP_KERNEL);
 
-		if (!nbuf) {
-			mutex_unlock(&state->lock);
+		if (!nbuf)
 			return -ENOMEM;
-		}
 		kvfree(state->buf);
 		state->buf = nbuf;
 		state->buf_cap = alloc_len;
@@ -843,18 +841,14 @@ static ssize_t dts_export_read_record(struct dts_export_file *state,
 	else
 		ret = dts_export_next(state->reader, buf + sizeof(rec),
 				      (u32)(alloc_len - sizeof(rec)), &got);
-	if (ret <= 0) {
-		mutex_unlock(&state->lock);
+	if (ret <= 0)
 		return ret ? ret : -EAGAIN;	/* idle right now */
-	}
 	rec.len = got;
 	rec.class = state->export_class;
 	rec.seq = state->seq++;
 	memcpy(buf, &rec, sizeof(rec));
 	total = sizeof(rec) + got;
-	ret = copy_to_user(ubuf, buf, total) ? -EFAULT : (int)total;
-	mutex_unlock(&state->lock);
-	return ret;
+	return copy_to_user(ubuf, buf, total) ? -EFAULT : (ssize_t)total;
 }
 
 static ssize_t dts_export_read(struct file *file, char __user *ubuf,
@@ -866,25 +860,35 @@ static ssize_t dts_export_read(struct file *file, char __user *ubuf,
 	size_t payload_len;
 	size_t total;
 	u32 i;
-	int ret = 0;
+	ssize_t ret = 0;
 
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
 
+	mutex_lock(&state->lock);
 	switch (state->export_class) {
 	case DTFS_SRV_EXPORT_STATS:
 		payload_len = sizeof(msg->items);
 		break;
 	case DTFS_SRV_EXPORT_EVENTS:
+		mutex_unlock(&state->lock);
 		return -EAGAIN;		/* 骨架：当前没有排队中的事件 */
 	case DTFS_SRV_EXPORT_CHECKPOINT:
 		if (!state->reader || !state->checkpoint_started)
-			return -EOPNOTSUPP;
-		return dts_export_read_record(state, ubuf, count, false);
+			ret = -EOPNOTSUPP;
+		else
+			ret = dts_export_read_record_locked(state, ubuf, count,
+							    false);
+		mutex_unlock(&state->lock);
+		return ret;
 	case DTFS_SRV_EXPORT_CONTENT:
 		if (!state->reader)
-			return -EOPNOTSUPP;
-		return dts_export_read_record(state, ubuf, count, true);
+			ret = -EOPNOTSUPP;
+		else
+			ret = dts_export_read_record_locked(state, ubuf, count,
+							    true);
+		mutex_unlock(&state->lock);
+		return ret;
 	case DTFS_SRV_EXPORT_STATE: {
 		/* Read-only exporter view (A13): same 16-byte frame header,
 		 * one fixed payload.  No checkpoint claim required. */
@@ -892,8 +896,10 @@ static ssize_t dts_export_read(struct file *file, char __user *ubuf,
 		struct dtfs_srv_export_state_view view;
 
 		total = sizeof(rec) + sizeof(view);
-		if (count < total)
+		if (count < total) {
+			mutex_unlock(&state->lock);
 			return -EMSGSIZE;
+		}
 		memset(&view, 0, sizeof(view));
 		dts_export_state_view(&view);
 		memset(&rec, 0, sizeof(rec));
@@ -901,22 +907,31 @@ static ssize_t dts_export_read(struct file *file, char __user *ubuf,
 		rec.class = state->export_class;
 		rec.seq = state->seq++;
 		if (copy_to_user(ubuf, &rec, sizeof(rec)) ||
-		    copy_to_user(ubuf + sizeof(rec), &view, sizeof(view)))
+		    copy_to_user(ubuf + sizeof(rec), &view, sizeof(view))) {
+			mutex_unlock(&state->lock);
 			return -EFAULT;
+		}
+		mutex_unlock(&state->lock);
 		return total;
 	}
 	default:
+		mutex_unlock(&state->lock);
 		return -EINVAL;		/* 未选择导出类别 */
 	}
 
-	if (count < sizeof(msg->rec))
+	if (count < sizeof(msg->rec)) {
+		mutex_unlock(&state->lock);
 		return -EINVAL;
-	if (count - sizeof(msg->rec) < payload_len)
+	}
+	if (count - sizeof(msg->rec) < payload_len) {
+		mutex_unlock(&state->lock);
 		return -EMSGSIZE;
+	}
 
 	msg = kmalloc(sizeof(*msg), GFP_KERNEL);
 	snap = kmalloc(sizeof(*snap), GFP_KERNEL);
 	if (!msg || !snap) {
+		mutex_unlock(&state->lock);
 		kfree(msg);
 		kfree(snap);
 		return -ENOMEM;
@@ -933,6 +948,7 @@ static ssize_t dts_export_read(struct file *file, char __user *ubuf,
 	msg->rec.seq = state->seq++;
 	if (copy_to_user(ubuf, msg, total))
 		ret = -EFAULT;
+	mutex_unlock(&state->lock);
 	kfree(msg);
 	kfree(snap);
 	return ret ? ret : total;
@@ -954,11 +970,15 @@ static long dts_export_ioctl(struct file *file, unsigned int cmd,
 			return -EFAULT;
 		if (export_class >= (u32)__DTFS_SRV_EXPORT_MAX)
 			return -EINVAL;
+		mutex_lock(&state->lock);
 		state->export_class = export_class;
 		state->seq = 0;
+		mutex_unlock(&state->lock);
 		return 0;
 	case DTFS_SRV_IOC_GET_EXPORT_CLASS:
+		mutex_lock(&state->lock);
 		export_class = state->export_class;
+		mutex_unlock(&state->lock);
 		if (copy_to_user((u32 __user *)arg, &export_class,
 				 sizeof(export_class)))
 			return -EFAULT;
@@ -971,43 +991,57 @@ static long dts_export_ioctl(struct file *file, unsigned int cmd,
 			return -EFAULT;
 		if (req.reserved)
 			return -EINVAL;
-		if (!state->reader)
+		mutex_lock(&state->lock);
+		if (!state->reader) {
+			mutex_unlock(&state->lock);
 			return -EOPNOTSUPP;
+		}
 		ret = dts_export_checkpoint(state->reader, req.generation,
 					    req.flags);
-		if (ret)
-			return ret;
-		state->export_class = DTFS_SRV_EXPORT_CHECKPOINT;
-		state->checkpoint_started = true;
-		state->seq = 0;
-		return 0;
+		if (!ret) {
+			state->export_class = DTFS_SRV_EXPORT_CHECKPOINT;
+			state->checkpoint_started = true;
+			state->seq = 0;
+		}
+		mutex_unlock(&state->lock);
+		return ret;
 	}
 	case DTFS_SRV_IOC_EXPORT_ACK: {
 		struct dtfs_srv_export_ack ack;
+		int ret;
 
-		if (!state->reader)
-			return -EOPNOTSUPP;
 		if (copy_from_user(&ack, (void __user *)arg, sizeof(ack)))
 			return -EFAULT;
-		return dts_export_ack(state->reader, ack.seq);
+		mutex_lock(&state->lock);
+		if (!state->reader) {
+			mutex_unlock(&state->lock);
+			return -EOPNOTSUPP;
+		}
+		ret = dts_export_ack(state->reader, ack.seq);
+		mutex_unlock(&state->lock);
+		return ret;
 	}
 	case DTFS_SRV_IOC_CHUNK_READ: {
 		struct dtfs_srv_chunk_req req;
 		int ret;
 
-		if (!state->reader)
-			return -EOPNOTSUPP;
 		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 			return -EFAULT;
 		if (req.flags)
 			return -EINVAL;
+		mutex_lock(&state->lock);
+		if (!state->reader) {
+			mutex_unlock(&state->lock);
+			return -EOPNOTSUPP;
+		}
 		ret = dts_export_chunk_read(state->reader, req.cid, req.digest,
 					    req.offset, req.len);
-		if (ret)
-			return ret;
-		state->export_class = DTFS_SRV_EXPORT_CONTENT;
-		state->seq = 0;
-		return 0;
+		if (!ret) {
+			state->export_class = DTFS_SRV_EXPORT_CONTENT;
+			state->seq = 0;
+		}
+		mutex_unlock(&state->lock);
+		return ret;
 	}
 	case DTFS_SRV_IOC_CHUNK_ACK: {
 		struct dtfs_srv_chunk_ack ack;

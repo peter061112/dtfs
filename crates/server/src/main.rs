@@ -1,5 +1,8 @@
 mod admission;
 mod claim;
+mod coherence;
+mod direct_api;
+mod direct_s3_api;
 mod dtf1_batch;
 mod dtf1_meta;
 mod flush;
@@ -74,6 +77,10 @@ struct Config {
     /// Empty/absent means the listener is disabled.
     #[serde(default)]
     fuse_listen: Option<String>,
+    /// Dedicated async Tokio + hyper HTTP/1.1 & HTTP/2 listener for
+    /// `/api/v1/coherence/*`, `/api/v1/direct/s3/*`, and `/api/v1/direct/*`.
+    #[serde(default)]
+    coherence_listen: Option<String>,
     #[serde(default = "workers")]
     native_workers: usize,
     cache_dir: PathBuf,
@@ -167,6 +174,16 @@ struct Config {
     /// Maximum concurrent connections allowed per transport listener.
     #[serde(default = "default_max_connections")]
     max_connections: usize,
+    /// Enable v0.2 Client-Direct BOS Bypass pure-metadata HTTP API
+    /// (`/api/v1/direct/*`) and enforce the 900 s minimum data-GC grace floor.
+    #[serde(default)]
+    direct_bos: bool,
+    /// Pure-metadata authority mode: implies `direct_bos = true`, caps
+    /// `hot_bytes` to <= 32 MiB and `inflight_bytes` to <= 256 MiB, and rejects
+    /// legacy data-carrying DTF1 opcodes (`READ`, `WRITE`, `READ_BATCH`, `WRITE_BATCH`)
+    /// with `EOPNOTSUPP`.
+    #[serde(default)]
+    metadata_only: bool,
 }
 pub(crate) const DEFAULT_MAX_CONNECTIONS: usize = 4096;
 pub(crate) const MAX_CONNECTIONS_CAP: usize = 16384;
@@ -310,8 +327,15 @@ impl MemoryLedger {
             .as_deref()
             .is_some_and(|addr| !addr.is_empty())
         {
-            // 4 async workers + 256-thread blocking ceiling + supervisor.
-            runtime += (4 + 256 + 1) * RUNTIME_STACK_BYTES;
+            // Scaled 4..=16 async workers + 256-thread blocking ceiling + supervisor.
+            runtime += (fuse_grpc::runtime_worker_threads() as u64 + 256 + 1) * RUNTIME_STACK_BYTES;
+        }
+        if cfg
+            .coherence_listen
+            .as_deref()
+            .is_some_and(|addr| !addr.is_empty())
+        {
+            runtime += coherence::COHERENCE_RUNTIME_THREADS * RUNTIME_STACK_BYTES;
         }
         runtime += S3_STAGING_BYTES + CHECKPOINT_SCRATCH_BYTES;
         let hot_table = if cfg.hot.enabled {
@@ -473,7 +497,7 @@ fn native_reply_bound(op: u16, size: u64) -> u64 {
         39 => size.min(max).saturating_mul(2), // READDIR_COOKIE: entries + wire copy
         5 | 6 | 11 | 15 | 16 | 26 => 64,      // stat64 replies
         7 => 8,                               // OPEN: fh
-        8 | 12 | 13 | 14 | 18 | 21 | 23 | 24 | 27 | 28 => 0,
+        8 | 12 | 13 | 14 | 18 | 21 | 23 | 24 | 27 | 28 | 38 => 0,
         9 => size.min(max),                                             // READ
         10 => 8,                                                        // WRITE: written u64
         17 | 20 | 22 => max, // READLINK / GETXATTR / LISTXATTR (protocol cap)
@@ -898,13 +922,14 @@ impl Drop for FsyncPermit<'_> {
 /// take shared read guards and run in parallel across all four listeners,
 /// while every mutation still takes the exclusive write guard, preserving the
 /// single-authority correctness model. Lock order stays `fs -> claims`.
-pub(crate) struct FsCell(std::sync::RwLock<Fs>);
+#[derive(Clone)]
+pub(crate) struct FsCell(Arc<std::sync::RwLock<Fs>>);
 pub(crate) type FsWriteGuard<'a> = std::sync::RwLockWriteGuard<'a, Fs>;
 pub(crate) type FsReadGuard<'a> = std::sync::RwLockReadGuard<'a, Fs>;
 
 impl FsCell {
     pub(crate) fn new(fs: Fs) -> Self {
-        Self(std::sync::RwLock::new(fs))
+        Self(Arc::new(std::sync::RwLock::new(fs)))
     }
 
     pub(crate) fn lock(&self) -> Result<FsWriteGuard<'_>> {
@@ -919,14 +944,10 @@ impl FsCell {
             .map_err(|_| Error::new(libc::EIO, "metadata lock poisoned"))
     }
 
-    // Retained for lock-split tests and diagnostic tooling; production paths
-    // use blocking acquisition so handoff is event-driven.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn try_lock(&self) -> std::sync::TryLockResult<FsWriteGuard<'_>> {
         self.0.try_write()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn try_read(&self) -> std::sync::TryLockResult<FsReadGuard<'_>> {
         self.0.try_read()
     }
@@ -1117,6 +1138,9 @@ impl Default for MetaConn {
     }
 }
 struct State {
+    direct: direct_api::DirectApi,
+    coherence: Arc<coherence::CoherenceHub>,
+    sync_recall_gate: Arc<coherence::SyncRecallGate>,
     peer: peer::Peer,
     peer_write: Option<Arc<peer_write::Writes>>,
     raw_extent_uploads: Option<raw_extent_upload::RawExtentUploads>,
@@ -1446,10 +1470,12 @@ fn parse(
         .transpose()
         .map_err(|_| Error::new(libc::EINVAL, "content-length"))?
         .unwrap_or(0);
+    let metadata_only_rejected =
+        state.direct.metadata_only && is_metadata_only_rejected_http_route(&method, &path);
     let peer_stage = method == "POST" && path == peer_write::STAGE && state.peer_write.is_some();
     let page_stage = method == "POST" && path == peer_write::PAGE_STAGE;
     let page_commit = method == "POST" && path == peer_write::PAGE_COMMIT;
-    if page_stage || page_commit {
+    if !metadata_only_rejected && (page_stage || page_commit) {
         let writes = state
             .peer_write
             .as_ref()
@@ -1474,7 +1500,9 @@ fn parse(
         }
     }
     let peer_batch = method == "POST" && path == peer::BATCH_PATH;
-    let peer_control_limit = if peer_batch || peer_plan_batch {
+    let peer_control_limit = if metadata_only_rejected {
+        None
+    } else if peer_batch || peer_plan_batch {
         Some(peer::BATCH_CONTROL_BYTES)
     } else if (method == "POST" && path == peer::PATH)
         || (state.peer.roles.data_only && !peer_stage && !page_stage)
@@ -1486,14 +1514,14 @@ fn parse(
     if peer_control_limit.is_some_and(|limit| size > limit) {
         return Err(Error::new(libc::EFBIG, "peer control body exceeds bound"));
     }
-    if peer_stage && size != dtfs_core::model::CHUNK {
+    if !metadata_only_rejected && peer_stage && size != dtfs_core::model::CHUNK {
         return Err(Error::new(libc::EINVAL, "peer-stage must be exactly 1MiB"));
     }
-    let read_batch = method == "POST" && path == read_batch::PATH;
+    let read_batch = !metadata_only_rejected && method == "POST" && path == read_batch::PATH;
     if read_batch && size > read_batch::MAX_BODY_BYTES {
         return Err(Error::new(libc::EFBIG, "read batch body exceeds bound"));
     }
-    let write_batch = is_write_batch(&method, &path, &headers);
+    let write_batch = !metadata_only_rejected && is_write_batch(&method, &path, &headers);
     if write_batch {
         // Authenticate before a slow body can consume the dedicated write lane.
         state.peer.roles.route(&method, &path)?;
@@ -1508,10 +1536,77 @@ fn parse(
             return Err(Error::new(libc::EFBIG, "write batch body exceeds bound"));
         }
     }
-    if !write_batch && !page_stage && !page_commit && size > state.max_body {
+    let route_path = path.split('?').next().unwrap_or(path.as_str());
+    let direct_large_body = method == "POST"
+        && matches!(
+            route_path,
+            dtfs_core::direct::DIRECT_COMMIT_BATCH_PATH
+                | dtfs_core::direct::DIRECT_S3_PUBLISH_OBJECT_PATH
+                | dtfs_core::direct::DIRECT_S3_STAGE_APPEND_PATH
+        );
+    let direct_api_route = matches!(
+        (method.as_str(), route_path),
+        ("GET", dtfs_core::direct::DIRECT_LAYOUT_PATH)
+            | (
+                "POST",
+                dtfs_core::direct::DIRECT_CHECK_DIGESTS_PATH
+                    | dtfs_core::direct::DIRECT_UPLOAD_LEASE_PATH
+                    | dtfs_core::direct::DIRECT_COMMIT_BATCH_PATH
+                    | dtfs_core::direct::DIRECT_READ_PLAN_BATCH_PATH
+            )
+    ) || (method == "POST" && direct_s3_api::is_direct_s3_path(route_path));
+    let coherence_route = matches!(
+        (method.as_str(), route_path),
+        (
+            "POST",
+            dtfs_core::direct::COHERENCE_LEASE_PATH
+                | dtfs_core::direct::COHERENCE_HEARTBEAT_PATH
+                | dtfs_core::direct::COHERENCE_ACK_PATH
+        ) | (
+            "GET",
+            dtfs_core::direct::COHERENCE_EVENTS_PATH | dtfs_core::direct::COHERENCE_STATUS_PATH
+        )
+    );
+    if metadata_only_rejected {
+        if size > write_batch::MAX_BODY_BYTES.max(state.max_body) {
+            return Err(Error::new(libc::EFBIG, "request body bound"));
+        }
+    } else if direct_large_body {
+        if size > direct_api::DIRECT_COMMIT_MAX_BODY {
+            return Err(Error::new(
+                libc::EFBIG,
+                "direct commit batch body exceeds 8MiB bound",
+            ));
+        }
+    } else if direct_api_route {
+        let limit = if method == "GET" {
+            4096
+        } else {
+            direct_api::DIRECT_CONTROL_MAX_BODY
+        };
+        if size > limit {
+            return Err(Error::new(
+                libc::EFBIG,
+                "direct API control body exceeds bound",
+            ));
+        }
+    } else if coherence_route {
+        let limit = if method == "GET" {
+            4096
+        } else {
+            coherence::COHERENCE_CONTROL_MAX_BODY
+        };
+        if size > limit {
+            return Err(Error::new(
+                libc::EFBIG,
+                "coherence control body exceeds bound",
+            ));
+        }
+    } else if !write_batch && !page_stage && !page_commit && size > state.max_body {
         return Err(Error::new(libc::EFBIG, "request body bound"));
     }
-    let raw_io = (method == "POST"
+    let raw_io = (!metadata_only_rejected
+        && method == "POST"
         && path == raw_io::PATH
         && headers
             .get("authorization")
@@ -1522,7 +1617,9 @@ fn parse(
         write_batch || raw_io.is_some_and(|io| io.operation == raw_io::Operation::Write);
     // Invalid raw framing takes the regular budget and is reported after auth.
     // A valid binary request has no JSON, base64 or simultaneous reply-body copy.
-    let reserved = if peer_plan_batch {
+    let reserved = if metadata_only_rejected {
+        (size as u64).saturating_add(65536)
+    } else if peer_plan_batch {
         peer::PLAN_BATCH_RESERVATION_BYTES
     } else if peer_batch || (method == "POST" && path == peer::PATH) {
         peer::DATA_CONTROL_RESERVATION_BYTES
@@ -1670,6 +1767,7 @@ fn send_response(
         200 => "OK",
         401 => "Unauthorized",
         404 => "Not Found",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "Error",
     };
@@ -1698,6 +1796,27 @@ fn can_keep_alive(request: &Request, buffer_drained: bool) -> bool {
                 | peer_write::FLUSH
                 | peer_write::PAGE_STAGE
                 | peer_write::PAGE_COMMIT
+                | dtfs_core::direct::DIRECT_CHECK_DIGESTS_PATH
+                | dtfs_core::direct::DIRECT_UPLOAD_LEASE_PATH
+                | dtfs_core::direct::DIRECT_COMMIT_BATCH_PATH
+                | dtfs_core::direct::DIRECT_READ_PLAN_BATCH_PATH
+                | dtfs_core::direct::COHERENCE_LEASE_PATH
+                | dtfs_core::direct::COHERENCE_HEARTBEAT_PATH
+                | dtfs_core::direct::COHERENCE_ACK_PATH
+                | dtfs_core::direct::DIRECT_S3_LIST_BUCKETS_PATH
+                | dtfs_core::direct::DIRECT_S3_CREATE_BUCKET_PATH
+                | dtfs_core::direct::DIRECT_S3_DELETE_BUCKET_PATH
+                | dtfs_core::direct::DIRECT_S3_STAT_PATH
+                | dtfs_core::direct::DIRECT_S3_LIST_OBJECTS_PATH
+                | dtfs_core::direct::DIRECT_S3_MAKE_DIR_PATH
+                | dtfs_core::direct::DIRECT_S3_PUBLISH_OBJECT_PATH
+                | dtfs_core::direct::DIRECT_S3_STAGE_BEGIN_PATH
+                | dtfs_core::direct::DIRECT_S3_STAGE_APPEND_PATH
+                | dtfs_core::direct::DIRECT_S3_STAGE_PUBLISH_PATH
+                | dtfs_core::direct::DIRECT_S3_STAGE_ABORT_PATH
+                | dtfs_core::direct::DIRECT_S3_COPY_OBJECT_PATH
+                | dtfs_core::direct::DIRECT_S3_DELETE_OBJECT_PATH
+                | dtfs_core::direct::DIRECT_S3_DELETE_OBJECTS_PATH
         )
         && request.headers.contains_key("content-length")
         && request
@@ -1713,11 +1832,7 @@ fn can_keep_alive(request: &Request, buffer_drained: bool) -> bool {
 fn account(state: &State, request: &Request) -> Result<Account> {
     account_headers(state, &request.headers)
 }
-fn account_headers(state: &State, headers: &BTreeMap<String, String>) -> Result<Account> {
-    let token = headers
-        .get("authorization")
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .ok_or_else(|| Error::new(libc::EACCES, "authentication required"))?;
+pub(crate) fn authenticate_bearer(state: &State, token: &str) -> Result<Account> {
     if let Some(a) = state
         .accounts
         .iter()
@@ -1731,6 +1846,47 @@ fn account_headers(state: &State, headers: &BTreeMap<String, String>) -> Result<
         .get(token)
         .map(|s| s.account.clone())
         .ok_or_else(|| Error::new(libc::EACCES, "session expired or invalid"))
+}
+/// Zero-allocation Bearer auth returning only the caller's `Identity` (avoids
+/// cloning `username`/`password`/`token`/`s3_secret` on every gRPC RPC).
+pub(crate) fn authenticate_bearer_id(state: &State, token: &str) -> Result<Identity> {
+    if let Some(a) = state
+        .accounts
+        .iter()
+        .find(|a| a.token.as_deref() == Some(token))
+    {
+        return Ok(a.id.clone());
+    }
+    let mut sessions = lock(&state.sessions)?;
+    sessions.retain(|_, s| s.expires > Instant::now());
+    sessions
+        .get(token)
+        .map(|s| s.account.id.clone())
+        .ok_or_else(|| Error::new(libc::EACCES, "session expired or invalid"))
+}
+/// Zero-allocation Bearer auth verification for RPCs that do not use caller identity.
+pub(crate) fn authenticate_bearer_check(state: &State, token: &str) -> Result<()> {
+    if state
+        .accounts
+        .iter()
+        .any(|a| a.token.as_deref() == Some(token))
+    {
+        return Ok(());
+    }
+    let mut sessions = lock(&state.sessions)?;
+    sessions.retain(|_, s| s.expires > Instant::now());
+    if sessions.contains_key(token) {
+        Ok(())
+    } else {
+        Err(Error::new(libc::EACCES, "session expired or invalid"))
+    }
+}
+fn account_headers(state: &State, headers: &BTreeMap<String, String>) -> Result<Account> {
+    let token = headers
+        .get("authorization")
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .ok_or_else(|| Error::new(libc::EACCES, "authentication required"))?;
+    authenticate_bearer(state, token)
 }
 fn user_json(a: &Account) -> Value {
     json!({"username":a.username,"uid":a.id.uid,"gid":a.id.gid})
@@ -2044,7 +2200,7 @@ pub(crate) fn metadata_gc_once(
     backend: &dyn Backend,
     gc: &GcConfig,
 ) -> Result<()> {
-    let effective_dry_run = {
+    let (effective_dry_run, live_for_local_prune, chunks_for_local_prune) = {
         let _publish_gate = PublishGateGuard::acquire(state, true)?;
         let listed = dtfs_core::gc::list_metadata_meta(backend)?;
         // Snapshot AFTER the listing: a segment that appears in the listing
@@ -2054,9 +2210,13 @@ pub(crate) fn metadata_gc_once(
             .lock()
             .map_err(|_| Error::new(libc::EIO, "inflight set poisoned"))?
             .clone();
-        let (retained_roots, in_mem_keys) = {
+        let (retained_roots, in_mem_keys, chunks) = {
             let fs = state.fs.read()?;
-            (fs.retained_roots(), fs.in_memory_metadata_keys())
+            (
+                fs.retained_roots(),
+                fs.in_memory_metadata_keys(),
+                fs.chunks.clone(),
+            )
         };
         let keep_n = retained_roots.len().min(gc.retain_roots.max(1));
         let keep_slice = &retained_roots[retained_roots.len() - keep_n..];
@@ -2111,27 +2271,42 @@ pub(crate) fn metadata_gc_once(
                 report.deferred
             );
         }
-        effective_dry_run
+        (effective_dry_run, live, chunks)
     };
+    if !effective_dry_run {
+        let meta_cache_reclaimed =
+            chunks_for_local_prune.prune_staged_metadata(&live_for_local_prune, gc.grace_seconds);
+        if meta_cache_reclaimed > 0 {
+            eprintln!("dtfs metadata-cache-gc reclaimed_bytes={meta_cache_reclaimed}");
+        }
+    }
     if gc.sweep_data {
         data_gc_once(state, backend, gc, effective_dry_run)?;
     }
     Ok(())
 }
 
-/// Two-phase lock-free data-object GC (`chunks/` and `group-packs/`).
+#[cfg(test)]
+pub(crate) static DATA_GC_OFF_LOCK_DERIVES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+static DATA_GC_RECHECK_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+/// Two-phase off-lock data-object GC (`chunks/` and `group-packs/`).
 ///
-/// Never acquires `state.publish`, so scanning millions of BOS objects cannot
-/// block checkpoint publication. Safety against concurrent writes, dedup skips,
-/// and in-flight uploads is enforced by:
+/// Never acquires `state.publish`, and holds `state.fs.read()` ONLY for O(pages)
+/// COW liveness snapshots (~50–100 µs at 17M inodes) so scanning millions of
+/// inodes and BOS objects never blocks metadata writers or checkpoint
+/// publication. Safety against concurrent writes, dedup skips, and in-flight
+/// uploads is enforced by:
 /// 1. Capturing `sweep_now_ns` BEFORE listing (objects created during the scan
 ///    fall inside `grace_seconds`).
-/// 2. Re-checking candidate keys under a brief `state.fs.read()` and atomically
-///    reserving them via `Chunks::reserve_data_gc_deletes` (which skips keys in
-///    `inflight_puts`, records keys in `inflight_deletes` so concurrent PUTs of
-///    the same digest wait until deletion finishes, and clears stale orphan
-///    `preupload` flags).
-/// 3. Executing `backend.delete_batch` after releasing `state.fs.read()`.
+/// 2. Registering candidate delete keys via `Chunks::begin_data_gc_deletes`
+///    BEFORE the brief `state.fs.read()` generation/lease recheck (which skips
+///    a 2nd tree walk completely when `tree_generation` is unchanged, or runs a
+///    2nd off-lock walk from a fresh COW snapshot when mutated).
+/// 3. Executing `backend.delete_batch` and `Fs::gc_local_from_snapshot`
+///    completely outside all `state.fs` locks.
 pub(crate) fn data_gc_once(
     state: &State,
     backend: &dyn Backend,
@@ -2152,27 +2327,85 @@ pub(crate) fn data_gc_once(
     data_listed.dedup_by(|a, b| a.key == b.key);
     let list_ms = list_started.elapsed().as_millis();
 
-    let (live_data, chunks) = {
+    // Phase 1: hold `state.fs.read()` only long enough (~50-100 us) to capture
+    // the COW `LiveDataSnapshot` + volatile kernel snapshot digests, then drop
+    // the read guard and derive live backend keys completely off-lock.
+    let (snap, snap_digests, mut has_stages) = {
         let fs = state.fs.read()?;
-        (fs.live_backend_data_keys()?, fs.chunks.clone())
+        let snap = fs.snapshot_live_data_inputs();
+        // S-P0-4: Also protect chunks referenced by volatile kernel snapshots
+        // (lock order `fs -> kernel_snaps` matches `native::snap_clone`).
+        let mut snap_digests = std::collections::BTreeSet::new();
+        lock(&state.kernel_snaps)?.extend_chunk_digests(&mut snap_digests);
+        let has_stages = fs.has_staging_handles();
+        (snap, snap_digests, has_stages)
     };
+    let chunks = Arc::clone(snap.chunks());
+    #[cfg(test)]
+    DATA_GC_OFF_LOCK_DERIVES.fetch_add(1, Ordering::Relaxed);
+    let mut live_data = Fs::derive_live_backend_data_keys_off_lock(&snap);
+    if !snap_digests.is_empty() {
+        live_data.extend(dtfs_core::fs::backend_data_keys_for_digests_off_lock(
+            &chunks,
+            &snap_digests,
+        ));
+    }
+    live_data.extend(state.direct.leases.active_keys());
     let plan =
         dtfs_core::gc::plan_meta_sweep(&data_listed, &live_data, sweep_now_ns, grace_ns, batch)?;
 
+    let mut latest_snap = snap;
     let (deleted, deferred) = if effective_dry_run || plan.to_delete.is_empty() {
         (0usize, plan.planned + plan.grace_deferred)
     } else {
         let candidate_count = plan.to_delete.len();
-        let delete_guard = {
+        // S-P0-1: Register ALL candidate delete keys in `inflight_deletes`
+        // BEFORE the final live-set + lease recheck. Concurrent `upload_lease`
+        // inserts keys into `leases` FIRST and then blocks on `inflight_deletes`,
+        // eliminating the GC-vs-Direct-BOS PUT data-loss race.
+        let mut delete_guard = chunks.begin_data_gc_deletes(plan.to_delete)?;
+        #[cfg(test)]
+        if let Ok(mut slot) = DATA_GC_RECHECK_HOOK.lock() {
+            if let Some(hook) = slot.take() {
+                drop(slot);
+                hook();
+            }
+        }
+        let (recheck_snap, recheck_snap_digests, active_leases) = {
             let fs = state.fs.read()?;
-            let live_recheck = fs.live_backend_data_keys()?;
-            let verified: Vec<String> = plan
-                .to_delete
-                .into_iter()
-                .filter(|key| !live_recheck.contains(key))
-                .collect();
-            chunks.reserve_data_gc_deletes(verified)?
+            let mutated = fs.tree_generation() != latest_snap.tree_generation();
+            let snap2 = mutated.then(|| fs.snapshot_live_data_inputs());
+            let mut snap_digests2 = std::collections::BTreeSet::new();
+            if mutated {
+                lock(&state.kernel_snaps)?.extend_chunk_digests(&mut snap_digests2);
+                has_stages = fs.has_staging_handles();
+            }
+            // Lock order `fs -> direct.leases`: guarantees a concurrent
+            // `commit_batch` (which updates `fs` under `fs.lock()` and releases
+            // its upload lease afterward) is always observed in at least one set.
+            let active_leases = state.direct.leases.active_keys();
+            (snap2, snap_digests2, active_leases)
         };
+        if let Some(snap2) = recheck_snap {
+            #[cfg(test)]
+            DATA_GC_OFF_LOCK_DERIVES.fetch_add(1, Ordering::Relaxed);
+            let mut live_recheck = Fs::derive_live_backend_data_keys_off_lock(&snap2);
+            if !recheck_snap_digests.is_empty() {
+                live_recheck.extend(dtfs_core::fs::backend_data_keys_for_digests_off_lock(
+                    &chunks,
+                    &recheck_snap_digests,
+                ));
+            }
+            live_recheck.extend(active_leases);
+            delete_guard.retain_and_invalidate(|key| !live_recheck.contains(key))?;
+            latest_snap = snap2;
+        } else {
+            // `tree_generation` did not advance since Phase 1 -> skip the 2nd
+            // full tree walk while still honoring newly acquired upload leases.
+            delete_guard.retain_and_invalidate(|key| {
+                !live_data.contains(key) && !active_leases.contains(key)
+            })?;
+        }
         let revived_deferred = candidate_count.saturating_sub(delete_guard.keys().len());
         let mut deleted = 0usize;
         let mut err_deferred = 0usize;
@@ -2190,12 +2423,29 @@ pub(crate) fn data_gc_once(
         )
     };
 
-    let local_reclaimed = if !effective_dry_run {
-        let fs = state.fs.read()?;
-        fs.gc().unwrap_or(0)
+    // Local disk/volatile cache GC runs 100% off-lock from a COW snapshot.
+    // On `metadata_only` servers `has_local_or_volatile_data()` is `false`,
+    // making this a zero-lock, zero-syscall O(1) no-op.
+    let local_reclaimed = if !effective_dry_run && chunks.has_local_or_volatile_data() {
+        let fresh_snap = {
+            let fs = state.fs.read()?;
+            has_stages = fs.has_staging_handles();
+            if fs.tree_generation() != latest_snap.tree_generation() {
+                Some(fs.snapshot_live_data_inputs())
+            } else {
+                None
+            }
+        };
+        let local_snap = fresh_snap.as_ref().unwrap_or(&latest_snap);
+        Fs::gc_local_from_snapshot(&chunks, local_snap).unwrap_or(0)
     } else {
         0
     };
+    if !effective_dry_run && has_stages {
+        if let Ok(mut fs) = state.fs.lock() {
+            fs.reap_expired_stages(Duration::from_secs(24 * 3600));
+        }
+    }
     if !dry_run_quiet(plan.planned, deleted) || local_reclaimed > 0 {
         eprintln!(
             "dtfs data-gc dry_run={} live={} listed={} listed_bytes={} planned={} deleted={} deferred={} cache_reclaimed={} list_ms={}",
@@ -2221,28 +2471,33 @@ pub(crate) fn data_gc_once(
 /// the recorded failure unchanged — so the bound holds no matter which
 /// transport retries.
 fn checkpoint_retry_gate_error(state: &State) -> Option<Error> {
-    let expired = {
+    let (until, error) = {
         let gate = lock(&state.checkpoint_retry_gate).ok()?;
         let (until, error) = gate.as_ref()?;
-        if Instant::now() < *until {
-            state
-                .checkpoint_gated_total
-                .fetch_add(1, Ordering::Relaxed);
-            return Some(error.clone());
-        }
-        (error.code, error.clone())
+        (*until, error.clone())
     };
+    // S-P0-7: If a deterministic budget failure (ENOMEM/EFBIG) armed the gate
+    // and the tree has since changed (e.g. a space-freeing delete or shrink),
+    // clear the gate immediately instead of keeping checkpoints wedged until
+    // the backoff timer expires.
+    if matches!(error.code, libc::ENOMEM | libc::EFBIG) {
+        let generation = state.fs.read().ok()?.tree().generation;
+        if state.checkpoint_failed_generation.load(Ordering::Relaxed) != generation {
+            *lock(&state.checkpoint_retry_gate).ok()? = None;
+            return None;
+        }
+    }
+    if Instant::now() < until {
+        state
+            .checkpoint_gated_total
+            .fetch_add(1, Ordering::Relaxed);
+        return Some(error);
+    }
     // The backoff elapsed. A deterministic budget failure (the segment cannot
     // fit `metadata_bytes`) is reproduced by re-encoding the same frozen
     // tree, so an unchanged tree must not pay another full encode; a tree
-    // change clears the memo by generation mismatch.
-    let (code, error) = expired;
-    if !matches!(code, libc::ENOMEM | libc::EFBIG) {
-        *lock(&state.checkpoint_retry_gate).ok()? = None;
-        return None;
-    }
-    let generation = state.fs.read().ok()?.tree().generation;
-    if state.checkpoint_failed_generation.load(Ordering::Relaxed) != generation {
+    // change cleared the memo above.
+    if !matches!(error.code, libc::ENOMEM | libc::EFBIG) {
         *lock(&state.checkpoint_retry_gate).ok()? = None;
         return None;
     }
@@ -2552,10 +2807,14 @@ impl Drop for CheckpointWindowGuard<'_> {
         }
         // A poisoned fs lock already fails every request with EIO (the
         // process needs a restart); for every other exit path the guard
-        // closes the window as a failed checkpoint.
-        if let Ok(mut fs) = self.state.fs.lock() {
-            fs.finish_checkpoint(self.generation, false);
-        }
+        // closes the window as a failed checkpoint and drops heavy frozen
+        // trees/sets strictly outside `fs.lock()`.
+        let _deferred = if let Ok(mut fs) = self.state.fs.lock() {
+            fs.finish_checkpoint_defer_drop(self.generation, false)
+        } else {
+            None
+        };
+        drop(_deferred);
         if let Ok(mut set) = self.state.gc_inflight.lock() {
             set.clear();
         }
@@ -2594,10 +2853,16 @@ fn publish_cycle(state: &State, target: Option<u64>) -> Result<()> {
             // Dropping `window` finishes the checkpoint (success=false) and
             // clears the in-flight GC protection set.
             eprintln!(
-                "dtfs checkpoint generation={} capture_ms={} encode_failed errno={}",
+                "dtfs checkpoint generation={} capture_ms={} encode_failed errno={} msg={:?} data_ms={} pack_map_ms={} encode_ms={} seg_put_ms={} live_ms={}",
                 task.generation(),
                 capture_ms,
-                error.code
+                error.code,
+                error.message,
+                timings.data.as_millis(),
+                timings.pack_map.as_millis(),
+                timings.encode.as_millis(),
+                timings.segment_put.as_millis(),
+                timings.live.as_millis(),
             );
             return Err(error);
         }
@@ -2717,14 +2982,31 @@ fn mutating(op: &str) -> bool {
             | "link"
             | "unlink"
             | "rmdir"
+            | "remove_tree"
             | "clone"
             | "acl_set"
             | "xattr_set"
+            | "xattr_remove"
             | "fallocate"
             | "upload_begin"
             | "upload_part"
             | "upload_commit"
     ) || snap_registry::mutating(op)
+}
+
+fn is_always_exempt_space_freeing_op(op: &str) -> bool {
+    matches!(
+        op,
+        "remove_tree"
+            | "delete_s3_object"
+            | "delete_objects"
+            | "delete_bucket"
+            | "direct_s3_delete_object"
+            | "direct_s3_delete_objects"
+            | "direct_s3_delete_bucket"
+            | "stage_abort_direct"
+            | "truncate_shrink"
+    )
 }
 
 fn writeback_mtime_flush(op: &str, args: &Value) -> bool {
@@ -2741,8 +3023,25 @@ fn writeback_mtime_flush(op: &str, args: &Value) -> bool {
 }
 
 fn admit_write(state: &State, fs: &Fs, op: &str, target: u64) -> Result<()> {
-    if state.checkpoint_disabled {
+    if state.checkpoint_disabled || is_always_exempt_space_freeing_op(op) {
         return Ok(());
+    }
+    // S-P0-7: Never permanently deadlock space-freeing deletes (`unlink`/`rmdir`)
+    // when checkpointing has failed (`EFBIG`/`ENOMEM`/retry gate armed), when
+    // Fs durability lag / pending-bytes saturation is breached, or when space /
+    // inode limits are full.
+    if matches!(op, "unlink" | "rmdir") {
+        let retry_gate_armed = lock(&state.checkpoint_retry_gate)
+            .ok()
+            .is_some_and(|g| g.is_some());
+        if retry_gate_armed
+            || state.checkpoint_last_error.load(Ordering::Relaxed) != 0
+            || fs.admit_write().is_err()
+            || fs.logical_used() >= fs.limits.logical_bytes
+            || fs.tree().inodes.len() >= fs.limits.max_inodes
+        {
+            return Ok(());
+        }
     }
     if state.admission.check(fs) == admission::Admission::Busy {
         let rejected = state.rpc_dirty_rejections.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2864,6 +3163,11 @@ fn http_fsync(state: &State, args: &Value, id: &Identity) -> Result<Value> {
 /// takes the registry, so acquiring `fs` while the registry guard is live
 /// is an ABBA deadlock against any concurrent snapshot op.
 fn annotate_status(state: &State, result: &mut Value) -> Result<()> {
+    result["direct_bos"] = json!(state.direct.enabled);
+    result["metadata_only"] = json!(state.direct.metadata_only);
+    if let Some(addr) = state.coherence.listen_addr() {
+        result["coherence_listen"] = json!(addr);
+    }
     result["claims"] = claim_snapshot_json(state)?;
     result["prefetch"] = prefetch::stats_json(state);
     // A3-1: acquire fs BEFORE the registry — the global order is
@@ -2905,6 +3209,12 @@ fn annotate_status(state: &State, result: &mut Value) -> Result<()> {
         json!(state.checkpoint_consecutive.load(Ordering::Relaxed));
     result["checkpoint_last_error"] =
         json!(state.checkpoint_last_error.load(Ordering::Relaxed));
+    result["checkpoint_last_error_message"] = json!(state
+        .checkpoint_retry_gate
+        .lock()
+        .ok()
+        .and_then(|gate| gate.as_ref().map(|(_, error)| error.message.clone()))
+        .unwrap_or_default());
     result["checkpoint_backoff_ms"] =
         json!(state.checkpoint_backoff_ms.load(Ordering::Relaxed));
     result["checkpoint_failed_generation"] =
@@ -3055,10 +3365,21 @@ pub(crate) fn transport_claim_gate(
     id: &Identity,
     targets: &[u64],
 ) -> Result<()> {
+    transport_claim_gate_for(state, fs, id, 0, targets)
+}
+
+/// Strict claim gate with an explicit caller `mount` id (e.g. gRPC `x-dtfs-mount`).
+pub(crate) fn transport_claim_gate_for(
+    state: &State,
+    fs: &Fs,
+    id: &Identity,
+    mount: u64,
+    targets: &[u64],
+) -> Result<()> {
     if targets.is_empty() {
         return Ok(());
     }
-    lock(&state.claims)?.enforce_strict(fs, id.uid, 0, targets)
+    lock(&state.claims)?.enforce_strict(fs, id.uid, mount, targets)
 }
 
 /// Resolve `path` to the nearest existing ancestor (a create target may not
@@ -3121,7 +3442,7 @@ fn rpc_mutation_targets(fs: &Fs, op: &str, args: &Value, id: &Identity) -> Vec<u
                 .and_then(Value::as_str)
                 .and_then(|path| parent_target(fs, path, id)),
         ),
-        "unlink" | "rmdir" => {
+        "unlink" | "rmdir" | "remove_tree" => {
             if let Some(path) = args.get("path").and_then(Value::as_str) {
                 push(&mut targets, parent_target(fs, path, id));
                 push(&mut targets, path_target(fs, path, id));
@@ -3175,7 +3496,18 @@ pub(crate) fn rpc_claim_gate(
     op: &str,
     args: &Value,
 ) -> Result<()> {
-    transport_claim_gate(state, fs, id, &rpc_mutation_targets(fs, op, args, id))
+    rpc_claim_gate_for(state, fs, id, 0, op, args)
+}
+
+pub(crate) fn rpc_claim_gate_for(
+    state: &State,
+    fs: &Fs,
+    id: &Identity,
+    mount: u64,
+    op: &str,
+    args: &Value,
+) -> Result<()> {
+    transport_claim_gate_for(state, fs, id, mount, &rpc_mutation_targets(fs, op, args, id))
 }
 
 fn data_reply(state: &State, request: &mut Request, user: &Identity) -> Result<Vec<u8>> {
@@ -3233,6 +3565,15 @@ fn data_reply(state: &State, request: &mut Request, user: &Identity) -> Result<V
             )? as u64;
             state.rpc_write_bytes.fetch_add(written, Ordering::Relaxed);
             state.rpc_writes.fetch_add(1, Ordering::Relaxed);
+            if written > 0 {
+                let new_gen = state
+                    .fs
+                    .read()
+                    .ok()
+                    .and_then(|fs| fs.inode(io.inode).ok().map(|n| n.generation))
+                    .unwrap_or(0);
+                state.coherence.emit_data_changed(0, io.inode, new_gen);
+            }
             written.to_le_bytes().to_vec()
         }
     };
@@ -3288,7 +3629,79 @@ fn stats_text(state: &State) -> String {
     )
 }
 
+const METADATA_ONLY_HTTP_BODY: &[u8] =
+    br#"{"error":"dtfs-server is in metadata_only mode; use Direct-BOS data plane","errno":95}"#;
+
+fn is_metadata_only_rejected_http_route(method: &str, path: &str) -> bool {
+    if method == "POST"
+        && (matches!(
+            path,
+            raw_io::PATH
+                | read_batch::PATH
+                | write_batch::PATH
+                | "/api/v1/data/read-batch"
+                | "/api/v1/data/write-batch"
+                | peer::PATH
+                | peer::BATCH_PATH
+                | peer_write::STAGE
+                | peer_write::PAGE_STAGE
+                | peer_write::OBJECT
+                | peer_write::PAGE_COMMIT
+        ) || path.starts_with("/api/v1/peer-read"))
+    {
+        return true;
+    }
+    if path.starts_with("/api/v1/download?") {
+        return true;
+    }
+    false
+}
+
+fn is_metadata_only_rejected_rpc_op(op: &str) -> bool {
+    matches!(
+        op,
+        "read"
+            | "write"
+            | "upload_begin"
+            | "upload_part"
+            | "upload_commit"
+            | "upload_abort"
+            | "upload_query"
+            | "upload_chunk"
+            | "upload_finish"
+            | "download_ticket"
+            | "probe_content"
+    )
+}
+
+fn send_metadata_only_rejected(
+    state: &State,
+    stream: &mut TcpStream,
+    keep_alive: bool,
+) -> Result<()> {
+    state
+        .direct
+        .metrics
+        .rejected_data_ops
+        .fetch_add(1, Ordering::Relaxed);
+    state.errors.fetch_add(1, Ordering::Relaxed);
+    send_response(
+        stream,
+        501,
+        "application/json",
+        METADATA_ONLY_HTTP_BODY,
+        keep_alive,
+    )
+    .map_err(|error| Error::new(libc::EPIPE, format!("HTTP response write failed: {error}")))
+}
+
 fn handle(state: &State, r: &mut Request, stream: &mut TcpStream, keep_alive: bool) -> Result<()> {
+    if state.direct.metadata_only && is_metadata_only_rejected_http_route(&r.method, &r.path) {
+        if !r.path.starts_with("/api/v1/download?ticket=") {
+            let _user = account(state, r)?;
+        }
+        return send_metadata_only_rejected(state, stream, keep_alive);
+    }
     // Role gate precedes S3/raw/NAS dispatch, including authenticated S3 requests.
     let peer_write_route = r.method == "POST"
         && state.peer_write.is_some()
@@ -3539,6 +3952,54 @@ fn handle(state: &State, r: &mut Request, stream: &mut TcpStream, keep_alive: bo
                     }
                 }
             }
+            let trimmed = path.trim_start_matches('/');
+            let has_object_key = trimmed
+                .split_once('/')
+                .is_some_and(|(bucket, key)| !bucket.is_empty() && !key.is_empty());
+            if state.direct.metadata_only {
+                let is_s3_data_op = has_object_key
+                    && (r.method == "PUT"
+                        || (r.method == "GET" && !query.contains_key("uploadId"))
+                        || (r.method == "POST" && query.contains_key("uploadId")));
+                if is_s3_data_op {
+                    state
+                        .direct
+                        .metrics
+                        .rejected_data_ops
+                        .fetch_add(1, Ordering::Relaxed);
+                    let xml = "<Error><Code>NotImplemented</Code><Message>Direct-BOS metadata_only server: route S3 traffic to dtfs-s3 gateway</Message></Error>";
+                    return Ok(s3::Response {
+                        status: 501,
+                        headers: BTreeMap::from([
+                            ("content-type".into(), "application/xml".into()),
+                            ("content-length".into(), xml.len().to_string()),
+                        ]),
+                        body: xml.as_bytes().to_vec(),
+                    });
+                }
+            }
+            if state.coherence.needs_access_check() {
+                let target_ino = coherence::CoherenceHub::resolve_nearest_existing_ino(&state.fs, &path);
+                let tree_wide = (r.method == "POST" && query.contains_key("delete"))
+                    || (r.method == "DELETE" && !has_object_key);
+                if tree_wide {
+                    state.coherence.ensure_coherent_access_tree_blocking(
+                        &state.fs,
+                        0,
+                        target_ino,
+                        &state.sync_recall_gate,
+                    )?;
+                } else {
+                    state.coherence.ensure_coherent_access_blocking(
+                        &state.fs,
+                        0,
+                        target_ino,
+                        &state.sync_recall_gate,
+                    )?;
+                }
+            } else {
+                state.coherence.note_external_activity(0);
+            }
             let mut s3 = lock(&state.s3)?;
             let mut fs = state.fs.lock()?;
             if matches!(r.method.as_str(), "PUT" | "POST") {
@@ -3567,7 +4028,7 @@ fn handle(state: &State, r: &mut Request, stream: &mut TcpStream, keep_alive: bo
                     }
                 }
             }
-            if matches!(r.method.as_str(), "GET" | "HEAD") {
+            if matches!(r.method.as_str(), "GET" | "HEAD") && has_object_key && query.is_empty() {
                 // Metadata plan under the lock; payload copied via leases with
                 // no authority lock held (audit 2026-11-11 FATAL-1).
                 let plan = match s3.plan_get(&fs, &r.method, &path, &r.headers, &account.id)? {
@@ -3604,7 +4065,7 @@ fn handle(state: &State, r: &mut Request, stream: &mut TcpStream, keep_alive: bo
                 }
                 return Ok(response);
             }
-            s3.handle(
+            let resp = s3.handle(
                 &mut fs,
                 &r.method,
                 &path,
@@ -3612,7 +4073,32 @@ fn handle(state: &State, r: &mut Request, stream: &mut TcpStream, keep_alive: bo
                 &r.headers,
                 &r.body,
                 &account.id,
-            )
+            )?;
+            let mutated_target = if matches!(r.method.as_str(), "PUT" | "POST" | "DELETE")
+                && resp.status < 400
+            {
+                let ino = fs.resolve(&path, &account.id).unwrap_or(0);
+                let parent_ino = path_target(&fs, &path, &account.id).unwrap_or(1);
+                let new_gen = fs.inode(ino).map(|n| n.generation).unwrap_or(0);
+                let dir_gen = fs.inode(parent_ino).map(|n| n.generation).unwrap_or(0);
+                Some((parent_ino, ino, new_gen, dir_gen))
+            } else {
+                None
+            };
+            drop(fs);
+            drop(s3);
+            if let Some((parent_ino, ino, new_gen, dir_gen)) = mutated_target {
+                state.coherence.emit_entry_changed(
+                    0,
+                    parent_ino,
+                    ino,
+                    None,
+                    None,
+                    new_gen,
+                    dir_gen,
+                );
+            }
+            Ok(resp)
         })();
         let output = output.unwrap_or_else(|e| s3::error_response(&e));
         write!(
@@ -3648,6 +4134,190 @@ fn handle(state: &State, r: &mut Request, stream: &mut TcpStream, keep_alive: bo
     }
     if r.path == read_batch::PATH && r.method == "POST" {
         return read_batch::handle(state, r, stream, keep_alive);
+    }
+    let route_base = r.path.split('?').next().unwrap_or(r.path.as_str());
+    if matches!(
+        route_base,
+        dtfs_core::direct::COHERENCE_LEASE_PATH
+            | dtfs_core::direct::COHERENCE_HEARTBEAT_PATH
+            | dtfs_core::direct::COHERENCE_ACK_PATH
+            | dtfs_core::direct::COHERENCE_EVENTS_PATH
+            | dtfs_core::direct::COHERENCE_STATUS_PATH
+    ) {
+        let user = account(state, r)?;
+        let payload =
+            coherence::handle_coherence_control(state, &r.method, &r.path, &r.body, user.id.uid)?;
+        send_response(stream, 200, "application/json", &payload, keep_alive).map_err(|error| {
+            Error::new(
+                libc::EPIPE,
+                format!("coherence response write failed: {error}"),
+            )
+        })?;
+        return Ok(());
+    }
+    if direct_s3_api::is_direct_s3_path(route_base) {
+        if r.method != "POST" {
+            return Err(Error::new(
+                libc::EINVAL,
+                "direct S3 API endpoint requires POST",
+            ));
+        }
+        let user = account(state, r)?;
+        let payload = direct_s3_api::handle_sync(state, route_base, &r.body, &user.id)?;
+        send_response(stream, 200, "application/json", &payload, keep_alive).map_err(|error| {
+            Error::new(
+                libc::EPIPE,
+                format!("direct S3 API response write failed: {error}"),
+            )
+        })?;
+        return Ok(());
+    }
+    if r.path == dtfs_core::direct::DIRECT_LAYOUT_PATH {
+        if r.method != "GET" {
+            return Err(Error::new(libc::EINVAL, "direct layout requires GET"));
+        }
+        let _user = account(state, r)?;
+        let payload = state.direct.layout()?;
+        send_response(stream, 200, "application/json", &payload, keep_alive).map_err(|error| {
+            Error::new(
+                libc::EPIPE,
+                format!("direct layout response write failed: {error}"),
+            )
+        })?;
+        return Ok(());
+    }
+    if matches!(
+        r.path.as_str(),
+        dtfs_core::direct::DIRECT_CHECK_DIGESTS_PATH
+            | dtfs_core::direct::DIRECT_UPLOAD_LEASE_PATH
+            | dtfs_core::direct::DIRECT_COMMIT_BATCH_PATH
+            | dtfs_core::direct::DIRECT_READ_PLAN_BATCH_PATH
+    ) {
+        if r.method != "POST" {
+            return Err(Error::new(
+                libc::EINVAL,
+                "direct API endpoint requires POST",
+            ));
+        }
+        let user = account(state, r)?;
+        let caller_mount = r
+            .headers
+            .get("x-dtfs-mount")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let header_coherence_epoch = r
+            .headers
+            .get("x-dtfs-coherence-epoch")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        // S-P1-3: Parse direct batch JSON ONCE and keep `X-DTFS-Coherence-Epoch`
+        // strictly separate from `req.claim_epoch`.
+        let payload = match r.path.as_str() {
+            dtfs_core::direct::DIRECT_CHECK_DIGESTS_PATH => {
+                state.direct.check_digests(&state.fs, &r.body)?
+            }
+            dtfs_core::direct::DIRECT_UPLOAD_LEASE_PATH => {
+                state.direct.upload_lease_for_uid(user.id.uid, &r.body)?
+            }
+            dtfs_core::direct::DIRECT_READ_PLAN_BATCH_PATH => {
+                if !state.direct.enabled {
+                    return Err(Error::new(
+                        libc::EOPNOTSUPP,
+                        "direct-bos API is disabled on this server",
+                    ));
+                }
+                let parsed: dtfs_core::direct::DirectReadPlanBatchRequest =
+                    serde_json::from_slice(&r.body).map_err(|_| {
+                        Error::new(libc::EINVAL, "invalid direct read-plan-batch JSON")
+                    })?;
+                if !state.coherence.needs_access_check() {
+                    state.coherence.note_external_activity(caller_mount);
+                } else {
+                    let mut seen = std::collections::HashSet::new();
+                    for item in &parsed.reads {
+                        if seen.insert(item.ino) {
+                            state.coherence.ensure_coherent_access_blocking(
+                                &state.fs,
+                                caller_mount,
+                                item.ino,
+                                &state.sync_recall_gate,
+                            )?;
+                        }
+                    }
+                    if seen.is_empty() {
+                        state.coherence.note_external_activity(caller_mount);
+                    }
+                }
+                state
+                    .direct
+                    .read_plan_batch_parsed(&state.fs, &parsed, &user.id)?
+            }
+            dtfs_core::direct::DIRECT_COMMIT_BATCH_PATH => {
+                if !state.direct.enabled {
+                    return Err(Error::new(
+                        libc::EOPNOTSUPP,
+                        "direct-bos API is disabled on this server",
+                    ));
+                }
+                let parsed: dtfs_core::direct::DirectCommitBatchRequest =
+                    match serde_json::from_slice(&r.body) {
+                        Ok(req) => req,
+                        Err(_) => {
+                            state
+                                .direct
+                                .metrics
+                                .commit_batches
+                                .fetch_add(1, Ordering::Relaxed);
+                            state
+                                .direct
+                                .metrics
+                                .commit_errors
+                                .fetch_add(1, Ordering::Relaxed);
+                            return Err(Error::new(
+                                libc::EINVAL,
+                                "invalid direct commit-batch JSON",
+                            ));
+                        }
+                    };
+                if header_coherence_epoch != 0 {
+                    state
+                        .coherence
+                        .check_fenced_epoch(parsed.mount_id, header_coherence_epoch)?;
+                }
+                if !state.coherence.needs_access_check() {
+                    state.coherence.note_external_activity(parsed.mount_id);
+                } else {
+                    let mut seen = std::collections::HashSet::new();
+                    for w in &parsed.writes {
+                        if seen.insert(w.ino) {
+                            state.coherence.ensure_coherent_access_blocking(
+                                &state.fs,
+                                parsed.mount_id,
+                                w.ino,
+                                &state.sync_recall_gate,
+                            )?;
+                        }
+                    }
+                    if seen.is_empty() {
+                        state.coherence.note_external_activity(parsed.mount_id);
+                    }
+                }
+                state.direct.commit_batch_parsed(
+                    state,
+                    &parsed,
+                    header_coherence_epoch,
+                    &user.id,
+                )?
+            }
+            _ => unreachable!(),
+        };
+        send_response(stream, 200, "application/json", &payload, keep_alive).map_err(|error| {
+            Error::new(
+                libc::EPIPE,
+                format!("direct API response write failed: {error}"),
+            )
+        })?;
+        return Ok(());
     }
 
     if r.path == "/healthz" {
@@ -4147,6 +4817,8 @@ fn handle(state: &State, r: &mut Request, stream: &mut TcpStream, keep_alive: bo
             uploads.append_metrics(&mut text);
         }
         state.peer.metrics(&mut text);
+        state.direct.metrics(&mut text);
+        state.coherence.metrics(&mut text);
         if let Some(writes) = &state.peer_write {
             writes.metrics(&mut text);
         } else {
@@ -4235,6 +4907,9 @@ fn handle(state: &State, r: &mut Request, stream: &mut TcpStream, keep_alive: bo
             .map(Value::take)
             .unwrap_or_else(|| json!({}));
         let op = rpc::string(&req, "op")?;
+        if state.direct.metadata_only && is_metadata_only_rejected_rpc_op(op) {
+            return send_metadata_only_rejected(state, stream, keep_alive);
+        }
         let capability_get = op == "xattr_get"
             && args.get("name").and_then(Value::as_str) == Some("security.capability");
         if capability_get {
@@ -4242,6 +4917,70 @@ fn handle(state: &State, r: &mut Request, stream: &mut TcpStream, keep_alive: bo
                 .timings
                 .capability_gets
                 .fetch_add(1, Ordering::Relaxed);
+        }
+        if mutating(op) || matches!(op, "stat" | "read" | "list" | "lookup" | "read_plan") {
+            if !state.coherence.needs_access_check() {
+                state.coherence.note_external_activity(0);
+            } else {
+                let target_ino = args
+                    .get("ino")
+                    .and_then(Value::as_u64)
+                    .filter(|v| *v != 0)
+                    .or_else(|| {
+                        args.get("path")
+                            .or_else(|| args.get("target"))
+                            .or_else(|| args.get("source"))
+                            .and_then(Value::as_str)
+                            .map(|p| {
+                                coherence::CoherenceHub::resolve_nearest_existing_ino(&state.fs, p)
+                            })
+                    })
+                    .unwrap_or(1);
+                let tree_wide = matches!(
+                    op,
+                    "rename"
+                        | "remove_tree"
+                        | "clone"
+                        | "snapshot"
+                        | "snapshot_begin"
+                        | "snapshot_progress"
+                        | "snapshot_chunk_put"
+                        | "snapshot_commit"
+                        | "snapshot_abort"
+                        | "snapshot_status"
+                        | "snapshot_list"
+                        | "snapshot_delete"
+                );
+                if tree_wide {
+                    state.coherence.ensure_coherent_access_tree_blocking(
+                        &state.fs,
+                        0,
+                        target_ino,
+                        &state.sync_recall_gate,
+                    )?;
+                } else {
+                    state.coherence.ensure_coherent_access_blocking(
+                        &state.fs,
+                        0,
+                        target_ino,
+                        &state.sync_recall_gate,
+                    )?;
+                }
+                if matches!(op, "rename" | "clone") {
+                    if let Some(src) = args.get("source").and_then(Value::as_str) {
+                        let src_ino =
+                            coherence::CoherenceHub::resolve_nearest_existing_ino(&state.fs, src);
+                        if src_ino != target_ino {
+                            state.coherence.ensure_coherent_access_tree_blocking(
+                                &state.fs,
+                                0,
+                                src_ino,
+                                &state.sync_recall_gate,
+                            )?;
+                        }
+                    }
+                }
+            }
         }
         if op == "stat" {
             state.rpc_stat.fetch_add(1, Ordering::Relaxed);
@@ -4251,13 +4990,40 @@ fn handle(state: &State, r: &mut Request, stream: &mut TcpStream, keep_alive: bo
             };
             return send_rpc_result(state, stream, result, keep_alive);
         }
+        if op == "xattr_get" && state.direct.metadata_only {
+            let result = {
+                let fs = state.fs.read()?;
+                rpc::stored_xattr_get(&fs, &args, &user.id)
+            };
+            if capability_get
+                && result
+                    .as_ref()
+                    .is_err_and(|error| error.code == libc::ENODATA)
+            {
+                state
+                    .timings
+                    .capability_absent
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            return send_rpc_result(state, stream, result, keep_alive);
+        }
         // The 5.15 FUSE fsync path flushes mtime before its durable barrier.
         // This fixed-size inode update does not add dirty content. Let it
         // proceed during data backpressure while retaining setattr validation.
         let timestamp_drain = state.raw_write_budget.is_some() && writeback_mtime_flush(op, &args);
         if mutating(op) {
             let fs = state.fs.read()?;
-            if !timestamp_drain {
+            let space_freeing = matches!(op, "unlink" | "rmdir" | "remove_tree")
+                || (matches!(op, "truncate" | "setattr")
+                    && args
+                        .get("size")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|new_size| {
+                            inode_target(&fs, &args, &user.id)
+                                .and_then(|ino| fs.inode(ino).ok())
+                                .is_some_and(|n| new_size < n.stat.size)
+                        }));
+            if !timestamp_drain && !space_freeing {
                 let target = args.get("ino").and_then(Value::as_u64).unwrap_or(0);
                 admit_write(state, &fs, op, target)?;
             }
@@ -4310,6 +5076,8 @@ fn handle(state: &State, r: &mut Request, stream: &mut TcpStream, keep_alive: bo
             snap_registry::commit_verified(state, &args, &user.id)
         } else if op == "fsync" {
             http_fsync(state, &args, &user.id)
+        } else if op == "remove_tree" {
+            rpc::remove_tree_chunked(state, &args, &user.id)
         } else if op == "claim" {
             claim_rpc(state, &args, &user.id)
         } else if op == "claim_release" {
@@ -4421,6 +5189,89 @@ fn handle(state: &State, r: &mut Request, stream: &mut TcpStream, keep_alive: bo
                     if let Some(bytes) = result["written"].as_u64() {
                         state.rpc_write_bytes.fetch_add(bytes, Ordering::Relaxed);
                         state.rpc_writes.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if mutating(op) || matches!(op, "upload_complete" | "write_commit" | "clone") {
+                    let ino = result
+                        .get("ino")
+                        .and_then(Value::as_u64)
+                        .or_else(|| {
+                            result
+                                .get("stat")
+                                .and_then(|s| s.get("ino"))
+                                .and_then(Value::as_u64)
+                        })
+                        .or_else(|| args.get("ino").and_then(Value::as_u64))
+                        .unwrap_or(0);
+                    let new_gen = if ino != 0 {
+                        state
+                            .fs
+                            .read()
+                            .ok()
+                            .and_then(|fs| fs.inode(ino).ok().map(|n| n.generation))
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    match op {
+                        "write" | "truncate" | "fallocate" | "write_commit" => {
+                            state.coherence.emit_data_changed(0, ino, new_gen);
+                        }
+                        "setattr" if args.get("size").is_some() => {
+                            state.coherence.emit_data_changed(0, ino, new_gen);
+                        }
+                        "setattr" | "acl_set" | "xattr_set" | "xattr_remove" => {
+                            state.coherence.emit_attr_changed(0, ino, new_gen);
+                        }
+                        _ => {
+                            let resolve_parent_and_name = |raw_path: &str| {
+                                let trimmed = raw_path.trim_end_matches('/');
+                                let parent = trimmed
+                                    .rsplit_once('/')
+                                    .map(|(a, _)| if a.is_empty() { "/" } else { a })
+                                    .unwrap_or("/");
+                                let parent_ino =
+                                    coherence::CoherenceHub::resolve_nearest_existing_ino(
+                                        &state.fs, parent,
+                                    );
+                                let name = trimmed
+                                    .rsplit('/')
+                                    .next()
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned);
+                                let dir_gen = state
+                                    .fs
+                                    .read()
+                                    .ok()
+                                    .and_then(|fs| fs.inode(parent_ino).ok().map(|n| n.generation))
+                                    .unwrap_or(0);
+                                (parent_ino, name, dir_gen)
+                            };
+                            if op == "rename" {
+                                if let Some(src_path) = args.get("source").and_then(Value::as_str) {
+                                    let (old_parent, old_name, old_dir_gen) =
+                                        resolve_parent_and_name(src_path);
+                                    state.coherence.emit_entry_changed(
+                                        0,
+                                        old_parent,
+                                        ino,
+                                        None,
+                                        old_name,
+                                        new_gen,
+                                        old_dir_gen,
+                                    );
+                                }
+                            }
+                            let (parent_ino, name, dir_gen) = args
+                                .get("path")
+                                .or_else(|| args.get("target"))
+                                .and_then(Value::as_str)
+                                .map(resolve_parent_and_name)
+                                .unwrap_or((1, None, 0));
+                            state.coherence.emit_entry_changed(
+                                0, parent_ino, ino, None, name, new_gen, dir_gen,
+                            );
+                        }
                     }
                 }
                 Ok(result)
@@ -4554,36 +5405,83 @@ fn note_open_ino_enoent_with(state: &State, ino: u64, active: usize, hits: u64) 
     eprintln!("dtfs open(ino={ino}) -> ENOENT grace_active={active} grace_open_hits={hits}");
 }
 
+/// Maximum expired zombies reaped per `state.fs.lock()` acquisition in
+/// [`expire_zombies`]. Matches `REMOVE_TREE_CHUNK_OPS` (512) so a 100k+
+/// zombie expiration wave after a Bazel execroot unlink storm releases the
+/// exclusive metadata lock every few milliseconds and drops removed
+/// `Arc<Inode>` allocations off-lock.
+const ZOMBIE_REAP_CHUNK_LIMIT: usize = 512;
+/// Upper bound on bounded chunks drained per 1 s sweep tick (~131k zombies/tick)
+/// so the claim-sweeper thread also stays responsive to claim/session expiry.
+const ZOMBIE_REAP_MAX_CHUNKS_PER_TICK: usize = 256;
+
 /// Periodic zombie sweep: drop inodes whose rename-over/unlink grace expired
-/// and which have no open handles. The log line is throttled to >=5 s.
+/// and which have no open handles, releasing `state.fs.lock()` between bounded
+/// chunks so concurrent gRPC metadata RPCs never stall behind a large unlink
+/// expiry burst. The log line is throttled to >=5 s.
 fn expire_zombies(state: &State) {
-    let (reaped, active, created, graced, grace_ms) = {
-        let Ok(mut fs) = state.fs.lock() else {
-            return;
+    expire_zombies_at(state, Instant::now());
+}
+
+fn expire_zombies_at(state: &State, now: Instant) -> usize {
+    // O(1) read-lock pre-check: skip exclusive `state.fs.lock()` entirely when
+    // there are no active zombies or when the oldest queued zombie has not yet
+    // reached `zombie_grace`.
+    let (mut active, mut created, mut graced, mut grace_ms, has_expired) = {
+        let Ok(fs) = state.fs.read() else {
+            return 0;
         };
-        let reaped = fs.reap_expired_zombies(Instant::now());
+        let active = fs.zombie_active();
+        if active == 0 {
+            return 0;
+        }
         (
-            reaped,
-            fs.zombie_active(),
+            active,
             fs.zombie_created(),
             fs.zombie_graced_opens(),
             fs.zombie_grace().as_millis() as u64,
+            fs.has_expired_zombies(now),
         )
     };
+    let mut reaped = 0usize;
+    if has_expired {
+        for _ in 0..ZOMBIE_REAP_MAX_CHUNKS_PER_TICK {
+            let (chunk_reaped, has_more, dropped) = {
+                let Ok(mut fs) = state.fs.lock() else {
+                    return reaped;
+                };
+                let (r, more, dropped) =
+                    fs.reap_expired_zombies_bounded(now, ZOMBIE_REAP_CHUNK_LIMIT);
+                active = fs.zombie_active();
+                created = fs.zombie_created();
+                graced = fs.zombie_graced_opens();
+                grace_ms = fs.zombie_grace().as_millis() as u64;
+                (r, more, dropped)
+            };
+            // Free removed `Arc<Inode>` allocations outside `state.fs.lock()`.
+            drop(dropped);
+            reaped += chunk_reaped;
+            if !has_more {
+                break;
+            }
+            std::thread::yield_now();
+        }
+    }
     if reaped == 0 && active == 0 {
-        return;
+        return 0;
     }
     let mut last = state
         .zombie_log
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if last.elapsed() < Duration::from_secs(5) {
-        return;
+        return reaped;
     }
     *last = Instant::now();
     eprintln!(
         "dtfs zombie active={active} created={created} graced_opens={graced} reaped={reaped} grace_ms={grace_ms}"
     );
+    reaped
 }
 /// Delay before the next periodic checkpoint attempt after `consecutive`
 /// back-to-back failures: exponential from the configured interval, capped at
@@ -4650,6 +5548,41 @@ fn run() -> Result<()> {
     let mut cfg = cfg;
     cfg.limits.zombie_grace_ms = cfg.zombie_grace_ms;
     apply_profile(&mut cfg)?;
+    if cfg.metadata_only {
+        cfg.direct_bos = true;
+        cfg.limits.hot_bytes = cfg.limits.hot_bytes.min(32 * 1024 * 1024);
+        // S-P1-3: Raise metadata_only inflight cap from 32 MiB to 256 MiB so
+        // high-concurrency Direct-BOS commit batches and 20 GiB uploads are
+        // not artificially throttled.
+        cfg.limits.inflight_bytes = cfg.limits.inflight_bytes.min(256 * 1024 * 1024);
+        cfg.limits.max_request_bytes = cfg
+            .limits
+            .max_request_bytes
+            .min(cfg.limits.inflight_bytes as usize);
+        cfg.raw_write_wait_ms = 0;
+        cfg.raw_extent_upload_workers = 0;
+        cfg.limits.volatile_packed_writes = false;
+        cfg.limits.volatile_raw_extents = false;
+    }
+    if cfg.direct_bos {
+        if cfg.gc.sweep_data {
+            cfg.gc.grace_seconds = cfg
+                .gc
+                .grace_seconds
+                .max(dtfs_core::direct::DIRECT_MIN_GC_GRACE_SECS);
+        }
+        eprintln!(
+            "dtfs direct-bos: enabled=true metadata_only={} gc_grace_secs={}",
+            cfg.metadata_only, cfg.gc.grace_seconds
+        );
+    }
+    let direct_layout = direct_api::build_storage_layout(
+        &bytes,
+        cfg.local_backend.as_deref(),
+        cfg.gc.grace_seconds,
+        cfg.metadata_only,
+    )?;
+    let mut direct = direct_api::DirectApi::new(cfg.direct_bos, cfg.metadata_only, direct_layout);
     // Profile floors mutate Limits, so validate the final budgets and enforce
     // the runtime ledger before any allocation starts.
     cfg.limits.validate()?;
@@ -4766,6 +5699,7 @@ fn run() -> Result<()> {
         cfg.limits.disk_physical_bytes,
     )?);
     chunks.set_verify_reads(cfg.limits.verify_reads);
+    direct.set_chunks(chunks.clone());
     let peer = peer::Peer::new(roles, chunks.clone()).with_socket_pin_budget(cfg.limits.hot_bytes);
     // Admission v2: one resolution drives both gates — the controller's
     // reject stage and the core durability backstop that would otherwise
@@ -4779,6 +5713,7 @@ fn run() -> Result<()> {
     limits.checkpoint_segment_inodes = cfg.checkpoint_segment_inodes;
     limits.checkpoint_segment_parallel = cfg.checkpoint_segment_parallel;
     let mut filesystem = Fs::new(chunks.clone(), limits)?;
+    filesystem.set_metadata_only(cfg.metadata_only);
     // A08 durable-root publication fencing: install the configured policy
     // before the capability probe and before any checkpoint can publish.
     cfg.fencing.validate()?;
@@ -4977,6 +5912,9 @@ fn run() -> Result<()> {
         .transpose()?;
     let external_close_seq = filesystem.external_close_seq();
     let state = Arc::new(State {
+        direct,
+        coherence: Arc::new(coherence::CoherenceHub::new()),
+        sync_recall_gate: Arc::new(coherence::SyncRecallGate::new(cfg.workers)),
         peer,
         peer_write,
         raw_extent_uploads,
@@ -5125,6 +6063,13 @@ fn run() -> Result<()> {
     if let Some(addr) = cfg.fuse_listen.as_deref().filter(|addr| !addr.is_empty()) {
         fuse_grpc::start(addr, state.clone(), cfg.max_connections)?;
     }
+    if let Some(addr) = cfg
+        .coherence_listen
+        .as_deref()
+        .filter(|addr| !addr.is_empty())
+    {
+        coherence::start(addr, state.clone(), cfg.max_connections)?;
+    }
     let (tx, rx) = mpsc::sync_channel::<TcpStream>((cfg.workers * 4).max(256));
     let rx = Arc::new(Mutex::new(rx));
     let idle = Arc::new(http_idle::IdleConnections::new(
@@ -5163,10 +6108,11 @@ fn run() -> Result<()> {
                 None
             };
             if let Some(lane) = raw_lane.as_ref().filter(|_| {
-                request.is_write_batch()
-                    || request
-                        .raw_io
-                        .is_some_and(|io| io.operation == raw_io::Operation::Write)
+                !state.direct.metadata_only
+                    && (request.is_write_batch()
+                        || request
+                            .raw_io
+                            .is_some_and(|io| io.operation == raw_io::Operation::Write))
             }) {
                 let user = match account(&state, &request) {
                     Ok(account) => account.id,
@@ -5233,6 +6179,8 @@ fn run() -> Result<()> {
                 std::thread::sleep(Duration::from_secs(1));
                 let _ = claim::reclaim_expired_claims(&state);
                 expire_zombies(&state);
+                state.coherence.expire_sessions();
+                state.coherence.try_repromote_idle(&state.fs);
             })?;
     }
     if !roles.data_only && cfg.gc.interval_seconds != 0 {
@@ -5368,6 +6316,9 @@ pub(crate) mod test_support {
         let peer = peer::Peer::new(peer::Roles::default(), fs.chunks.clone());
         let external_close_seq = fs.external_close_seq();
         State {
+            direct: direct_api::DirectApi::disabled(),
+            coherence: Arc::new(coherence::CoherenceHub::new()),
+            sync_recall_gate: Arc::new(coherence::SyncRecallGate::new(8)),
             peer,
             peer_write: None,
             raw_extent_uploads: None,
@@ -5901,7 +6852,6 @@ mod http_tests {
     }
 
     #[test]
-    #[test]
     fn gc_protects_inflight_segments_of_failed_publish() {
         let dir = std::env::temp_dir().join(format!(
             "dtfs-gc-inflight-{}-{}",
@@ -6385,6 +7335,7 @@ mod http_tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    #[test]
     fn checkpoint_interval_defaults_and_rejects_outside_bounds() {
         let base = json!({"listen":"127.0.0.1:0","cache_dir":"/private/cache","local_backend":"/private/objects","users":[]});
         let legacy: Config = serde_json::from_value(base.clone()).unwrap();
@@ -7626,5 +8577,624 @@ mod a05_local_only_tests {
         state.checkpoint_disabled = true;
         let fs = state.fs.read().unwrap();
         assert!(admit_write(&state, &fs, "native", 1).is_ok());
+    }
+
+    #[test]
+    fn coherence_listen_is_accounted_in_memory_ledger_and_fits_perf() {
+        let mut base_val = json!({
+            "listen": "127.0.0.1:0",
+            "cache_dir": "/private/cache",
+            "local_backend": "/private/objects",
+            "users": [],
+            "profile": "performance"
+        });
+        base_val["limits"] = serde_json::to_value(Limits::default()).unwrap();
+        let mut cfg_off: Config = serde_json::from_value(base_val.clone()).unwrap();
+        apply_profile(&mut cfg_off).unwrap();
+        let ledger_off = MemoryLedger::new(&cfg_off);
+
+        base_val["coherence_listen"] = json!("127.0.0.1:19945");
+        let mut cfg_on: Config = serde_json::from_value(base_val).unwrap();
+        apply_profile(&mut cfg_on).unwrap();
+        let ledger_on = MemoryLedger::new(&cfg_on);
+
+        assert_eq!(
+            ledger_on.runtime - ledger_off.runtime,
+            coherence::COHERENCE_RUNTIME_THREADS * RUNTIME_STACK_BYTES
+        );
+        assert!(ledger_on.fits(), "{}", ledger_on.render("performance"));
+    }
+
+    #[test]
+    fn legacy_s3_data_ops_return_501_when_metadata_only_is_true() {
+        use dtfs_core::direct::{DirectStorageLayout, DIRECT_MAX_PACK_BYTES, DIRECT_MIN_GC_GRACE_SECS};
+        use hmac::{Hmac, Mac};
+
+        let f = fixture();
+        let mut state = test_support::state(
+            Fs::new(
+                Arc::new(
+                    Chunks::new(
+                        f.dir.join("s3-501-cache"),
+                        f.backend.clone(),
+                        f.limits.hot_bytes,
+                        f.limits.disk_bytes,
+                    )
+                    .unwrap(),
+                ),
+                f.limits.clone(),
+            )
+            .unwrap(),
+            &f.limits,
+        );
+        state.direct = direct_api::DirectApi::new(
+            true,
+            true,
+            DirectStorageLayout {
+                layout_epoch: 1,
+                chunk_bytes: dtfs_core::model::CHUNK,
+                max_pack_bytes: DIRECT_MAX_PACK_BYTES,
+                gc_grace_seconds: DIRECT_MIN_GC_GRACE_SECS,
+                metadata_only: true,
+                targets: Vec::new(),
+                local_backend: None,
+            },
+        );
+        state.accounts.push(Account {
+            username: "ak".into(),
+            password: "pw".into(),
+            token: Some("tok".into()),
+            s3_secret: Some("sk".into()),
+            id: Identity::root(),
+        });
+        {
+            let mut fs = state.fs.lock().unwrap();
+            fs.create("/b", Kind::Dir, 0o755, &Identity::root(), None)
+                .unwrap();
+        }
+
+        fn signed_s3_req(method: &str, path: &str, body: &[u8]) -> Request {
+            type HmacSha256 = Hmac<Sha256>;
+            fn hmac_sha(key: &[u8], data: &[u8]) -> Vec<u8> {
+                let mut m = HmacSha256::new_from_slice(key).unwrap();
+                m.update(data);
+                m.finalize().into_bytes().to_vec()
+            }
+            let now = time::OffsetDateTime::now_utc();
+            let amz_date = now
+                .format(&time::macros::format_description!(
+                    "[year][month][day]T[hour][minute][second]Z"
+                ))
+                .unwrap();
+            let day = &amz_date[..8];
+            let payload_hash = hex::encode(Sha256::digest(body));
+            let (raw_path, raw_query) = path.split_once('?').unwrap_or((path, ""));
+            let mut pairs: Vec<(&str, &str)> = if raw_query.is_empty() {
+                vec![]
+            } else {
+                raw_query
+                    .split('&')
+                    .map(|p| p.split_once('=').unwrap_or((p, "")))
+                    .collect()
+            };
+            pairs.sort();
+            let canon_query = pairs
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("&");
+            let canon_headers =
+                format!("host:localhost\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
+            let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+            let canon_req = format!(
+                "{method}\n{raw_path}\n{canon_query}\n{canon_headers}\n{signed_headers}\n{payload_hash}"
+            );
+            let scope = format!("{day}/us-east-1/s3/aws4_request");
+            let sts = format!(
+                "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+                hex::encode(Sha256::digest(canon_req.as_bytes()))
+            );
+            let k_date = hmac_sha(b"AWS4sk", day.as_bytes());
+            let k_region = hmac_sha(&k_date, b"us-east-1");
+            let k_service = hmac_sha(&k_region, b"s3");
+            let k_signing = hmac_sha(&k_service, b"aws4_request");
+            let sig = hex::encode(hmac_sha(&k_signing, sts.as_bytes()));
+            let auth = format!(
+                "AWS4-HMAC-SHA256 Credential=ak/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
+            );
+            let headers = BTreeMap::from([
+                ("host".into(), "localhost".into()),
+                ("x-amz-content-sha256".into(), payload_hash),
+                ("x-amz-date".into(), amz_date),
+                ("authorization".into(), auth),
+            ]);
+            Request {
+                method: method.into(),
+                path: path.into(),
+                headers,
+                body: body.to_vec(),
+                raw_io: None,
+            }
+        }
+
+        let run_req = |method: &str, path: &str, body: &[u8]| -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = std::thread::spawn(move || {
+                let mut s = TcpStream::connect(addr).unwrap();
+                let mut buf = String::new();
+                s.read_to_string(&mut buf).unwrap();
+                buf
+            });
+            let (mut srv, _) = listener.accept().unwrap();
+            let mut req = signed_s3_req(method, path, body);
+            handle(&state, &mut req, &mut srv, false).unwrap();
+            drop(srv);
+            client.join().unwrap()
+        };
+
+        for (method, path, body) in [
+            ("PUT", "/b/obj.bin", b"hello".as_slice()),
+            ("GET", "/b/obj.bin", b"".as_slice()),
+            ("PUT", "/b/obj.bin?partNumber=1&uploadId=u1", b"part".as_slice()),
+            ("POST", "/b/obj.bin?uploadId=u1", b"<CompleteMultipartUpload/>".as_slice()),
+        ] {
+            let resp = run_req(method, path, body);
+            assert!(
+                resp.starts_with("HTTP/1.1 501 "),
+                "expected 501 for {method} {path}, got: {resp}"
+            );
+            assert!(resp.contains("NotImplemented"));
+            assert!(resp.contains("route S3 traffic to dtfs-s3 gateway"));
+        }
+
+        // Pure-metadata ListBuckets (GET /) still returns 200 OK
+        let list_resp = run_req("GET", "/", b"");
+        assert!(
+            list_resp.starts_with("HTTP/1.1 200 "),
+            "expected 200 for ListBuckets, got: {list_resp}"
+        );
+    }
+
+    #[test]
+    fn s_p0_7_space_freeing_ops_break_efbig_retry_gate_and_http_events_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "dtfs-s-p0-7-admit-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let limits = Limits::default();
+        let backend = Arc::new(FileBackend::new(dir.join("objects")).unwrap());
+        let chunks = Arc::new(
+            Chunks::new(
+                dir.join("cache"),
+                backend,
+                limits.hot_bytes,
+                limits.disk_bytes,
+            )
+            .unwrap(),
+        );
+        let fs = Fs::new(chunks, limits.clone()).unwrap();
+        let mut state = test_support::state(fs, &limits);
+        state.accounts.push(Account {
+            username: "root".into(),
+            password: "pw".into(),
+            token: Some("p07-tok".into()),
+            s3_secret: None,
+            id: Identity::root(),
+        });
+        let root = Identity::root();
+        let state = Arc::new(state);
+
+        // 1. Seed a file, then arm EFBIG checkpoint_retry_gate + dirty-age backpressure.
+        let file_ino = {
+            let mut fs = state.fs.lock().unwrap();
+            let ino = fs.create("/victim", Kind::File, 0o644, &root, None).unwrap().ino;
+            fs.write(ino, 0, b"payload-bytes", &root, None).unwrap();
+            ino
+        };
+        let failed_gen = state.fs.read().unwrap().tree().generation;
+        state
+            .checkpoint_failed_generation
+            .store(failed_gen, Ordering::Relaxed);
+        *state.checkpoint_retry_gate.lock().unwrap() = Some((
+            Instant::now() + Duration::from_secs(60),
+            Error::new(libc::EFBIG, "metadata checkpoint exceeds budget"),
+        ));
+        state.admission.observe(
+            failed_gen,
+            0,
+            Instant::now() - Duration::from_secs(3600),
+        );
+
+        // 2. Non-space-freeing ops are still backpressured, while ALL space-freeing ops are admitted!
+        {
+            let fs = state.fs.read().unwrap();
+            assert_eq!(admit_write(&state, &fs, "write", file_ino).unwrap_err().code, libc::EBUSY);
+            assert_eq!(admit_write(&state, &fs, "create", 1).unwrap_err().code, libc::EBUSY);
+            for exempt in [
+                "unlink",
+                "rmdir",
+                "remove_tree",
+                "delete_s3_object",
+                "delete_objects",
+                "delete_bucket",
+                "direct_s3_delete_object",
+                "direct_s3_delete_objects",
+                "direct_s3_delete_bucket",
+                "stage_abort_direct",
+                "truncate_shrink",
+            ] {
+                assert!(
+                    admit_write(&state, &fs, exempt, file_ino).is_ok(),
+                    "space-freeing op `{exempt}` must not be deadlocked by EFBIG/dirty-age gate"
+                );
+            }
+        }
+        assert!(mutating("remove_tree"));
+
+        // 3. Before deleting, checkpoint_retry_gate_error returns Some(EFBIG).
+        assert_eq!(
+            checkpoint_retry_gate_error(&state).unwrap().code,
+            libc::EFBIG
+        );
+
+        // 4. Shrinking truncate via HTTP RPC succeeds even while dirty-age/EFBIG gate is armed!
+        let run_rpc = |body: Value| -> (String, Value) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = std::thread::spawn(move || {
+                let mut s = TcpStream::connect(addr).unwrap();
+                let mut buf = String::new();
+                s.read_to_string(&mut buf).unwrap();
+                buf
+            });
+            let (mut srv, _) = listener.accept().unwrap();
+            let payload = serde_json::to_vec(&body).unwrap();
+            let mut req = Request {
+                method: "POST".into(),
+                path: "/api/v1/rpc".into(),
+                headers: BTreeMap::from([
+                    ("host".into(), "localhost".into()),
+                    ("authorization".into(), "Bearer p07-tok".into()),
+                    ("content-type".into(), "application/json".into()),
+                ]),
+                body: payload,
+                raw_io: None,
+            };
+            handle(&state, &mut req, &mut srv, false).unwrap();
+            drop(srv);
+            let resp = client.join().unwrap();
+            let parsed: Value = serde_json::from_str(resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+            (resp, parsed)
+        };
+
+        let (_, trunc_res) = run_rpc(json!({
+            "op": "truncate",
+            "args": { "ino": file_ino, "size": 0 }
+        }));
+        assert_eq!(trunc_res["ok"], json!(true));
+
+        // 5. Generation advanced -> checkpoint_retry_gate_error clears IMMEDIATELY without waiting 60s!
+        assert!(
+            checkpoint_retry_gate_error(&state).is_none(),
+            "EFBIG retry gate must clear as soon as a space-freeing op advances generation"
+        );
+        state.admission.observe(0, 0, Instant::now());
+
+        // 6. HTTP create_open emits coherence event with actual `stat.ino` (not 0),
+        // and HTTP rename emits EntryChanged for BOTH old_parent and new_parent!
+        {
+            let mut fs = state.fs.lock().unwrap();
+            fs.create("/d1", Kind::Dir, 0o755, &root, None).unwrap();
+            fs.create("/d2", Kind::Dir, 0o755, &root, None).unwrap();
+        }
+        let d1_ino = state.fs.read().unwrap().resolve("/d1", &root).unwrap();
+        let d2_ino = state.fs.read().unwrap().resolve("/d2", &root).unwrap();
+        let seq0 = state.coherence.current_seq();
+        let (_, co_res) = run_rpc(json!({
+            "op": "create_open",
+            "args": { "path": "/d1/item.txt", "mode": 0o644, "flags": libc::O_CREAT | libc::O_RDWR }
+        }));
+        assert_eq!(co_res["ok"], json!(true));
+        let created_ino = co_res["result"]["stat"]["ino"].as_u64().unwrap();
+        assert!(created_ino > 0);
+        let evs_co = state.coherence.poll_events(99, seq0);
+        assert!(
+            evs_co.events.iter().any(|e| e.ino == created_ino && e.parent_ino == d1_ino),
+            "HTTP create_open must emit real stat.ino in EntryChanged event"
+        );
+
+        let seq1 = state.coherence.current_seq();
+        let (_, ren_res) = run_rpc(json!({
+            "op": "rename",
+            "args": { "source": "/d1/item.txt", "target": "/d2/moved.txt", "flags": 0 }
+        }));
+        assert_eq!(ren_res["ok"], json!(true));
+        let evs_ren = state.coherence.poll_events(99, seq1);
+        assert!(
+            evs_ren.events.iter().any(|e| {
+                e.kind == dtfs_core::direct::CoherenceEventKind::EntryChanged
+                    && e.parent_ino == d1_ino
+                    && e.name.as_deref() == Some("item.txt")
+            }),
+            "HTTP rename must emit EntryChanged for old_parent"
+        );
+        assert!(
+            evs_ren.events.iter().any(|e| {
+                e.kind == dtfs_core::direct::CoherenceEventKind::EntryChanged
+                    && e.parent_ino == d2_ino
+                    && e.name.as_deref() == Some("moved.txt")
+            }),
+            "HTTP rename must emit EntryChanged for new_parent"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave3_data_gc_once_off_lock_skips_second_walk_when_unchanged_and_rechecks_on_mutation() {
+        let dir = std::env::temp_dir().join(format!(
+            "dtfs-wave3-offlock-gc-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = Arc::new(FileBackend::new(dir.join("objects")).unwrap());
+        let limits = Limits::default();
+        let chunks = Arc::new(
+            Chunks::new(
+                dir.join("cache"),
+                backend.clone(),
+                limits.hot_bytes,
+                limits.disk_bytes,
+            )
+            .unwrap(),
+        );
+        let mut fs = Fs::new(chunks, limits.clone()).unwrap();
+        let root = Identity::root();
+        let live_ino = fs
+            .create("/live.bin", Kind::File, 0o644, &root, None)
+            .unwrap()
+            .ino;
+        let live_payload = b"wave3-live-chunk-payload";
+        fs.write(live_ino, 0, live_payload, &root, None).unwrap();
+        let live_digest = dtfs_core::storage::digest(live_payload);
+        let live_key = format!("chunks/{live_digest}");
+        backend.put(&live_key, live_payload).unwrap();
+
+        // Seed two orphan backend chunk objects (not referenced by `fs`).
+        let dead1_payload = b"wave3-orphan-dead-1";
+        let dead1_digest = dtfs_core::storage::digest(dead1_payload);
+        let dead1_key = format!("chunks/{dead1_digest}");
+        backend.put(&dead1_key, dead1_payload).unwrap();
+
+        let revived_payload = b"wave3-orphan-revived-mid-gc";
+        let revived_digest = dtfs_core::storage::digest(revived_payload);
+        let revived_key = format!("chunks/{revived_digest}");
+        backend.put(&revived_key, revived_payload).unwrap();
+
+        let state = Arc::new(test_support::state(fs, &limits));
+        let gc = GcConfig {
+            interval_seconds: 1,
+            dry_run: false,
+            batch: 64,
+            retain_roots: 2,
+            grace_seconds: 0,
+            shadow_first_cycle: false,
+            sweep_data: true,
+            data_batch: 64,
+        };
+
+        // 1. Unchanged `tree_generation`: `data_gc_once` deletes both orphans,
+        //    preserves live chunk, and skips the 2nd full tree walk (1 derive call).
+        let derives_before = DATA_GC_OFF_LOCK_DERIVES.load(Ordering::Relaxed);
+        data_gc_once(&state, backend.as_ref(), &gc, false).unwrap();
+        let derives_after_unchanged = DATA_GC_OFF_LOCK_DERIVES.load(Ordering::Relaxed);
+        assert_eq!(
+            derives_after_unchanged - derives_before,
+            1,
+            "unchanged tree_generation must skip the 2nd full live-set walk"
+        );
+        assert!(backend.exists(&live_key).unwrap());
+        assert!(!backend.exists(&dead1_key).unwrap());
+        assert!(!backend.exists(&revived_key).unwrap());
+
+        // 2. Concurrent mutation between Phase 1 and Phase 2:
+        //    re-seed a dead chunk + a chunk that gets newly referenced inside the hook
+        //    via `state.fs.lock()` (proving `state.fs` is NOT locked during GC!).
+        backend.put(&dead1_key, dead1_payload).unwrap();
+        backend.put(&revived_key, revived_payload).unwrap();
+        let hook_state = Arc::clone(&state);
+        *DATA_GC_RECHECK_HOOK.lock().unwrap() = Some(Box::new(move || {
+            // Must acquire `fs.lock()` immediately without blocking on GC.
+            let mut fs = hook_state.fs.try_lock().expect("fs must be unlocked during data_gc_once");
+            let ino = fs
+                .create("/revived.bin", Kind::File, 0o644, &Identity::root(), None)
+                .unwrap()
+                .ino;
+            // Write identical bytes so `tree_generation` bumps and `revived_digest` becomes live.
+            fs.write(ino, 0, revived_payload, &Identity::root(), None)
+                .unwrap();
+        }));
+        let derives_before2 = DATA_GC_OFF_LOCK_DERIVES.load(Ordering::Relaxed);
+        data_gc_once(&state, backend.as_ref(), &gc, false).unwrap();
+        let derives_after_mutated = DATA_GC_OFF_LOCK_DERIVES.load(Ordering::Relaxed);
+        assert_eq!(
+            derives_after_mutated - derives_before2,
+            2,
+            "mutated tree_generation must run a 2nd off-lock live-set walk"
+        );
+        assert!(
+            backend.exists(&revived_key).unwrap(),
+            "chunk revived by concurrent mutation must be preserved by off-lock recheck"
+        );
+        assert!(
+            !backend.exists(&dead1_key).unwrap(),
+            "truly dead chunk must still be deleted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave4_remove_tree_chunked_releases_fs_lock_between_chunks_and_guards_csidata() {
+        let dir = std::env::temp_dir().join(format!(
+            "dtfs-wave4-rm-chunked-{}-{}",
+            std::process::id(),
+            dtfs_core::now_ns()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = Arc::new(FileBackend::new(dir.join("objects")).unwrap());
+        let mut limits = Limits::default();
+        limits.max_inodes = 16_000;
+        let chunks = Arc::new(
+            Chunks::new(
+                dir.join("cache"),
+                backend,
+                limits.hot_bytes,
+                limits.disk_bytes,
+            )
+            .unwrap(),
+        );
+        let fs = Fs::new(chunks, limits.clone()).unwrap();
+        let state = Arc::new(test_support::state(fs, &limits));
+        let root = Identity::root();
+        {
+            let mut fs = state.fs.lock().unwrap();
+            let top = fs
+                .create_node_at(1, "chunk_rm", Kind::Dir, 0o755, 0, None, &root, None)
+                .unwrap();
+            for d in 0..20 {
+                let sub = fs
+                    .create_node_at(
+                        top.ino,
+                        &format!("d{d:02}"),
+                        Kind::Dir,
+                        0o755,
+                        0,
+                        None,
+                        &root,
+                        None,
+                    )
+                    .unwrap();
+                for f in 0..100 {
+                    fs.create_node_at(
+                        sub.ino,
+                        &format!("f{f:03}"),
+                        Kind::File,
+                        0o644,
+                        0,
+                        None,
+                        &root,
+                        None,
+                    )
+                    .unwrap();
+                }
+            }
+            fs.create_node_at(1, ".csidata", Kind::Dir, 0o755, 0, None, &root, None)
+                .unwrap();
+        }
+
+        // Reserved root guard still rejects `/.csidata` with EPERM.
+        assert_eq!(
+            rpc::remove_tree_chunked(&state, &json!({"path": "/.csidata"}), &root)
+                .unwrap_err()
+                .code,
+            libc::EPERM
+        );
+
+        // Concurrent readers can interleave while `remove_tree_chunked` removes 2,000+ files.
+        let done = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicU64::new(0));
+        let reader_state = Arc::clone(&state);
+        let reader_done = Arc::clone(&done);
+        let reader_reads = Arc::clone(&reads);
+        let reader = std::thread::spawn(move || {
+            while !reader_done.load(Ordering::Acquire) {
+                let fs = reader_state.fs.read().unwrap();
+                let _ = fs.tree_generation();
+                reader_reads.fetch_add(1, Ordering::Relaxed);
+                drop(fs);
+                std::thread::yield_now();
+            }
+        });
+
+        rpc::remove_tree_chunked(&state, &json!({"path": "/chunk_rm"}), &root).unwrap();
+        done.store(true, Ordering::Release);
+        reader.join().unwrap();
+
+        let fs = state.fs.read().unwrap();
+        assert_eq!(fs.resolve("/chunk_rm", &root).unwrap_err().code, libc::ENOENT);
+        assert!(fs.resolve("/.csidata", &root).is_ok());
+        drop(fs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave5_expire_zombies_drains_burst_in_bounded_chunks_with_o1_idle_skip() {
+        let dir = std::env::temp_dir().join(format!(
+            "dtfs-wave5-zombie-chunked-{}-{}",
+            std::process::id(),
+            dtfs_core::now_ns()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = Arc::new(FileBackend::new(dir.join("objects")).unwrap());
+        let mut limits = Limits::default();
+        limits.max_inodes = 16_000;
+        limits.zombie_grace_ms = 60_000;
+        let chunks = Arc::new(
+            Chunks::new(
+                dir.join("cache"),
+                backend,
+                limits.hot_bytes,
+                limits.disk_bytes,
+            )
+            .unwrap(),
+        );
+        let fs = Fs::new(chunks, limits.clone()).unwrap();
+        let state = Arc::new(test_support::state(fs, &limits));
+        let root = Identity::root();
+        let total = ZOMBIE_REAP_CHUNK_LIMIT * 4 + 37;
+        {
+            let mut fs = state.fs.lock().unwrap();
+            for i in 0..total {
+                let name = format!("z{i:05}");
+                fs.create_node_at(1, &name, Kind::File, 0o644, 0, None, &root, None)
+                    .unwrap();
+                fs.unlink_at(1, &name, false, &root).unwrap();
+            }
+            assert_eq!(fs.zombie_active(), total);
+        }
+
+        // Before grace elapses, expire_zombies_at returns 0 via the O(1) read lock.
+        let now = Instant::now();
+        assert_eq!(expire_zombies_at(&state, now), 0);
+        assert_eq!(state.fs.read().unwrap().zombie_active(), total);
+
+        // Concurrent readers can interleave while expire_zombies_at drains 4+ chunks.
+        let done = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicU64::new(0));
+        let reader_state = Arc::clone(&state);
+        let reader_done = Arc::clone(&done);
+        let reader_reads = Arc::clone(&reads);
+        let reader = std::thread::spawn(move || {
+            while !reader_done.load(Ordering::Acquire) {
+                let fs = reader_state.fs.read().unwrap();
+                let _ = fs.zombie_active();
+                reader_reads.fetch_add(1, Ordering::Relaxed);
+                drop(fs);
+                std::thread::yield_now();
+            }
+        });
+
+        let reaped = expire_zombies_at(&state, now + Duration::from_secs(61));
+        done.store(true, Ordering::Release);
+        reader.join().unwrap();
+
+        assert_eq!(reaped, total);
+        let fs = state.fs.read().unwrap();
+        assert_eq!(fs.zombie_active(), 0);
+        assert_eq!(fs.zombie_reaped(), total as u64);
+        drop(fs);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

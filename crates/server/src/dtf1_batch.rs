@@ -12,7 +12,7 @@
 //! Writes run through the same hot+spill pipeline as HTTP raw writes (metadata
 //! prepare under the authority lock, chunk/disk/backend I/O outside it), so
 //! kernel and FUSE clients share one write path (audit 2026-11-11).
-use super::{lock, native, State};
+use super::{native, State};
 use dtfs_core::{model::Identity, Error, Result};
 use std::{sync::atomic::Ordering, time::Instant};
 
@@ -320,9 +320,11 @@ fn pipeline_write(
     // A21: attribute this item's dedup hits and inbound bytes to (uid, mount).
     let _dedup = super::DedupGuard::new(state, id.uid, mount, data.len() as u64);
     if super::strict_claims_active(state)? {
-        let fs = state.fs.read()?;
-        lock(&state.claims)?.enforce_strict(&*fs, id.uid, mount, &[item.ino])?;
+        state.fs_read_faultable(|fs| {
+            super::transport_claim_gate_for(state, fs, id, mount, &[item.ino])
+        })?;
     }
+    state.prefetch_inodes_faultable(&[item.ino])?;
     super::raw_io::write_with_mtime(
         super::raw_io::DataRequest {
             operation: super::raw_io::Operation::Write,

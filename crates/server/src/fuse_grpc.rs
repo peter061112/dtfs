@@ -11,13 +11,13 @@
 //! EAGAIN/EBUSY remain retryable backpressure for the client.
 use super::{claim_release_rpc, claim_rpc, flush, rpc, State};
 use dtfs_core::{
-    fs::Fs,
-    model::{Acl, Identity, Kind},
+    fs::{ColdOpenOutcome, Fs, HotOrColdInode, ListCookieEntryHotOrCold, ListEntryHotOrCold},
+    model::{Acl, Identity, Inode, Kind},
     Error, Result,
 };
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -37,6 +37,10 @@ const DEFAULT_LIST_BYTES: usize = 64 * 1024;
 const MAX_LIST_BYTES: usize = 1 << 20;
 const DEFAULT_LIST_COOKIE_LIMIT: usize = 1024;
 const MAX_LIST_COOKIE_LIMIT: usize = 4096;
+/// Maximum concurrent open gRPC handles leased to any single mount so one
+/// runaway client cannot exhaust the server-wide `max_handles` table across
+/// 1,000+ concurrent mounts.
+pub(crate) const MAX_GRPC_HANDLES_PER_MOUNT: usize = 4_096;
 /// gRPC calls wait at most this long for the shared fsync lane before the
 /// client receives EBUSY (retryable backpressure), matching native FSYNC.
 #[cfg(not(test))]
@@ -68,6 +72,7 @@ impl tokio_stream::Stream for NoDelayIncoming {
         match self.inner.poll_accept(cx) {
             std::task::Poll::Ready(Ok((stream, _))) => {
                 let _ = stream.set_nodelay(true);
+                crate::set_tcp_keepalive(&stream, 30, 10, 3);
                 std::task::Poll::Ready(Some(Ok(stream)))
             }
             std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Some(Err(err))),
@@ -193,6 +198,9 @@ pub fn start(addr: &str, state: Arc<State>, max_connections: usize) -> Result<()
                 // tonic 0.11 / hyper 0.14 applies adaptive_window after initial_*_window_size
                 // and silently resets both windows back down to 65,535 bytes.
                 let _ = tonic::transport::Server::builder()
+                    .tcp_keepalive(Some(std::time::Duration::from_secs(30)))
+                    .http2_keepalive_interval(Some(std::time::Duration::from_secs(30)))
+                    .http2_keepalive_timeout(Some(std::time::Duration::from_secs(15)))
                     .initial_connection_window_size(Some(16 * 1024 * 1024))
                     .initial_stream_window_size(Some(4 * 1024 * 1024))
                     .concurrency_limit_per_connection(256)
@@ -465,37 +473,244 @@ async fn run_blocking<T: Send + 'static>(
     .map_err(|_| Status::internal("metadata worker failed"))
 }
 
-/// Pure-read RPC: an uncontended shared lock executes inline (no blocking
-/// pool hop), contended reads fall back to the blocking pool. Records the
-/// lock-wait and total service time for the profile matrix.
-async fn read_rpc<T: Send + 'static>(
+/// Zero-lock single-inode point-read RPC:
+/// - Hot inode + uncontended `try_read()` -> executes inline with zero blocking hop.
+/// - Cold inode whose raw page body is already cached in `PageStore`'s raw-body
+///   LRU -> decodes ONLY `ino` inline (~1 µs, zero disk/BOS I/O, zero `fs.write()`,
+///   zero 4,096-inode page promotion).
+/// - Cold inode raw-cache miss or contended lock -> resolves on `spawn_blocking`
+///   via `PageStore::read_cold_inode` strictly off-lock without promoting the page
+///   into `Fs::tree.inodes`.
+async fn read_inode_point_rpc<T: Send + 'static>(
     state: Arc<State>,
     op: GrpcOp,
-    work: impl FnOnce(&Fs) -> Result<T> + Send + 'static,
+    ino: u64,
+    build: impl FnOnce(&Inode) -> Result<T> + Send + 'static,
 ) -> std::result::Result<Result<T>, Status> {
     let started = std::time::Instant::now();
     let lock_started = std::time::Instant::now();
-    match state.fs.try_read() {
+    let initial_cold: Option<(u64, String)> = match state.fs.try_read() {
         Ok(fs) => {
             state.timings.grpc_lock_wait.record(lock_started.elapsed());
             let _inflight = GrpcInflight::new(&state);
-            let result = work(&fs);
-            record_grpc(&state, op, started.elapsed());
-            return Ok(result);
+            match fs.inode_or_cold_ref(ino) {
+                HotOrColdInode::Hot(node) => {
+                    drop(fs);
+                    let res = build(&node);
+                    record_grpc(&state, op, started.elapsed());
+                    return Ok(res);
+                }
+                HotOrColdInode::Missing => {
+                    drop(fs);
+                    record_grpc(&state, op, started.elapsed());
+                    return Ok(Err(Error::new(libc::ENOENT, "inode missing")));
+                }
+                HotOrColdInode::Cold { page_id, digest } => {
+                    drop(fs);
+                    match state
+                        .page_store
+                        .try_read_cold_inode_raw_hit(page_id, &digest, ino)
+                    {
+                        Ok(Some(Some(node))) => {
+                            let res = build(&node);
+                            record_grpc(&state, op, started.elapsed());
+                            return Ok(res);
+                        }
+                        Ok(Some(None)) => {
+                            record_grpc(&state, op, started.elapsed());
+                            return Ok(Err(Error::new(libc::ENOENT, "inode missing")));
+                        }
+                        Err(err) => {
+                            record_grpc(&state, op, started.elapsed());
+                            return Ok(Err(err));
+                        }
+                        Ok(None) => Some((page_id, digest)),
+                    }
+                }
+            }
         }
         Err(std::sync::TryLockError::Poisoned(_)) => {
-            return Ok(Err(Error::new(libc::EIO, "metadata lock poisoned")))
+            return Ok(Err(Error::new(libc::EIO, "metadata lock poisoned")));
         }
-        Err(std::sync::TryLockError::WouldBlock) => {}
-    }
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
+
     let state2 = Arc::clone(&state);
     let out = tokio::task::spawn_blocking(move || -> Result<T> {
         let _inflight = GrpcInflight::new(&state2);
-        let lock_started = std::time::Instant::now();
-        let fs = state2.fs.read()?;
-        state2.timings.grpc_lock_wait.record(lock_started.elapsed());
-        let result = work(&fs);
+        let result = (|| -> Result<T> {
+            let (page_id, digest) = if let Some(cold) = initial_cold {
+                cold
+            } else {
+                let lock_started = std::time::Instant::now();
+                let fs = state2.fs.read()?;
+                state2.timings.grpc_lock_wait.record(lock_started.elapsed());
+                match fs.inode_or_cold_ref(ino) {
+                    HotOrColdInode::Hot(node) => {
+                        drop(fs);
+                        return build(&node);
+                    }
+                    HotOrColdInode::Missing => {
+                        return Err(Error::new(libc::ENOENT, "inode missing"));
+                    }
+                    HotOrColdInode::Cold { page_id, digest } => (page_id, digest),
+                }
+            };
+            let node = state2
+                .page_store
+                .read_cold_inode(page_id, &digest, ino)?
+                .ok_or_else(|| Error::new(libc::ENOENT, "inode missing"))?;
+            build(&node)
+        })();
         record_grpc(&state2, op, started.elapsed());
+        result
+    })
+    .await
+    .map_err(|_| Status::internal("metadata worker failed"))?;
+    Ok(out)
+}
+
+/// Zero-lock cold-child `lookup` RPC: validates parent directory kind/ACL/child
+/// mapping under brief `fs.read()`, faulting ONLY `parent` if `parent` itself is
+/// cold, and point-reads cold children off-lock via `PageStore` without promoting
+/// the child's 4,096-inode page into `Fs::tree.inodes`.
+async fn read_lookup_point_rpc(
+    state: Arc<State>,
+    parent: u64,
+    raw_name: Vec<u8>,
+    id: Identity,
+) -> std::result::Result<Result<pb::LookupReply>, Status> {
+    let started = std::time::Instant::now();
+    let entry = match name(&raw_name) {
+        Ok(entry) => entry,
+        Err(err) => {
+            record_grpc(&state, GrpcOp::Lookup, started.elapsed());
+            return Ok(Err(err));
+        }
+    };
+
+    enum InlineLookup {
+        Contended,
+        ParentFault(Vec<(u64, String)>),
+        ColdChild {
+            child_ino: u64,
+            page_id: u64,
+            digest: String,
+        },
+    }
+
+    let lock_started = std::time::Instant::now();
+    let next = match state.fs.try_read() {
+        Ok(fs) => {
+            state.timings.grpc_lock_wait.record(lock_started.elapsed());
+            let _inflight = GrpcInflight::new(&state);
+            match fs.lookup_child_ino_or_cold(parent, &entry, &id) {
+                Ok((_, HotOrColdInode::Hot(child))) => {
+                    drop(fs);
+                    let reply = pb::LookupReply {
+                        stat: Some(stat_message_from_inode(&child)),
+                        ..Default::default()
+                    };
+                    record_grpc(&state, GrpcOp::Lookup, started.elapsed());
+                    return Ok(Ok(reply));
+                }
+                Ok((_, HotOrColdInode::Missing)) => {
+                    drop(fs);
+                    record_grpc(&state, GrpcOp::Lookup, started.elapsed());
+                    return Ok(Err(Error::new(libc::ENOENT, "inode missing")));
+                }
+                Ok((child_ino, HotOrColdInode::Cold { page_id, digest })) => {
+                    drop(fs);
+                    match state
+                        .page_store
+                        .try_read_cold_inode_raw_hit(page_id, &digest, child_ino)
+                    {
+                        Ok(Some(Some(child))) => {
+                            let reply = pb::LookupReply {
+                                stat: Some(stat_message_from_inode(&child)),
+                                ..Default::default()
+                            };
+                            record_grpc(&state, GrpcOp::Lookup, started.elapsed());
+                            return Ok(Ok(reply));
+                        }
+                        Ok(Some(None)) => {
+                            record_grpc(&state, GrpcOp::Lookup, started.elapsed());
+                            return Ok(Err(Error::new(libc::ENOENT, "inode missing")));
+                        }
+                        Err(err) => {
+                            record_grpc(&state, GrpcOp::Lookup, started.elapsed());
+                            return Ok(Err(err));
+                        }
+                        Ok(None) => InlineLookup::ColdChild {
+                            child_ino,
+                            page_id,
+                            digest,
+                        },
+                    }
+                }
+                Err(err) if err.is_page_fault() => {
+                    InlineLookup::ParentFault(err.fault_pages().to_vec())
+                }
+                Err(err) => {
+                    drop(fs);
+                    record_grpc(&state, GrpcOp::Lookup, started.elapsed());
+                    return Ok(Err(err));
+                }
+            }
+        }
+        Err(std::sync::TryLockError::Poisoned(_)) => {
+            return Ok(Err(Error::new(libc::EIO, "metadata lock poisoned")));
+        }
+        Err(std::sync::TryLockError::WouldBlock) => InlineLookup::Contended,
+    };
+
+    let state2 = Arc::clone(&state);
+    let out = tokio::task::spawn_blocking(move || -> Result<pb::LookupReply> {
+        let _inflight = GrpcInflight::new(&state2);
+        let result = (|| -> Result<pb::LookupReply> {
+            let (child_ino, page_id, digest) = match next {
+                InlineLookup::ColdChild {
+                    child_ino,
+                    page_id,
+                    digest,
+                } => (child_ino, page_id, digest),
+                other => {
+                    if let InlineLookup::ParentFault(faults) = other {
+                        state2.resolve_cold_page_faults(&faults)?;
+                    }
+                    let lock_started = std::time::Instant::now();
+                    let mut recorded_lock = false;
+                    let (child_ino, state_ref) = state2.fs_read_faultable(|fs| {
+                        if !recorded_lock {
+                            state2.timings.grpc_lock_wait.record(lock_started.elapsed());
+                            recorded_lock = true;
+                        }
+                        fs.lookup_child_ino_or_cold(parent, &entry, &id)
+                    })?;
+                    match state_ref {
+                        HotOrColdInode::Hot(child) => {
+                            return Ok(pb::LookupReply {
+                                stat: Some(stat_message_from_inode(&child)),
+                                ..Default::default()
+                            });
+                        }
+                        HotOrColdInode::Missing => {
+                            return Err(Error::new(libc::ENOENT, "inode missing"));
+                        }
+                        HotOrColdInode::Cold { page_id, digest } => (child_ino, page_id, digest),
+                    }
+                }
+            };
+            let child = state2
+                .page_store
+                .read_cold_inode(page_id, &digest, child_ino)?
+                .ok_or_else(|| Error::new(libc::ENOENT, "inode missing"))?;
+            Ok(pb::LookupReply {
+                stat: Some(stat_message_from_inode(&child)),
+                ..Default::default()
+            })
+        })();
+        record_grpc(&state2, GrpcOp::Lookup, started.elapsed());
         result
     })
     .await
@@ -574,41 +789,53 @@ enum PendingHandleOp {
 }
 
 /// Mutating RPC: an uncontended exclusive lock executes inline (no blocking
-/// pool hop), contended writes fall back to the blocking pool. Any collected
+/// pool hop), contended writes or cold-page faults fall back to the blocking
+/// pool where faults are resolved off-lock before retrying. Any collected
 /// `PendingCoherenceEvent`s are emitted strictly AFTER releasing `fs.lock()`.
 async fn write_rpc<T: Send + 'static>(
     state: Arc<State>,
     op: GrpcOp,
-    work: impl FnOnce(&mut Fs, &mut Vec<PendingCoherenceEvent>) -> Result<T> + Send + 'static,
+    mut work: impl FnMut(&mut Fs, &mut Vec<PendingCoherenceEvent>) -> Result<T> + Send + 'static,
 ) -> std::result::Result<Result<T>, Status> {
     let started = std::time::Instant::now();
     let lock_started = std::time::Instant::now();
-    match state.fs.try_lock() {
+    let initial_fault: Option<Vec<(u64, String)>> = match state.fs.try_lock() {
         Ok(mut fs) => {
             state.timings.grpc_lock_wait.record(lock_started.elapsed());
             let _inflight = GrpcInflight::new(&state);
             let mut pending = Vec::new();
-            let result = work(&mut fs, &mut pending);
-            drop(fs);
-            emit_pending_coherence(&state, pending);
-            record_grpc(&state, op, started.elapsed());
-            return Ok(result);
+            match work(&mut fs, &mut pending) {
+                Err(err) if err.is_page_fault() => Some(err.fault_pages().to_vec()),
+                other => {
+                    drop(fs);
+                    emit_pending_coherence(&state, pending);
+                    record_grpc(&state, op, started.elapsed());
+                    return Ok(other);
+                }
+            }
         }
         Err(std::sync::TryLockError::Poisoned(_)) => {
             return Ok(Err(Error::new(libc::EIO, "metadata lock poisoned")))
         }
-        Err(std::sync::TryLockError::WouldBlock) => {}
-    }
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
     let state2 = Arc::clone(&state);
     let out = tokio::task::spawn_blocking(move || -> Result<T> {
         let _inflight = GrpcInflight::new(&state2);
+        if let Some(faults) = initial_fault {
+            state2.resolve_cold_page_faults(&faults)?;
+        }
         let lock_started = std::time::Instant::now();
+        let mut recorded_lock = false;
         let mut pending = Vec::new();
-        let result = {
-            let mut fs = state2.fs.lock()?;
-            state2.timings.grpc_lock_wait.record(lock_started.elapsed());
-            work(&mut fs, &mut pending)
-        };
+        let result = state2.fs_write_faultable(|fs| {
+            if !recorded_lock {
+                state2.timings.grpc_lock_wait.record(lock_started.elapsed());
+                recorded_lock = true;
+            }
+            pending.clear();
+            work(fs, &mut pending)
+        });
         emit_pending_coherence(&state2, pending);
         record_grpc(&state2, op, started.elapsed());
         result
@@ -648,10 +875,13 @@ fn stat_from_parts(stat: &dtfs_core::model::Stat, generation: u64, xattr_hint: u
     }
 }
 
-fn stat_message(fs: &Fs, ino: u64) -> Result<pb::Stat> {
-    let node = fs.inode(ino)?;
+fn stat_message_from_inode(node: &Inode) -> pb::Stat {
     let xattr_hint = if node.xattrs.is_empty() { 1 } else { 2 };
-    Ok(stat_from_parts(&node.stat, node.generation, xattr_hint))
+    stat_from_parts(&node.stat, node.generation, xattr_hint)
+}
+
+fn stat_message(fs: &Fs, ino: u64) -> Result<pb::Stat> {
+    Ok(stat_message_from_inode(fs.inode(ino)?))
 }
 
 fn stat_from_value(fs: &Fs, value: &Value) -> Result<pb::Stat> {
@@ -716,8 +946,105 @@ fn child_path(fs: &Fs, parent: u64, name_bytes: &[u8], id: &Identity) -> Result<
 const META_BATCH_MAX_ITEMS: usize = 64;
 const META_BATCH_MAX_BYTES: usize = 256 * 1024;
 
+fn check_grpc_mount_handle_cap(state: &State, lease_mount: u64) -> Result<()> {
+    if lease_mount == 0 {
+        return Ok(());
+    }
+    let handles = crate::lock(&state.grpc_handles)?;
+    if handles.mount_len(lease_mount) >= MAX_GRPC_HANDLES_PER_MOUNT {
+        return Err(Error::new(
+            libc::EMFILE,
+            "per-mount gRPC handle limit exceeded",
+        ));
+    }
+    Ok(())
+}
+
+/// Snapshot per-mount handle counts and closed-fh mount owners strictly BEFORE
+/// acquiring `state.fs.lock()` so `MetadataBatch` preserves the global lock
+/// order (`grpc_handles` never acquired under `fs.lock()`) while accurately
+/// accounting `[Close, CreateOpen]` batches at `MAX_GRPC_HANDLES_PER_MOUNT`.
+fn snapshot_batch_handle_counts(
+    state: &State,
+    mount: u64,
+    request: &pb::MetadataBatchRequest,
+) -> Result<(HashMap<u64, usize>, HashMap<u64, u64>)> {
+    use pb::metadata_op::Op;
+    let has_create_open = request
+        .ops
+        .iter()
+        .any(|op| matches!(op.op.as_ref(), Some(Op::CreateOpen(_))));
+    if !has_create_open {
+        return Ok((HashMap::new(), HashMap::new()));
+    }
+    let handles = crate::lock(&state.grpc_handles)?;
+    let mut counts = HashMap::new();
+    let mut closed_mounts = HashMap::new();
+    for op in &request.ops {
+        match op.op.as_ref() {
+            Some(Op::CreateOpen(r)) => {
+                let lease_mount = if r.mount != 0 { r.mount } else { mount };
+                if lease_mount != 0 {
+                    counts
+                        .entry(lease_mount)
+                        .or_insert_with(|| handles.mount_len(lease_mount));
+                }
+            }
+            Some(Op::Close(r)) => {
+                if let Some(&(m, _)) = handles.get(&r.fh) {
+                    if m != 0 {
+                        closed_mounts.insert(r.fh, m);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((counts, closed_mounts))
+}
+
+fn collect_batch_target_inos(ops: &[pb::MetadataOp]) -> Vec<u64> {
+    let mut inos = Vec::with_capacity(ops.len());
+    for op in ops {
+        if let Some(kind) = op.op.as_ref() {
+            use pb::metadata_op::Op;
+            match kind {
+                Op::CreateOpen(r) => inos.push(r.parent),
+                Op::Mkdir(r) => inos.push(r.parent),
+                Op::Mknod(r) => inos.push(r.parent),
+                Op::Symlink(r) => inos.push(r.parent),
+                Op::Unlink(r) => inos.push(r.parent),
+                Op::Rename(r) => {
+                    inos.push(r.old_parent);
+                    inos.push(r.new_parent);
+                }
+                Op::Link(r) => {
+                    inos.push(r.new_parent);
+                    if r.ino != 0 {
+                        inos.push(r.ino);
+                    }
+                }
+                Op::SetAttr(r) => {
+                    if r.ino != 0 {
+                        inos.push(r.ino);
+                    }
+                }
+                Op::Close(_) => {}
+            }
+        }
+    }
+    inos.retain(|&ino| ino != 0);
+    inos.sort_unstable();
+    inos.dedup();
+    inos
+}
+
+/// Execute `request.ops[*next_idx..]` under an already-held `&mut Fs`.
+/// Returns `Some(fault_pages)` when item `*next_idx` hits an evicted cold page
+/// so the caller can drop `fs.lock()`, fault the pages off-lock, and resume at
+/// `*next_idx` without re-executing earlier completed items.
 #[allow(clippy::too_many_arguments)]
-fn execute_metadata_batch_locked(
+fn execute_metadata_batch_step(
     state: &State,
     fs: &mut Fs,
     id: &Identity,
@@ -725,12 +1052,19 @@ fn execute_metadata_batch_locked(
     hdr_uid: Option<u32>,
     hdr_gid: Option<u32>,
     request: &pb::MetadataBatchRequest,
+    next_idx: &mut usize,
+    results: &mut Vec<pb::MetadataOpResult>,
+    item_errors: &mut u64,
     pending_coherence: &mut Vec<PendingCoherenceEvent>,
     pending_handles: &mut Vec<PendingHandleOp>,
-) -> (Vec<pb::MetadataOpResult>, u64) {
-    let mut results = Vec::with_capacity(request.ops.len());
-    let mut item_errors = 0u64;
-    for op in &request.ops {
+    mount_handle_counts: &mut HashMap<u64, usize>,
+    closed_fh_mounts: &mut HashMap<u64, u64>,
+    allow_fault_pause: bool,
+) -> Option<Vec<(u64, String)>> {
+    while *next_idx < request.ops.len() {
+        let op = &request.ops[*next_idx];
+        let coh_mark = pending_coherence.len();
+        let hdl_mark = pending_handles.len();
         let started = std::time::Instant::now();
         let result = run_metadata_op(
             state,
@@ -742,21 +1076,33 @@ fn execute_metadata_batch_locked(
             op,
             pending_coherence,
             pending_handles,
+            mount_handle_counts,
+            closed_fh_mounts,
         );
-        state.timings.grpc_meta_batch_item.record(started.elapsed());
         match result {
-            Ok(result) => results.push(result),
+            Ok(result) => {
+                state.timings.grpc_meta_batch_item.record(started.elapsed());
+                results.push(result);
+                *next_idx += 1;
+            }
+            Err(error) if allow_fault_pause && error.is_page_fault() => {
+                pending_coherence.truncate(coh_mark);
+                pending_handles.truncate(hdl_mark);
+                return Some(error.fault_pages().to_vec());
+            }
             Err(error) => {
-                item_errors += 1;
+                state.timings.grpc_meta_batch_item.record(started.elapsed());
+                *item_errors += 1;
                 results.push(pb::MetadataOpResult {
                     errno: wire_errno(&error),
                     message: error.message,
                     ..Default::default()
                 });
+                *next_idx += 1;
             }
         }
     }
-    (results, item_errors)
+    None
 }
 
 fn finish_metadata_batch_outside_lock(
@@ -881,7 +1227,15 @@ fn execute_create_open(
         id,
         owner_override,
     )?;
-    let stat = stat_message(&*fs, core_stat.ino)?;
+    let stat = match stat_message(&*fs, core_stat.ino) {
+        Ok(stat) => stat,
+        Err(error) => {
+            if fh != 0 {
+                let _ = fs.close(fh, id);
+            }
+            return Err(error);
+        }
+    };
     if state.coherence.should_emit_mutation(lease_mount) {
         if created {
             let dir_gen = fs.inode(req.parent).map(|n| n.generation).unwrap_or(0);
@@ -1377,6 +1731,8 @@ fn run_metadata_op(
     op: &pb::MetadataOp,
     pending_coherence: &mut Vec<PendingCoherenceEvent>,
     pending_handles: &mut Vec<PendingHandleOp>,
+    mount_handle_counts: &mut HashMap<u64, usize>,
+    closed_fh_mounts: &mut HashMap<u64, u64>,
 ) -> Result<pb::MetadataOpResult> {
     use pb::metadata_op::Op;
     let kind = op
@@ -1387,6 +1743,15 @@ fn run_metadata_op(
     match kind {
         Op::CreateOpen(req) => {
             let lease_mount = if req.mount != 0 { req.mount } else { mount };
+            if lease_mount != 0
+                && mount_handle_counts.get(&lease_mount).copied().unwrap_or(0)
+                    >= MAX_GRPC_HANDLES_PER_MOUNT
+            {
+                return Err(Error::new(
+                    libc::EMFILE,
+                    "per-mount gRPC handle limit exceeded",
+                ));
+            }
             let reply =
                 execute_create_open(state, fs, id, lease_mount, req, pending_coherence)?;
             out.stat = reply.stat;
@@ -1394,6 +1759,8 @@ fn run_metadata_op(
             out.created = reply.created;
             // A3-26: defer handle lease update until after releasing `fs.lock()`.
             if out.fh != 0 && lease_mount != 0 {
+                *mount_handle_counts.entry(lease_mount).or_insert(0) += 1;
+                closed_fh_mounts.insert(out.fh, lease_mount);
                 pending_handles.push(PendingHandleOp::Insert {
                     fh: out.fh,
                     mount: lease_mount,
@@ -1461,8 +1828,20 @@ fn run_metadata_op(
             )?);
         }
         Op::Close(req) => {
-            fs.close(req.fh, id)?;
-            pending_handles.push(PendingHandleOp::Remove(req.fh));
+            let close_res = fs.close(req.fh, id);
+            if close_res.is_ok()
+                || close_res
+                    .as_ref()
+                    .is_err_and(|error| error.code == libc::EBADF)
+            {
+                pending_handles.push(PendingHandleOp::Remove(req.fh));
+                if let Some(m) = closed_fh_mounts.remove(&req.fh) {
+                    if let Some(cnt) = mount_handle_counts.get_mut(&m) {
+                        *cnt = cnt.saturating_sub(1);
+                    }
+                }
+            }
+            close_res?;
         }
     }
     Ok(out)
@@ -1866,9 +2245,9 @@ impl Fuse for FuseService {
         grpc_coherence_gate!(&state, mount, req.ino);
         // `follow` is not part of the JSON stat contract; the daemon resolves
         // symlinks itself (VFS semantics), so it is ignored like JSON stat.
-        let result = read_rpc(Arc::clone(&state), GrpcOp::Stat, move |fs| {
+        let result = read_inode_point_rpc(Arc::clone(&state), GrpcOp::Stat, req.ino, |node| {
             Ok(pb::StatReply {
-                stat: Some(stat_message(fs, req.ino)?),
+                stat: Some(stat_message_from_inode(node)),
                 ..Default::default()
             })
         })
@@ -1886,18 +2265,11 @@ impl Fuse for FuseService {
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
         grpc_coherence_gate!(&state, mount, req.parent);
-        // Direct BTreeMap child lookup under `&Fs` read guard — identical ACL,
-        // parent-dir, and ENOENT semantics as `MetaCache::lookup` without
-        // contending on `MetaCache`'s global mutex.
-        let result = read_rpc(Arc::clone(&state), GrpcOp::Lookup, move |fs| {
-            let entry = name(&req.name)?;
-            let stat = fs.lookup_child(req.parent, &entry, &id)?;
-            Ok(pb::LookupReply {
-                stat: Some(stat_message(fs, stat.ino)?),
-                ..Default::default()
-            })
-        })
-        .await?;
+        // Direct BTreeMap child lookup under `&Fs` read guard with zero-lock
+        // off-lock point-read for cold child inodes — identical ACL, parent-dir,
+        // and ENOENT semantics without contending on `MetaCache` or faulting
+        // 4,096-inode child pages into RAM.
+        let result = read_lookup_point_rpc(Arc::clone(&state), req.parent, req.name, id).await?;
         Ok(Response::new(finish(&state, result)))
     }
 
@@ -1913,29 +2285,94 @@ impl Fuse for FuseService {
         grpc_coherence_gate!(&state, mount, req.ino);
         let reply = run_blocking(Arc::clone(&state), move || {
             let result = (|| -> Result<pb::ListReply> {
-                let fs = state.fs.read()?;
                 let bound = if req.max_bytes == 0 {
                     DEFAULT_LIST_BYTES
                 } else {
                     (req.max_bytes as usize).min(MAX_LIST_BYTES)
                 };
-                // Paged directly from the cache/tree: identical byte
-                // accounting and entry order as `Fs::list_page`, but a
-                // directory larger than the listing cache never rebuilds its
-                // full listing per page (sequential pages resume from a
-                // cursor, so one full readdir is O(N), not O(N^2)).
-                let page = cache.list_page(&fs, req.ino, req.offset, bound, &id)?;
-                let mut entries = Vec::new();
-                for (name, stat) in page {
-                    entries.push(pb::DirEntry {
-                        name: name.into_bytes(),
-                        stat: Some(stat_message(&fs, stat.ino)?),
-                    });
+                enum ListPhase {
+                    Hot(pb::ListReply),
+                    HotOrCold(Vec<ListEntryHotOrCold>),
                 }
-                Ok(pb::ListReply {
-                    entries,
-                    ..Default::default()
-                })
+                let phase = state.fs_read_faultable(|fs| {
+                    if fs.has_cold_pages() {
+                        return fs
+                            .list_page_hot_or_cold(req.ino, req.offset, bound, &id)
+                            .map(ListPhase::HotOrCold);
+                    }
+                    // Paged directly from the cache/tree: identical byte
+                    // accounting and entry order as `Fs::list_page`, but a
+                    // directory larger than the listing cache never rebuilds its
+                    // full listing per page (sequential pages resume from a
+                    // cursor, so one full readdir is O(N), not O(N^2)).
+                    let page = cache.list_page(fs, req.ino, req.offset, bound, &id)?;
+                    let mut entries = Vec::with_capacity(page.len());
+                    for (name, stat) in page {
+                        entries.push(pb::DirEntry {
+                            name: name.into_bytes(),
+                            stat: Some(stat_message(fs, stat.ino)?),
+                        });
+                    }
+                    Ok(ListPhase::Hot(pb::ListReply {
+                        entries,
+                        ..Default::default()
+                    }))
+                })?;
+                match phase {
+                    ListPhase::Hot(reply) => Ok(reply),
+                    ListPhase::HotOrCold(raw_entries) => {
+                        let cold_reqs: Vec<(u64, String, u64)> = raw_entries
+                            .iter()
+                            .filter_map(|e| match e {
+                                ListEntryHotOrCold::Cold {
+                                    child_ino,
+                                    page_id,
+                                    digest,
+                                    ..
+                                } => Some((*page_id, digest.clone(), *child_ino)),
+                                ListEntryHotOrCold::Hot { .. } => None,
+                            })
+                            .collect();
+                        let decoded = if cold_reqs.is_empty() {
+                            HashMap::new()
+                        } else {
+                            state.page_store.read_cold_inodes_batch(&cold_reqs)?
+                        };
+                        let mut entries = Vec::with_capacity(raw_entries.len());
+                        for item in raw_entries {
+                            match item {
+                                ListEntryHotOrCold::Hot {
+                                    name,
+                                    stat,
+                                    generation,
+                                    xattr_hint,
+                                } => {
+                                    entries.push(pb::DirEntry {
+                                        name: name.into_bytes(),
+                                        stat: Some(stat_from_parts(&stat, generation, xattr_hint)),
+                                    });
+                                }
+                                ListEntryHotOrCold::Cold {
+                                    name, child_ino, ..
+                                } => {
+                                    let node = decoded
+                                        .get(&child_ino)
+                                        .and_then(|opt| opt.as_ref())
+                                        .ok_or_else(|| Error::new(libc::ENOENT, "inode missing"))?;
+                                    let (stat, generation, xattr_hint) = Fs::inode_list_meta(node);
+                                    entries.push(pb::DirEntry {
+                                        name: name.into_bytes(),
+                                        stat: Some(stat_from_parts(&stat, generation, xattr_hint)),
+                                    });
+                                }
+                            }
+                        }
+                        Ok(pb::ListReply {
+                            entries,
+                            ..Default::default()
+                        })
+                    }
+                }
             })();
             finish(&state, result)
         })
@@ -1953,6 +2390,9 @@ impl Fuse for FuseService {
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
         let lease_mount = if req.mount != 0 { req.mount } else { mount };
+        if let Err(error) = check_grpc_mount_handle_cap(&state, lease_mount) {
+            return Ok(Response::new(finish(&state, Err(error))));
+        }
         grpc_coherence_gate!(&state, lease_mount, req.parent);
         // Direct-by-inode create_open without path walks or serde Value construction.
         let owner = id.clone();
@@ -1961,14 +2401,28 @@ impl Fuse for FuseService {
             execute_create_open(&gate_state, fs, &id, lease_mount, &req, pending)
         })
         .await?;
-        // A3-26: lease the created handle to the caller's claim mount.
-        if let Ok(reply) = &result {
-            if reply.fh != 0 && lease_mount != 0 {
-                if let Ok(mut handles) = crate::lock(&state.grpc_handles) {
-                    handles.insert(reply.fh, (lease_mount, owner));
+        // A3-26: lease the created handle to the caller's claim/coherence mount.
+        let result = match result {
+            Ok(reply) => {
+                if reply.fh != 0 && lease_mount != 0 {
+                    match crate::lock(&state.grpc_handles) {
+                        Ok(mut handles) => {
+                            handles.insert(reply.fh, (lease_mount, owner));
+                            Ok(reply)
+                        }
+                        Err(error) => {
+                            if let Ok(mut fs) = state.fs.lock() {
+                                let _ = fs.close(reply.fh, &owner);
+                            }
+                            Err(error)
+                        }
+                    }
+                } else {
+                    Ok(reply)
                 }
             }
-        }
+            Err(error) => Err(error),
+        };
         Ok(Response::new(finish(&state, result)))
     }
 
@@ -2067,8 +2521,7 @@ impl Fuse for FuseService {
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
         grpc_coherence_gate!(&state, mount, req.ino);
-        let result = read_rpc(Arc::clone(&state), GrpcOp::Readlink, move |fs| {
-            let node = fs.inode(req.ino)?;
+        let result = read_inode_point_rpc(Arc::clone(&state), GrpcOp::Readlink, req.ino, |node| {
             if node.stat.kind != Kind::Symlink {
                 return Err(Error::new(libc::EINVAL, "not symlink"));
             }
@@ -2090,18 +2543,21 @@ impl Fuse for FuseService {
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
         let lease_mount = if req.mount != 0 { req.mount } else { mount };
+        if let Err(error) = check_grpc_mount_handle_cap(&state, lease_mount) {
+            return Ok(Response::new(finish(&state, Err(error))));
+        }
         grpc_coherence_gate!(&state, lease_mount, req.ino);
         let owner = id.clone();
-        let gate_state = Arc::clone(&state);
-        let result = write_rpc(Arc::clone(&state), GrpcOp::Open, move |fs, pending| {
-            let flags_i32 = req.flags as i32;
-            let access = match flags_i32 & libc::O_ACCMODE {
-                libc::O_RDONLY => 4,
-                libc::O_WRONLY => 2,
-                _ => 6,
-            };
-            let is_trunc = (flags_i32 & libc::O_TRUNC) != 0 && (access & 2) != 0;
-            if is_trunc {
+        let flags_i32 = req.flags as i32;
+        let access = match flags_i32 & libc::O_ACCMODE {
+            libc::O_RDONLY => 4,
+            libc::O_WRONLY => 2,
+            _ => 6,
+        };
+        let is_trunc = (flags_i32 & libc::O_TRUNC) != 0 && (access & 2) != 0;
+        let result = if is_trunc {
+            let gate_state = Arc::clone(&state);
+            write_rpc(Arc::clone(&state), GrpcOp::Open, move |fs, pending| {
                 // `Fs::open()` truncates the inode to 0 when O_TRUNC is combined
                 // with write access: enforce write admission + exclusive claim gate
                 // under `lease_mount` BEFORE truncating!
@@ -2113,31 +2569,221 @@ impl Fuse for FuseService {
                     lease_mount,
                     &[req.ino],
                 )?;
-            }
-            // `writeback` selects an internal daemon handle; the server open
-            // contract carries only ino+flags (the daemon's raw data path owns writeback).
-            let opened = fs.open(req.ino, flags_i32, &id);
-            if opened
-                .as_ref()
-                .is_err_and(|error| error.code == libc::ENOENT)
-            {
-                crate::note_open_ino_enoent_locked(&gate_state, fs, req.ino);
-            }
-            let fh = opened?;
-            if is_trunc && gate_state.coherence.should_emit_mutation(lease_mount) {
-                let new_gen = fs.inode(req.ino).map(|n| n.generation).unwrap_or(0);
-                pending.push(PendingCoherenceEvent::DataChanged {
-                    mount: lease_mount,
-                    ino: req.ino,
-                    new_gen,
-                });
-            }
-            Ok(pb::OpenReply {
-                fh,
-                ..Default::default()
+                let opened = fs.open(req.ino, flags_i32, &id);
+                if opened
+                    .as_ref()
+                    .is_err_and(|error| error.code == libc::ENOENT)
+                {
+                    crate::note_open_ino_enoent_locked(&gate_state, fs, req.ino);
+                }
+                let fh = opened?;
+                if gate_state.coherence.should_emit_mutation(lease_mount) {
+                    let new_gen = fs.inode(req.ino).map(|n| n.generation).unwrap_or(0);
+                    pending.push(PendingCoherenceEvent::DataChanged {
+                        mount: lease_mount,
+                        ino: req.ino,
+                        new_gen,
+                    });
+                }
+                Ok(pb::OpenReply {
+                    fh,
+                    ..Default::default()
+                })
             })
-        })
-        .await?;
+            .await?
+        } else {
+            // Non-truncating open (e.g. O_RDONLY / O_RDWR without O_TRUNC):
+            // never promote a 4,096-inode cold page just to verify ACL/kind and
+            // insert an in-memory handle. Point-read cold inodes off-lock via
+            // `PageStore` (inline on `RawPageCache` hit, else `spawn_blocking`).
+            let started = std::time::Instant::now();
+            enum InlineOpen {
+                Done(Result<pb::OpenReply>),
+                Contended,
+                NeedColdRead {
+                    page_id: u64,
+                    digest: String,
+                },
+                DecodedCold {
+                    page_id: u64,
+                    digest: String,
+                    node: Option<Arc<Inode>>,
+                },
+                NeedPageFault(Vec<(u64, String)>),
+            }
+            let lock_started = std::time::Instant::now();
+            let first = match state.fs.try_lock() {
+                Ok(mut fs) => {
+                    state.timings.grpc_lock_wait.record(lock_started.elapsed());
+                    let _inflight = GrpcInflight::new(&state);
+                    match fs.open_non_trunc_or_cold(req.ino, flags_i32, &id, None) {
+                        Ok(ColdOpenOutcome::Opened(fh)) => {
+                            InlineOpen::Done(Ok(pb::OpenReply {
+                                fh,
+                                ..Default::default()
+                            }))
+                        }
+                        Ok(ColdOpenOutcome::NeedColdRead { page_id, digest }) => {
+                            InlineOpen::NeedColdRead { page_id, digest }
+                        }
+                        Ok(ColdOpenOutcome::NeedPageFault(faults)) => {
+                            InlineOpen::NeedPageFault(faults)
+                        }
+                        Err(error) => {
+                            if error.code == libc::ENOENT {
+                                crate::note_open_ino_enoent_locked(&state, &fs, req.ino);
+                            }
+                            InlineOpen::Done(Err(error))
+                        }
+                    }
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    InlineOpen::Done(Err(Error::new(libc::EIO, "metadata lock poisoned")))
+                }
+                Err(std::sync::TryLockError::WouldBlock) => InlineOpen::Contended,
+            };
+            let next = match first {
+                InlineOpen::NeedColdRead { page_id, digest } => {
+                    match state
+                        .page_store
+                        .try_read_cold_inode_raw_hit(page_id, &digest, req.ino)
+                    {
+                        Ok(Some(node_opt)) => match state.fs.try_lock() {
+                            Ok(mut fs) => {
+                                let _inflight = GrpcInflight::new(&state);
+                                match fs.open_non_trunc_or_cold(
+                                    req.ino,
+                                    flags_i32,
+                                    &id,
+                                    Some((page_id, &digest, node_opt.as_deref())),
+                                ) {
+                                    Ok(ColdOpenOutcome::Opened(fh)) => {
+                                        InlineOpen::Done(Ok(pb::OpenReply {
+                                            fh,
+                                            ..Default::default()
+                                        }))
+                                    }
+                                    Ok(ColdOpenOutcome::NeedColdRead { page_id, digest }) => {
+                                        InlineOpen::NeedColdRead { page_id, digest }
+                                    }
+                                    Ok(ColdOpenOutcome::NeedPageFault(faults)) => {
+                                        InlineOpen::NeedPageFault(faults)
+                                    }
+                                    Err(error) => {
+                                        if error.code == libc::ENOENT {
+                                            crate::note_open_ino_enoent_locked(
+                                                &state, &fs, req.ino,
+                                            );
+                                        }
+                                        InlineOpen::Done(Err(error))
+                                    }
+                                }
+                            }
+                            Err(std::sync::TryLockError::Poisoned(_)) => InlineOpen::Done(Err(
+                                Error::new(libc::EIO, "metadata lock poisoned"),
+                            )),
+                            Err(std::sync::TryLockError::WouldBlock) => InlineOpen::DecodedCold {
+                                page_id,
+                                digest,
+                                node: node_opt,
+                            },
+                        },
+                        Ok(None) => InlineOpen::NeedColdRead { page_id, digest },
+                        Err(error) => InlineOpen::Done(Err(error)),
+                    }
+                }
+                other => other,
+            };
+            match next {
+                InlineOpen::Done(res) => {
+                    record_grpc(&state, GrpcOp::Open, started.elapsed());
+                    res
+                }
+                pending_open => {
+                    let state2 = Arc::clone(&state);
+                    tokio::task::spawn_blocking(move || -> Result<pb::OpenReply> {
+                        let _inflight = GrpcInflight::new(&state2);
+                        let res = (|| -> Result<pb::OpenReply> {
+                            let mut decoded: Option<(u64, String, Option<Arc<Inode>>)> = None;
+                            match pending_open {
+                                InlineOpen::NeedColdRead { page_id, digest } => {
+                                    let node = state2
+                                        .page_store
+                                        .read_cold_inode(page_id, &digest, req.ino)?;
+                                    decoded = Some((page_id, digest, node));
+                                }
+                                InlineOpen::DecodedCold {
+                                    page_id,
+                                    digest,
+                                    node,
+                                } => {
+                                    decoded = Some((page_id, digest, node));
+                                }
+                                InlineOpen::NeedPageFault(faults) => {
+                                    state2.resolve_cold_page_faults(&faults)?;
+                                }
+                                InlineOpen::Contended | InlineOpen::Done(_) => {}
+                            }
+                            let lock_started = std::time::Instant::now();
+                            let mut recorded_lock = false;
+                            for _ in 0..=crate::page_store::MAX_PAGE_FAULT_RETRIES {
+                                let step = {
+                                    let mut fs = state2.fs.lock()?;
+                                    if !recorded_lock {
+                                        state2
+                                            .timings
+                                            .grpc_lock_wait
+                                            .record(lock_started.elapsed());
+                                        recorded_lock = true;
+                                    }
+                                    let dec_ref = decoded.as_ref().map(|(pid, dig, opt)| {
+                                        (*pid, dig.as_str(), opt.as_deref())
+                                    });
+                                    match fs.open_non_trunc_or_cold(
+                                        req.ino, flags_i32, &id, dec_ref,
+                                    ) {
+                                        Ok(outcome) => Ok(outcome),
+                                        Err(error) => {
+                                            if error.code == libc::ENOENT {
+                                                crate::note_open_ino_enoent_locked(
+                                                    &state2, &fs, req.ino,
+                                                );
+                                            }
+                                            Err(error)
+                                        }
+                                    }
+                                }?;
+                                match step {
+                                    ColdOpenOutcome::Opened(fh) => {
+                                        return Ok(pb::OpenReply {
+                                            fh,
+                                            ..Default::default()
+                                        });
+                                    }
+                                    ColdOpenOutcome::NeedColdRead { page_id, digest } => {
+                                        let node = state2
+                                            .page_store
+                                            .read_cold_inode(page_id, &digest, req.ino)?;
+                                        decoded = Some((page_id, digest, node));
+                                    }
+                                    ColdOpenOutcome::NeedPageFault(faults) => {
+                                        state2.resolve_cold_page_faults(&faults)?;
+                                    }
+                                }
+                            }
+                            Err(Error::new(
+                                libc::EAGAIN,
+                                "cold open retries exceeded; retry",
+                            ))
+                        })();
+                        record_grpc(&state2, GrpcOp::Open, started.elapsed());
+                        res
+                    })
+                    .await
+                    .map_err(|_| Status::internal("metadata worker failed"))?
+                }
+            }
+        };
         let result = match result {
             Ok(reply) => {
                 // A3-26: lease the handle to the caller's claim mount.
@@ -2147,7 +2793,12 @@ impl Fuse for FuseService {
                             handles.insert(reply.fh, (lease_mount, owner));
                             Ok(reply)
                         }
-                        Err(error) => Err(error),
+                        Err(error) => {
+                            if let Ok(mut fs) = state.fs.lock() {
+                                let _ = fs.close(reply.fh, &owner);
+                            }
+                            Err(error)
+                        }
                     }
                 } else {
                     Ok(reply)
@@ -2182,7 +2833,16 @@ impl Fuse for FuseService {
                     Err(error) => Err(error),
                 }
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                // If `Fs` already closed/reaped `req.fh` (`EBADF`), drop any
+                // stale entry in `grpc_handles` (never on `EACCES`).
+                if error.code == libc::EBADF {
+                    if let Ok(mut handles) = crate::lock(&state.grpc_handles) {
+                        handles.remove(&req.fh);
+                    }
+                }
+                Err(error)
+            }
         };
         Ok(Response::new(finish(&state, result)))
     }
@@ -2392,14 +3052,26 @@ impl Fuse for FuseService {
             return Ok(Response::new(reply));
         }
         state.meta_batch_requests.fetch_add(1, Ordering::Relaxed);
+        let (mut mount_handle_counts, mut closed_fh_mounts) =
+            match snapshot_batch_handle_counts(&state, mount, &request) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    let reply = finish(&state, Err(error));
+                    record_grpc(&state, GrpcOp::MetadataBatch, started.elapsed());
+                    return Ok(Response::new(reply));
+                }
+            };
         let lock_started = std::time::Instant::now();
-        match state.fs.try_lock() {
+        let mut next_idx = 0usize;
+        let mut results = Vec::with_capacity(request.ops.len());
+        let mut item_errors = 0u64;
+        let mut pending_coherence = Vec::new();
+        let mut pending_handles = Vec::new();
+        let initial_fault: Option<Vec<(u64, String)>> = match state.fs.try_lock() {
             Ok(mut fs) => {
                 state.timings.grpc_lock_wait.record(lock_started.elapsed());
                 let _inflight = GrpcInflight::new(&state);
-                let mut pending_coherence = Vec::new();
-                let mut pending_handles = Vec::new();
-                let (results, item_errors) = execute_metadata_batch_locked(
+                match execute_metadata_batch_step(
                     &state,
                     &mut fs,
                     &id,
@@ -2407,51 +3079,93 @@ impl Fuse for FuseService {
                     hdr_uid,
                     hdr_gid,
                     &request,
+                    &mut next_idx,
+                    &mut results,
+                    &mut item_errors,
                     &mut pending_coherence,
                     &mut pending_handles,
-                );
-                drop(fs);
-                let reply = finish_metadata_batch_outside_lock(
-                    &state,
-                    &id,
-                    request.ops.len(),
-                    results,
-                    item_errors,
-                    pending_handles,
-                    pending_coherence,
-                );
-                record_grpc(&state, GrpcOp::MetadataBatch, started.elapsed());
-                return Ok(Response::new(reply));
+                    &mut mount_handle_counts,
+                    &mut closed_fh_mounts,
+                    true,
+                ) {
+                    None => {
+                        drop(fs);
+                        let reply = finish_metadata_batch_outside_lock(
+                            &state,
+                            &id,
+                            request.ops.len(),
+                            results,
+                            item_errors,
+                            pending_handles,
+                            pending_coherence,
+                        );
+                        record_grpc(&state, GrpcOp::MetadataBatch, started.elapsed());
+                        return Ok(Response::new(reply));
+                    }
+                    Some(faults) => Some(faults),
+                }
             }
             Err(std::sync::TryLockError::Poisoned(_)) => {
                 let reply = finish(&state, Err(Error::new(libc::EIO, "metadata lock poisoned")));
                 record_grpc(&state, GrpcOp::MetadataBatch, started.elapsed());
                 return Ok(Response::new(reply));
             }
-            Err(std::sync::TryLockError::WouldBlock) => {}
-        }
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
         let worker = Arc::clone(&state);
         let reply = run_blocking(Arc::clone(&state), move || {
             let lock_started = std::time::Instant::now();
-            let mut pending_coherence = Vec::new();
-            let mut pending_handles = Vec::new();
-            let batch_out = (|| -> Result<(Vec<pb::MetadataOpResult>, u64)> {
-                let mut fs = worker.fs.lock()?;
-                worker.timings.grpc_lock_wait.record(lock_started.elapsed());
-                Ok(execute_metadata_batch_locked(
-                    &worker,
-                    &mut fs,
-                    &id,
-                    mount,
-                    hdr_uid,
-                    hdr_gid,
-                    &request,
-                    &mut pending_coherence,
-                    &mut pending_handles,
-                ))
+            let batch_out = (|| -> Result<()> {
+                if let Some(faults) = initial_fault {
+                    worker.resolve_cold_page_faults(&faults)?;
+                }
+                if next_idx < request.ops.len() {
+                    let rem_inos = collect_batch_target_inos(&request.ops[next_idx..]);
+                    worker.prefetch_inodes_faultable(&rem_inos)?;
+                    if crate::strict_claims_active(&worker)? {
+                        worker.prefetch_ancestors_faultable(&rem_inos)?;
+                    }
+                }
+                let mut recorded_lock = false;
+                let mut per_item_faults = 0usize;
+                while next_idx < request.ops.len() {
+                    let prev_idx = next_idx;
+                    let paused = {
+                        let mut fs = worker.fs.lock()?;
+                        if !recorded_lock {
+                            worker.timings.grpc_lock_wait.record(lock_started.elapsed());
+                            recorded_lock = true;
+                        }
+                        execute_metadata_batch_step(
+                            &worker,
+                            &mut fs,
+                            &id,
+                            mount,
+                            hdr_uid,
+                            hdr_gid,
+                            &request,
+                            &mut next_idx,
+                            &mut results,
+                            &mut item_errors,
+                            &mut pending_coherence,
+                            &mut pending_handles,
+                            &mut mount_handle_counts,
+                            &mut closed_fh_mounts,
+                            per_item_faults < crate::page_store::MAX_PAGE_FAULT_RETRIES,
+                        )
+                    };
+                    if let Some(faults) = paused {
+                        if next_idx != prev_idx {
+                            per_item_faults = 0;
+                        }
+                        per_item_faults += 1;
+                        worker.resolve_cold_page_faults(&faults)?;
+                    }
+                }
+                Ok(())
             })();
             match batch_out {
-                Ok((results, item_errors)) => finish_metadata_batch_outside_lock(
+                Ok(()) => finish_metadata_batch_outside_lock(
                     &worker,
                     &id,
                     request.ops.len(),
@@ -2610,20 +3324,32 @@ impl Fuse for FuseService {
         grpc_coherence_gate!(&state, mount, gate_ino);
         let reply = run_blocking(Arc::clone(&state), move || {
             let result = (|| -> Result<pb::LseekReply> {
-                let fs = state.fs.read()?;
-                let ino = if req.fh != 0 {
-                    // Use `handle_inode_approved` so `O_WRONLY` handles can still perform
-                    // `SEEK_DATA` / `SEEK_HOLE` per POSIX `lseek(2)`.
-                    let i = fs.handle_inode_approved(req.fh, &account.id)?;
-                    if req.ino != 0 && req.ino != i {
-                        return Err(Error::new(libc::EBADF, "inode/handle mismatch"));
-                    }
-                    i
-                } else {
-                    fs.inode(req.ino)?;
-                    req.ino
+                let (ino, state_ref) = {
+                    let fs = state.fs.read()?;
+                    let ino = if req.fh != 0 {
+                        // Use `handle_inode_approved` so `O_WRONLY` handles can still perform
+                        // `SEEK_DATA` / `SEEK_HOLE` per POSIX `lseek(2)`.
+                        let i = fs.handle_inode_approved(req.fh, &account.id)?;
+                        if req.ino != 0 && req.ino != i {
+                            return Err(Error::new(libc::EBADF, "inode/handle mismatch"));
+                        }
+                        i
+                    } else {
+                        req.ino
+                    };
+                    (ino, fs.inode_or_cold_ref(ino))
                 };
-                let offset = fs.lseek(ino, req.offset, req.whence as i32)?;
+                let node = match state_ref {
+                    HotOrColdInode::Hot(node) => node,
+                    HotOrColdInode::Missing => {
+                        return Err(Error::new(libc::ENOENT, "inode missing"));
+                    }
+                    HotOrColdInode::Cold { page_id, digest } => state
+                        .page_store
+                        .read_cold_inode(page_id, &digest, ino)?
+                        .ok_or_else(|| Error::new(libc::ENOENT, "inode missing"))?,
+                };
+                let offset = Fs::lseek_inode(&node, req.offset, req.whence as i32)?;
                 Ok(pb::LseekReply {
                     offset,
                     ..Default::default()
@@ -2645,13 +3371,13 @@ impl Fuse for FuseService {
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
         grpc_coherence_gate!(&state, mount, req.ino);
-        let result = read_rpc(Arc::clone(&state), GrpcOp::Access, move |fs| {
-            let mut who = id;
+        let result = read_inode_point_rpc(Arc::clone(&state), GrpcOp::Access, req.ino, move |node| {
+            let mut who = id.clone();
             if who.uid == 0 {
                 who.uid = req_uid.unwrap_or(0);
                 who.gid = req_gid.unwrap_or(0);
             }
-            fs.inode(req.ino)?.acl.check(&who, req.mask as u8)?;
+            node.acl.check(&who, req.mask as u8)?;
             Ok(pb::AccessReply::default())
         })
         .await?;
@@ -2700,8 +3426,8 @@ impl Fuse for FuseService {
             Err(error) => return Ok(Response::new(finish(&state, Err(error)))),
         };
         let result = if name != dtfs_core::model::DIGEST_XATTR || state.direct.metadata_only {
-            read_rpc(Arc::clone(&state), GrpcOp::GetXattr, move |fs| {
-                let value = rpc::stored_xattr(fs, req.ino, &name, &id)?;
+            read_inode_point_rpc(Arc::clone(&state), GrpcOp::GetXattr, req.ino, move |node| {
+                let value = rpc::stored_xattr_from_inode(node, &name, &id)?;
                 Ok(pb::XattrReply {
                     value,
                     ..Default::default()
@@ -2711,8 +3437,9 @@ impl Fuse for FuseService {
         } else {
             let worker = Arc::clone(&state);
             run_blocking(Arc::clone(&state), move || -> Result<pb::XattrReply> {
-                let mut fs = worker.fs.lock()?;
-                let value = fs.xattr_or_lazy_digest(req.ino, &name, &id)?;
+                let value = worker.fs_write_faultable(|fs| {
+                    fs.xattr_or_lazy_digest(req.ino, &name, &id)
+                })?;
                 Ok(pb::XattrReply {
                     value,
                     ..Default::default()
@@ -2749,7 +3476,13 @@ impl Fuse for FuseService {
                 return Err(Error::new(libc::EFBIG, "data exceeds bound"));
             }
             fs.inode(req.ino)?;
-            fs.set_xattr(req.ino, &name, Some(req.value), req.flags as i32, &id)?;
+            fs.set_xattr(
+                req.ino,
+                &name,
+                Some(req.value.clone()),
+                req.flags as i32,
+                &id,
+            )?;
             if gate_state.coherence.should_emit_mutation(mount) {
                 let new_gen = fs.inode(req.ino).map(|n| n.generation).unwrap_or(0);
                 pending.push(PendingCoherenceEvent::AttrChanged {
@@ -2773,20 +3506,20 @@ impl Fuse for FuseService {
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
         grpc_coherence_gate!(&state, mount, req.ino);
-        let result = read_rpc(Arc::clone(&state), GrpcOp::ListXattr, move |fs| {
-            let node = fs.inode(req.ino)?;
-            node.acl.check(&id, 4)?;
-            let names = node
-                .xattrs
-                .keys()
-                .map(|name| name.as_bytes().to_vec())
-                .collect();
-            Ok(pb::XattrListReply {
-                names,
-                ..Default::default()
+        let result =
+            read_inode_point_rpc(Arc::clone(&state), GrpcOp::ListXattr, req.ino, move |node| {
+                node.acl.check(&id, 4)?;
+                let names = node
+                    .xattrs
+                    .keys()
+                    .map(|name| name.as_bytes().to_vec())
+                    .collect();
+                Ok(pb::XattrListReply {
+                    names,
+                    ..Default::default()
+                })
             })
-        })
-        .await?;
+            .await?;
         Ok(Response::new(finish(&state, result)))
     }
 
@@ -2839,8 +3572,17 @@ impl Fuse for FuseService {
         grpc_coherence_gate!(&state, mount, req.ino);
         let reply = run_blocking(Arc::clone(&state), move || {
             let result = (|| -> Result<pb::AclReply> {
-                let fs = state.fs.read()?;
-                let node = fs.inode(req.ino)?;
+                let state_ref = state.fs.read()?.inode_or_cold_ref(req.ino);
+                let node = match state_ref {
+                    HotOrColdInode::Hot(node) => node,
+                    HotOrColdInode::Missing => {
+                        return Err(Error::new(libc::ENOENT, "inode missing"));
+                    }
+                    HotOrColdInode::Cold { page_id, digest } => state
+                        .page_store
+                        .read_cold_inode(page_id, &digest, req.ino)?
+                        .ok_or_else(|| Error::new(libc::ENOENT, "inode missing"))?,
+                };
                 node.acl.check(&account.id, 4)?;
                 Ok(pb::AclReply {
                     policy_json: serde_json::to_vec(&node.acl)?,
@@ -2866,20 +3608,20 @@ impl Fuse for FuseService {
             let result = (|| -> Result<pb::AclReply> {
                 let acl: Acl = serde_json::from_slice(&req.policy_json)?;
                 let mut pending = Vec::new();
-                let canonical = {
-                    let mut fs = state.fs.lock()?;
+                let canonical = state.fs_write_faultable(|fs| {
+                    pending.clear();
                     let args = json!({"ino": req.ino, "acl": acl});
-                    dispatch(&state, &mut fs, "acl_set", &args, &account.id, mount, &mut pending)?;
+                    dispatch(&state, fs, "acl_set", &args, &account.id, mount, &mut pending)?;
                     dispatch(
                         &state,
-                        &mut fs,
+                        fs,
                         "acl_get",
                         &json!({"ino": req.ino}),
                         &account.id,
                         mount,
                         &mut pending,
-                    )?
-                };
+                    )
+                })?;
                 emit_pending_coherence(&state, pending);
                 Ok(pb::AclReply {
                     policy_json: serde_json::to_vec(&canonical)?,
@@ -2919,22 +3661,36 @@ impl Fuse for FuseService {
             } else {
                 let mut gate_inos: BTreeSet<u64> = BTreeSet::new();
                 if let Ok(args_val) = serde_json::from_slice::<Value>(&req.args_json) {
-                    if let Ok(fs) = state.fs.read() {
-                        for key in ["path", "source", "target"] {
-                            if let Some(p) = args_val.get(key).and_then(Value::as_str) {
-                                if let Some(ino) = crate::path_target(&fs, p, &account.id) {
-                                    gate_inos.insert(ino);
+                    let mut paths = Vec::new();
+                    for key in ["path", "source", "target"] {
+                        if let Some(p) = args_val.get(key).and_then(Value::as_str) {
+                            paths.push(p.to_owned());
+                        }
+                    }
+                    if let Some(ino) = args_val
+                        .get("ino")
+                        .or_else(|| args_val.get("root"))
+                        .and_then(Value::as_u64)
+                        .filter(|v| *v != 0)
+                    {
+                        gate_inos.insert(ino);
+                    }
+                    if !paths.is_empty() {
+                        let st = Arc::clone(&state);
+                        let acct = account.id.clone();
+                        let resolved = run_blocking(Arc::clone(&state), move || {
+                            let mut found = Vec::new();
+                            for p in paths {
+                                if let Ok(Some(ino)) = st.fs_read_faultable(|fs| {
+                                    crate::path_target_checked(fs, &p, &acct)
+                                }) {
+                                    found.push(ino);
                                 }
                             }
-                        }
-                        if let Some(ino) = args_val
-                            .get("ino")
-                            .or_else(|| args_val.get("root"))
-                            .and_then(Value::as_u64)
-                            .filter(|v| *v != 0)
-                        {
-                            gate_inos.insert(ino);
-                        }
+                            found
+                        })
+                        .await?;
+                        gate_inos.extend(resolved);
                     }
                 }
                 if gate_inos.is_empty() {
@@ -2971,10 +3727,9 @@ impl Fuse for FuseService {
                 // the HTTP path.
                 if op == "snapshot_commit" {
                     // H10: same three-phase commit as the HTTP path.
-                    {
-                        let fs = state.fs.read()?;
-                        pre_dispatch(&state, &fs, op, &args, &account.id, mount)?;
-                    }
+                    state.fs_read_faultable(|fs| {
+                        pre_dispatch(&state, fs, op, &args, &account.id, mount)
+                    })?;
                     let value =
                         crate::snap_registry::commit_verified(&state, &args, &account.id)?;
                     return Ok(pb::AdminRpcReply {
@@ -2988,12 +3743,12 @@ impl Fuse for FuseService {
                     None
                 };
                 let mut pending = Vec::new();
-                let value = {
-                    let mut fs = state.fs.lock()?;
-                    pre_dispatch(&state, &fs, op, &args, &account.id, mount)?;
+                let value = state.fs_write_faultable(|fs| {
+                    pending.clear();
+                    pre_dispatch(&state, fs, op, &args, &account.id, mount)?;
                     let value = match crate::snap_registry::dispatch_if_snapshot_op(
                         &state,
-                        &mut fs,
+                        fs,
                         op,
                         &args,
                         &account.id,
@@ -3001,12 +3756,12 @@ impl Fuse for FuseService {
                         Some(result) => result?,
                         // A READY name falls through to the durable ops (the
                         // clone of a committed snapshot is a normal clone).
-                        None => rpc::dispatch(&mut fs, op, &args, &account.id)?,
+                        None => rpc::dispatch(fs, op, &args, &account.id)?,
                     };
                     if op == "clone" {
                         collect_grpc_mutation(
                             &state,
-                            &fs,
+                            fs,
                             op,
                             &args,
                             &value,
@@ -3016,8 +3771,8 @@ impl Fuse for FuseService {
                             &mut pending,
                         );
                     }
-                    value
-                };
+                    Ok(value)
+                })?;
                 emit_pending_coherence(&state, pending);
                 if op == "snapshot_delete" {
                     // Same durable contract as the HTTP path: acknowledge the
@@ -3067,12 +3822,12 @@ impl Fuse for FuseService {
                 *crate::lock(&state.snapshot_op_rollback)? =
                     Some(crate::snap_registry::SnapshotRollback::Created(req.name.clone()));
                 let mut pending = Vec::new();
-                let dispatched = {
-                    let mut fs = state.fs.lock()?;
-                    let path = ino_path(&fs, req.root, &account.id)?;
+                let dispatched = state.fs_write_faultable(|fs| {
+                    pending.clear();
+                    let path = ino_path(fs, req.root, &account.id)?;
                     let args = json!({"path": path, "name": req.name});
-                    dispatch(&state, &mut fs, "snapshot", &args, &account.id, mount, &mut pending)
-                };
+                    dispatch(&state, fs, "snapshot", &args, &account.id, mount, &mut pending)
+                });
                 emit_pending_coherence(&state, pending);
                 // A3-25 + A05 P1: the shared finisher owns the coalescing
                 // flush contract; a transport-class flush failure keeps the
@@ -3108,10 +3863,18 @@ impl Fuse for FuseService {
                     .snapshots
                     .values()
                     .filter(|s| {
-                        s.tree
-                            .inodes
-                            .get(&s.root)
-                            .is_some_and(|n| n.acl.check(&account.id, 4).is_ok())
+                        s.tree.inodes.get(&s.root).map_or_else(
+                            || {
+                                account.id.uid == 0
+                                    && s.tree
+                                        .inodes
+                                        .cold_page_digest(
+                                            s.root >> dtfs_core::model::INODE_PAGE_SHIFT,
+                                        )
+                                        .is_some()
+                            },
+                            |n| n.acl.check(&account.id, 4).is_ok(),
+                        )
                     })
                     .map(|s| s.name.clone())
                     .collect();
@@ -3141,19 +3904,19 @@ impl Fuse for FuseService {
                 // flush publishes the delete; restore on flush failure.
                 let _op_gate = crate::lock(&state.snapshot_op)?;
                 let mut pending = Vec::new();
-                let dispatched = {
-                    let mut fs = state.fs.lock()?;
+                let dispatched = state.fs_write_faultable(|fs| {
+                    pending.clear();
                     let args = json!({"name": req.name});
                     dispatch(
                         &state,
-                        &mut fs,
+                        fs,
                         "snapshot_delete",
                         &args,
                         &account.id,
                         mount,
                         &mut pending,
                     )
-                };
+                });
                 emit_pending_coherence(&state, pending);
                 if let Err(error) = dispatched {
                     crate::lock(&state.snapshot_op_rollback)?.take();
@@ -3196,22 +3959,22 @@ impl Fuse for FuseService {
         let reply = run_blocking(Arc::clone(&state), move || {
             let result = (|| -> Result<pb::CloneReply> {
                 let mut pending = Vec::new();
-                let stat = {
-                    let mut fs = state.fs.lock()?;
-                    let source = ino_path(&fs, req.source, &account.id)?;
-                    let target = child_path(&fs, req.target_parent, &req.target_name, &account.id)?;
+                let stat = state.fs_write_faultable(|fs| {
+                    pending.clear();
+                    let source = ino_path(fs, req.source, &account.id)?;
+                    let target = child_path(fs, req.target_parent, &req.target_name, &account.id)?;
                     let args = json!({"source": source, "target": target});
                     let value = dispatch(
                         &state,
-                        &mut fs,
+                        fs,
                         "clone",
                         &args,
                         &account.id,
                         mount,
                         &mut pending,
                     )?;
-                    stat_from_value(&fs, &value)?
-                };
+                    stat_from_value(fs, &value)
+                })?;
                 emit_pending_coherence(&state, pending);
                 Ok(pb::CloneReply {
                     stat: Some(stat),
@@ -3421,17 +4184,19 @@ impl Fuse for FuseService {
         let state = Arc::clone(&self.state);
         let req = request.into_inner();
         let lease_mount = if req.mount != 0 { req.mount } else { mount };
+        if let Err(error) = check_grpc_mount_handle_cap(&state, lease_mount) {
+            return Ok(Response::new(finish(&state, Err(error))));
+        }
         grpc_coherence_gate!(&state, lease_mount, req.parent);
         let owner = account.id.clone();
         let reply = run_blocking(Arc::clone(&state), move || {
             let result = (|| -> Result<pb::CreateOpenReply> {
-                let reply = {
-                    let mut fs = state.fs.lock()?;
+                let reply = state.fs_write_faultable(|fs| {
                     let path = fs.child_path(req.parent, ".dtfs-unnamed", &account.id)?;
-                    super::admit_write(&state, &fs, "tmpfile", req.parent)?;
+                    super::admit_write(&state, fs, "tmpfile", req.parent)?;
                     super::transport_claim_gate_for(
                         &state,
-                        &fs,
+                        fs,
                         &account.id,
                         lease_mount,
                         &[req.parent],
@@ -3467,7 +4232,7 @@ impl Fuse for FuseService {
                             fs.set_acl(ino, acl, &account.id)?;
                         }
                         Ok(pb::CreateOpenReply {
-                            stat: Some(stat_message(&fs, ino)?),
+                            stat: Some(stat_message(fs, ino)?),
                             fh,
                             created: true,
                             ..Default::default()
@@ -3476,11 +4241,20 @@ impl Fuse for FuseService {
                     if staged.is_err() {
                         let _ = fs.close(fh, &account.id);
                     }
-                    staged?
-                };
+                    staged
+                })?;
                 if reply.fh != 0 && lease_mount != 0 {
-                    crate::lock(&state.grpc_handles)?
-                        .insert(reply.fh, (lease_mount, owner.clone()));
+                    match crate::lock(&state.grpc_handles) {
+                        Ok(mut handles) => {
+                            handles.insert(reply.fh, (lease_mount, owner.clone()));
+                        }
+                        Err(error) => {
+                            if let Ok(mut fs) = state.fs.lock() {
+                                let _ = fs.close(reply.fh, &owner);
+                            }
+                            return Err(error);
+                        }
+                    }
                 }
                 Ok(reply)
             })();
@@ -3509,16 +4283,16 @@ impl Fuse for FuseService {
                     return Err(Error::new(libc::EINVAL, "invalid clone inode pair"));
                 }
                 let mut pending = Vec::new();
-                let stat = {
-                    let mut fs = state.fs.lock()?;
+                let stat = state.fs_write_faultable(|fs| {
+                    pending.clear();
                     super::transport_claim_gate_for(
                         &state,
-                        &fs,
+                        fs,
                         &account.id,
                         mount,
                         &[req.dst_ino],
                     )?;
-                    super::admit_write(&state, &fs, "clone_file", req.dst_ino)?;
+                    super::admit_write(&state, fs, "clone_file", req.dst_ino)?;
                     fs.clone_file_handle(
                         req.src_ino,
                         (req.src_fh != 0).then_some(req.src_fh),
@@ -3534,8 +4308,8 @@ impl Fuse for FuseService {
                             new_gen,
                         });
                     }
-                    stat_message(&fs, req.dst_ino)?
-                };
+                    stat_message(fs, req.dst_ino)
+                })?;
                 emit_pending_coherence(&state, pending);
                 Ok(pb::StatReply {
                     stat: Some(stat),
@@ -3565,43 +4339,135 @@ impl Fuse for FuseService {
         };
         let fetch_limit = limit.saturating_add(1);
         let req_cookie = req.cookie;
-        let build_reply =
-            move |mut page: Vec<(String, dtfs_core::model::Stat, u64, u8, u64)>| -> pb::ListCookieReply {
-                let eof = page.len() <= limit;
-                if page.len() > limit {
-                    page.truncate(limit);
-                }
+        let build_reply_from_entries =
+            move |page: Vec<ListCookieEntryHotOrCold>,
+                  eof: bool,
+                  decoded: Option<&HashMap<u64, Option<Arc<Inode>>>>|
+                  -> Result<pb::ListCookieReply> {
                 let mut entries = Vec::with_capacity(page.len());
-                for (name, stat, generation, xattr_hint, cookie) in page {
-                    entries.push(pb::ListCookieEntry {
-                        cookie,
-                        name,
-                        stat: Some(stat_from_parts(&stat, generation, xattr_hint)),
-                    });
+                for item in page {
+                    match item {
+                        ListCookieEntryHotOrCold::Hot {
+                            name,
+                            stat,
+                            generation,
+                            xattr_hint,
+                            cookie,
+                        } => {
+                            entries.push(pb::ListCookieEntry {
+                                cookie,
+                                name,
+                                stat: Some(stat_from_parts(&stat, generation, xattr_hint)),
+                            });
+                        }
+                        ListCookieEntryHotOrCold::Cold {
+                            name,
+                            child_ino,
+                            cookie,
+                            ..
+                        } => {
+                            let node = decoded
+                                .and_then(|map| map.get(&child_ino))
+                                .and_then(|opt| opt.as_ref())
+                                .ok_or_else(|| Error::new(libc::ENOENT, "inode missing"))?;
+                            let (stat, generation, xattr_hint) = Fs::inode_list_meta(node);
+                            entries.push(pb::ListCookieEntry {
+                                cookie,
+                                name,
+                                stat: Some(stat_from_parts(&stat, generation, xattr_hint)),
+                            });
+                        }
+                    }
                 }
                 let next_cookie = entries.last().map_or(req_cookie, |entry| entry.cookie);
-                pb::ListCookieReply {
+                Ok(pb::ListCookieReply {
                     entries,
                     next_cookie,
                     eof,
                     ..Default::default()
-                }
+                })
             };
 
-        // Inline `try_read()` fast path: empty directories, single-page
-        // unindexed directories (`children.len() < fetch_limit && cookie == 0`),
-        // and indexed directories finish in ONE pass with zero `fs.lock()`,
-        // zero `self.changed()`, and zero redundant per-child `stat_message` lookups.
+        const INLINE_RAW_BATCH_MAX: usize = 64;
+        enum InlineListCookie {
+            Contended,
+            DirFault(Vec<(u64, String)>),
+            NeedsCookieIndex,
+            ColdBatch {
+                eof: bool,
+                page: Vec<ListCookieEntryHotOrCold>,
+                cold_reqs: Vec<(u64, String, u64)>,
+            },
+        }
+
+        // Inline `try_read()` fast path:
+        // - Empty, single-page unindexed, and indexed hot directories finish
+        //   inline with zero `fs.lock()` and zero blocking hop.
+        // - Cold children NEVER trigger `resolve_cold_page_faults` (only `req.ino`
+        //   itself faults if the directory is cold). Small cold batches hitting
+        //   `RawPageCache` decode inline off-lock; larger or uncached cold
+        //   batches point-read in parallel via `PageStore::read_cold_inodes_batch`
+        //   strictly off-lock on `run_blocking`.
         let lock_started = std::time::Instant::now();
-        match state.fs.try_read() {
+        let next = match state.fs.try_read() {
             Ok(fs) => {
                 state.timings.grpc_lock_wait.record(lock_started.elapsed());
                 let _inflight = GrpcInflight::new(&state);
-                match fs.list_cookie_page_with_meta(req.ino, req.cookie, fetch_limit, &id) {
-                    Ok(Some(page)) => {
-                        let reply = build_reply(page);
-                        record_grpc(&state, GrpcOp::ListCookie, started.elapsed());
-                        return Ok(Response::new(reply));
+                match fs.list_cookie_page_hot_or_cold(req.ino, req.cookie, fetch_limit, &id) {
+                    Ok(Some(mut page)) => {
+                        drop(fs);
+                        let eof = page.len() <= limit;
+                        if page.len() > limit {
+                            page.truncate(limit);
+                        }
+                        let cold_reqs: Vec<(u64, String, u64)> = page
+                            .iter()
+                            .filter_map(|e| match e {
+                                ListCookieEntryHotOrCold::Cold {
+                                    child_ino,
+                                    page_id,
+                                    digest,
+                                    ..
+                                } => Some((*page_id, digest.clone(), *child_ino)),
+                                ListCookieEntryHotOrCold::Hot { .. } => None,
+                            })
+                            .collect();
+                        if cold_reqs.is_empty() {
+                            let reply = finish(&state, build_reply_from_entries(page, eof, None));
+                            record_grpc(&state, GrpcOp::ListCookie, started.elapsed());
+                            return Ok(Response::new(reply));
+                        }
+                        if cold_reqs.len() <= INLINE_RAW_BATCH_MAX {
+                            match state.page_store.try_read_cold_inodes_raw_batch(&cold_reqs) {
+                                Ok(Some(decoded)) => {
+                                    let reply = finish(
+                                        &state,
+                                        build_reply_from_entries(page, eof, Some(&decoded)),
+                                    );
+                                    record_grpc(&state, GrpcOp::ListCookie, started.elapsed());
+                                    return Ok(Response::new(reply));
+                                }
+                                Err(error) => {
+                                    let reply = finish(&state, Err(error));
+                                    record_grpc(&state, GrpcOp::ListCookie, started.elapsed());
+                                    return Ok(Response::new(reply));
+                                }
+                                Ok(None) => InlineListCookie::ColdBatch {
+                                    eof,
+                                    page,
+                                    cold_reqs,
+                                },
+                            }
+                        } else {
+                            InlineListCookie::ColdBatch {
+                                eof,
+                                page,
+                                cold_reqs,
+                            }
+                        }
+                    }
+                    Err(error) if error.is_page_fault() => {
+                        InlineListCookie::DirFault(error.fault_pages().to_vec())
                     }
                     Err(error) => {
                         let reply = finish(&state, Err(error));
@@ -3611,6 +4477,7 @@ impl Fuse for FuseService {
                     Ok(None) => {
                         // Non-empty dir missing ordered `dir_cookies`; drop read
                         // guard and build the cookie index on the blocking pool.
+                        InlineListCookie::NeedsCookieIndex
                     }
                 }
             }
@@ -3619,31 +4486,135 @@ impl Fuse for FuseService {
                 record_grpc(&state, GrpcOp::ListCookie, started.elapsed());
                 return Ok(Response::new(reply));
             }
-            Err(std::sync::TryLockError::WouldBlock) => {}
-        }
+            Err(std::sync::TryLockError::WouldBlock) => InlineListCookie::Contended,
+        };
 
         let worker = Arc::clone(&state);
         let reply = run_blocking(Arc::clone(&state), move || {
             let result = (|| -> Result<pb::ListCookieReply> {
-                let lock_started = std::time::Instant::now();
-                let page_opt = {
-                    let fs = worker.fs.read()?;
-                    worker.timings.grpc_lock_wait.record(lock_started.elapsed());
-                    fs.list_cookie_page_with_meta(req.ino, req.cookie, fetch_limit, &id)?
-                };
-                let page = match page_opt {
-                    Some(page) => page,
-                    None => {
-                        {
-                            let mut fs = worker.fs.lock()?;
-                            fs.ensure_cookie_index(req.ino)?;
+                let (page, eof, cold_reqs) = match next {
+                    InlineListCookie::ColdBatch {
+                        eof,
+                        page,
+                        cold_reqs,
+                    } => (page, eof, cold_reqs),
+                    other => {
+                        let mut page = match other {
+                            InlineListCookie::NeedsCookieIndex => {
+                                worker.fs_write_faultable(|fs| fs.ensure_cookie_index(req.ino))?;
+                                worker
+                                    .fs_read_faultable(|fs| {
+                                        fs.list_cookie_page_hot_or_cold(
+                                            req.ino,
+                                            req.cookie,
+                                            fetch_limit,
+                                            &id,
+                                        )
+                                    })?
+                                    .unwrap_or_default()
+                            }
+                            InlineListCookie::DirFault(faults) => {
+                                worker.resolve_cold_page_faults(&faults)?;
+                                let lock_started = std::time::Instant::now();
+                                let mut recorded_lock = false;
+                                let page_opt = worker.fs_read_faultable(|fs| {
+                                    if !recorded_lock {
+                                        worker
+                                            .timings
+                                            .grpc_lock_wait
+                                            .record(lock_started.elapsed());
+                                        recorded_lock = true;
+                                    }
+                                    fs.list_cookie_page_hot_or_cold(
+                                        req.ino,
+                                        req.cookie,
+                                        fetch_limit,
+                                        &id,
+                                    )
+                                })?;
+                                match page_opt {
+                                    Some(page) => page,
+                                    None => {
+                                        worker.fs_write_faultable(|fs| {
+                                            fs.ensure_cookie_index(req.ino)
+                                        })?;
+                                        worker
+                                            .fs_read_faultable(|fs| {
+                                                fs.list_cookie_page_hot_or_cold(
+                                                    req.ino,
+                                                    req.cookie,
+                                                    fetch_limit,
+                                                    &id,
+                                                )
+                                            })?
+                                            .unwrap_or_default()
+                                    }
+                                }
+                            }
+                            InlineListCookie::Contended => {
+                                let lock_started = std::time::Instant::now();
+                                let mut recorded_lock = false;
+                                let page_opt = worker.fs_read_faultable(|fs| {
+                                    if !recorded_lock {
+                                        worker
+                                            .timings
+                                            .grpc_lock_wait
+                                            .record(lock_started.elapsed());
+                                        recorded_lock = true;
+                                    }
+                                    fs.list_cookie_page_hot_or_cold(
+                                        req.ino,
+                                        req.cookie,
+                                        fetch_limit,
+                                        &id,
+                                    )
+                                })?;
+                                match page_opt {
+                                    Some(page) => page,
+                                    None => {
+                                        worker.fs_write_faultable(|fs| {
+                                            fs.ensure_cookie_index(req.ino)
+                                        })?;
+                                        worker
+                                            .fs_read_faultable(|fs| {
+                                                fs.list_cookie_page_hot_or_cold(
+                                                    req.ino,
+                                                    req.cookie,
+                                                    fetch_limit,
+                                                    &id,
+                                                )
+                                            })?
+                                            .unwrap_or_default()
+                                    }
+                                }
+                            }
+                            InlineListCookie::ColdBatch { .. } => unreachable!(),
+                        };
+                        let eof = page.len() <= limit;
+                        if page.len() > limit {
+                            page.truncate(limit);
                         }
-                        let fs = worker.fs.read()?;
-                        fs.list_cookie_page_with_meta(req.ino, req.cookie, fetch_limit, &id)?
-                            .unwrap_or_default()
+                        let cold_reqs: Vec<(u64, String, u64)> = page
+                            .iter()
+                            .filter_map(|e| match e {
+                                ListCookieEntryHotOrCold::Cold {
+                                    child_ino,
+                                    page_id,
+                                    digest,
+                                    ..
+                                } => Some((*page_id, digest.clone(), *child_ino)),
+                                ListCookieEntryHotOrCold::Hot { .. } => None,
+                            })
+                            .collect();
+                        (page, eof, cold_reqs)
                     }
                 };
-                Ok(build_reply(page))
+                if cold_reqs.is_empty() {
+                    build_reply_from_entries(page, eof, None)
+                } else {
+                    let decoded = worker.page_store.read_cold_inodes_batch(&cold_reqs)?;
+                    build_reply_from_entries(page, eof, Some(&decoded))
+                }
             })();
             finish(&worker, result)
         })
@@ -7554,5 +8525,2904 @@ mod tests {
             assert_eq!(seen, expected_multi);
             assert!(f.state.fs.read().unwrap().cookie_index_ready(multi_dir).unwrap());
         });
+    }
+
+    #[test]
+    fn per_mount_grpc_handle_cap_and_ebadf_close_cleanup() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let f = fixture(false);
+            let svc = FuseService::new(Arc::clone(&f.state));
+            // Create one file and saturate mount 555's handle table up to MAX_GRPC_HANDLES_PER_MOUNT.
+            let created = svc
+                .create_open(authed_mount(
+                    pb::CreateOpenRequest {
+                        parent: 1,
+                        name: b"cap.bin".to_vec(),
+                        mode: 0o644,
+                        flags: (libc::O_CREAT | libc::O_RDWR) as u32,
+                        uid: 0,
+                        gid: 0,
+                        mount: 555,
+                    },
+                    555,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(created.errno, 0);
+            let ino = created.stat.unwrap().ino;
+
+            // Pre-populate synthetic handles in grpc_handles to reach MAX_GRPC_HANDLES_PER_MOUNT.
+            {
+                let mut handles = f.state.grpc_handles.lock().unwrap();
+                for synthetic_fh in 1_000_000..(1_000_000 + MAX_GRPC_HANDLES_PER_MOUNT as u64 - 1) {
+                    handles.insert(synthetic_fh, (555, Identity::root()));
+                }
+                assert_eq!(handles.mount_len(555), MAX_GRPC_HANDLES_PER_MOUNT);
+            }
+
+            // Mount 555 is now at cap -> Open and CreateOpen return EMFILE without leaking Fs handles.
+            let live_before = f.state.fs.read().unwrap().handles_live();
+            let blocked_open = svc
+                .open(authed_mount(
+                    pb::OpenRequest {
+                        ino,
+                        flags: libc::O_RDONLY as u32,
+                        writeback: false,
+                        mount: 555,
+                    },
+                    555,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(blocked_open.errno, libc::EMFILE);
+            assert_eq!(f.state.fs.read().unwrap().handles_live(), live_before);
+
+            // Disjoint mount 556 is unaffected and opens cleanly.
+            let other_open = svc
+                .open(authed_mount(
+                    pb::OpenRequest {
+                        ino,
+                        flags: libc::O_RDONLY as u32,
+                        writeback: false,
+                        mount: 556,
+                    },
+                    556,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(other_open.errno, 0);
+
+            // Closing a stale/non-existent fh returns EBADF AND purges the stale grpc_handles entry.
+            let stale_fh = 1_000_000u64;
+            let closed_stale = svc
+                .close(authed(pb::CloseRequest { fh: stale_fh }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(closed_stale.errno, libc::EBADF);
+            assert!(
+                !f.state.grpc_handles.lock().unwrap().contains_key(&stale_fh),
+                "Close(EBADF) must remove stale grpc_handles entry"
+            );
+        });
+    }
+
+    struct CountingColdBackend {
+        inner: FileBackend,
+        page_gets: std::sync::atomic::AtomicU64,
+    }
+
+    impl CountingColdBackend {
+        fn new(root: PathBuf) -> Self {
+            Self {
+                inner: FileBackend::new(root).unwrap(),
+                page_gets: std::sync::atomic::AtomicU64::new(0),
+            }
+        }
+    }
+
+    impl dtfs_core::storage::Backend for CountingColdBackend {
+        fn get(&self, key: &str, max: usize) -> Result<Vec<u8>> {
+            if key.starts_with("metadata/pg/") {
+                self.page_gets.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.get(key, max)
+        }
+        fn get_range(&self, key: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+            self.inner.get_range(key, offset, len)
+        }
+        fn get_prefix(&self, key: &str, len: usize) -> Result<Vec<u8>> {
+            self.inner.get_prefix(key, len)
+        }
+        fn put(&self, key: &str, value: &[u8]) -> Result<()> {
+            self.inner.put(key, value)
+        }
+        fn put_owned(&self, key: &str, value: Vec<u8>) -> Result<()> {
+            self.inner.put_owned(key, value)
+        }
+        fn name(&self) -> &str {
+            "counting-cold-file"
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list_prefix(prefix)
+        }
+        fn list_prefix_meta(&self, prefix: &str) -> Result<Vec<dtfs_core::storage::ListedObject>> {
+            self.inner.list_prefix_meta(prefix)
+        }
+        fn delete_batch(&self, keys: &[String]) -> Result<()> {
+            self.inner.delete_batch(keys)
+        }
+        fn get_versioned(
+            &self,
+            key: &str,
+            max: usize,
+        ) -> Result<(Vec<u8>, Option<dtfs_core::storage::ObjectVersion>)> {
+            self.inner.get_versioned(key, max)
+        }
+        fn put_conditional(
+            &self,
+            key: &str,
+            value: Vec<u8>,
+            precondition: dtfs_core::storage::PutPrecondition<'_>,
+        ) -> Result<dtfs_core::storage::ConditionalPut> {
+            self.inner.put_conditional(key, value, precondition)
+        }
+    }
+
+    fn build_cold_state(
+        cache_dir: PathBuf,
+        backend: Arc<CountingColdBackend>,
+        limits: &Limits,
+        enforcement: crate::claim::Enforcement,
+        recover: bool,
+    ) -> Arc<State> {
+        let chunks = Arc::new(
+            Chunks::new(
+                cache_dir.clone(),
+                backend.clone(),
+                limits.hot_bytes,
+                limits.disk_bytes,
+            )
+            .unwrap(),
+        );
+        let mut fs = Fs::new(chunks.clone(), limits.clone()).unwrap();
+        if recover {
+            assert!(fs.recover().unwrap(), "expected DTFSC003 recovery");
+        }
+        let mut state = crate::test_support::state(fs, limits);
+        let page_store = Arc::new(
+            crate::page_store::PageStore::new(Some(cache_dir), backend, 64 << 20).unwrap(),
+        );
+        state.page_store = Arc::clone(&page_store);
+        let coherence = Arc::new(crate::coherence::CoherenceHub::new());
+        coherence.set_page_store(page_store);
+        state.coherence = coherence;
+        state.direct = crate::direct_api::DirectApi::new(
+            true,
+            false,
+            dtfs_core::direct::DirectStorageLayout {
+                layout_epoch: 1,
+                chunk_bytes: dtfs_core::model::CHUNK,
+                max_pack_bytes: dtfs_core::direct::DIRECT_MAX_PACK_BYTES,
+                gc_grace_seconds: dtfs_core::direct::DIRECT_MIN_GC_GRACE_SECS,
+                metadata_only: false,
+                targets: Vec::new(),
+                local_backend: None,
+            },
+        );
+        state.direct.set_chunks(chunks);
+        state.claims = std::sync::Mutex::new(crate::claim::Registry::new(enforcement));
+        state.accounts.push(crate::Account {
+            username: "fuse".into(),
+            password: "unused".into(),
+            token: Some(TOKEN.into()),
+            s3_secret: None,
+            id: Identity::root(),
+        });
+        Arc::new(state)
+    }
+
+    #[test]
+    fn cold_page_fault_end_to_end_grpc_direct_bos_eviction_and_restart() {
+        use dtfs_core::{
+            direct::{
+                DirectCommitBatchRequest, DirectObjectLoc, DirectPackCommit, DirectPackMember,
+                DirectReadPlanBatchReply, DirectReadPlanBatchRequest, DirectReadPlanItem,
+                DirectWriteCommit,
+            },
+            model::INODE_PAGE_SHIFT,
+            storage::{digest as sha256_hex, Backend},
+        };
+        use std::io::Read as _;
+
+        let root = std::env::temp_dir().join(format!(
+            "dtfs-cold-e2e-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let backend = Arc::new(CountingColdBackend::new(root.join("objects")));
+
+        let mut limits = Limits::default();
+        limits.cold_metadata_enabled = true;
+        limits.hot_inode_pages_max = 4;
+        limits.max_inodes = 200_000;
+        limits.list_entries = 100_000;
+
+        let state = build_cold_state(
+            root.join("cache-run1"),
+            backend.clone(),
+            &limits,
+            crate::claim::Enforcement::Advisory,
+            false,
+        );
+        let id = Identity::root();
+
+        // 1. Create 24,500+ files across 7 inode pages (pages 0..=6) inside nested subdirs `/nested/d0..d6`.
+        let nested_ino;
+        let mut dir_inos = Vec::new();
+        let mut sample_files: Vec<(u64, u64, String, u64)> = Vec::new(); // (parent_ino, file_ino, name, page_id)
+        {
+            let mut fs = state.fs.lock().unwrap();
+            nested_ino = fs.create("/nested", Kind::Dir, 0o755, &id, None).unwrap().ino;
+            for d in 0..7usize {
+                let dname = format!("d{d}");
+                let dir_ino = fs
+                    .create_node_at(nested_ino, &dname, Kind::Dir, 0o755, 0, None, &id, None)
+                    .unwrap()
+                    .ino;
+                dir_inos.push(dir_ino);
+                for f in 0..3_500usize {
+                    let fname = format!("f-{d}-{f:04}");
+                    let st = fs
+                        .create_node_at(dir_ino, &fname, Kind::File, 0o644, 0, None, &id, None)
+                        .unwrap();
+                    if matches!(f, 100 | 200 | 300 | 400 | 3100 | 3200 | 3300 | 3400) {
+                        sample_files.push((dir_ino, st.ino, fname, st.ino >> INODE_PAGE_SHIFT));
+                    }
+                }
+            }
+        }
+
+        // 2. Upload packed chunks to BOS and commit via DirectApi::commit_batch across distinct pages.
+        let mut pack_blob = Vec::new();
+        let mut pack_members = Vec::new();
+        let mut writes = Vec::new();
+        let mut expected_locs: Vec<(u64, String, u32, u32)> = Vec::new(); // (ino, chunk_digest, offset, len)
+        let mut seen_pages = std::collections::BTreeSet::new();
+        for &(dir_ino, file_ino, ref _fname, pid) in &sample_files {
+            if pid == 0 || !seen_pages.insert(pid) {
+                continue;
+            }
+            let payload = format!("cold-pack-payload-dir-{dir_ino}-ino-{file_ino}").into_bytes();
+            let chunk_digest = sha256_hex(&payload);
+            let offset = pack_blob.len() as u32;
+            let len = payload.len() as u32;
+            pack_blob.extend_from_slice(&payload);
+            pack_members.push(DirectPackMember {
+                id: chunk_digest.clone(),
+                offset,
+                len,
+            });
+            writes.push(DirectWriteCommit {
+                ino: file_ino,
+                chunk_index: 0,
+                chunk_len: len,
+                file_size: len as u64,
+                exact_size: true,
+                digest: chunk_digest.clone(),
+                mtime_mode: Default::default(),
+                mtime_ns: 0,
+            });
+            expected_locs.push((file_ino, chunk_digest, offset, len));
+        }
+        assert!(
+            expected_locs.len() >= 5,
+            "expected sample files across >= 5 non-zero pages, got {}",
+            expected_locs.len()
+        );
+        let pack_digest = sha256_hex(&pack_blob);
+        let live_pack_key = format!("group-packs/{pack_digest}");
+        backend.put(&live_pack_key, &pack_blob).unwrap();
+
+        let commit_req = DirectCommitBatchRequest {
+            mount_id: 1,
+            claim_epoch: 0,
+            lease_id: None,
+            packs: vec![DirectPackCommit {
+                pack: pack_digest.clone(),
+                members: pack_members,
+            }],
+            standalone_digests: Vec::new(),
+            writes,
+        };
+        state
+            .direct
+            .commit_batch_parsed(&state, &commit_req, 0, &id)
+            .unwrap();
+
+        // 3. Run DTFSC003 checkpoint -> evicts excess clean hot pages down to hot_inode_pages_max = 4.
+        crate::flush_state(&state).unwrap();
+        let after_ckpt = state.fs.read().unwrap().cold_meta_stats();
+        assert!(
+            after_ckpt.cold_pages >= 2,
+            "expected >= 2 evicted cold pages, got {after_ckpt:?}"
+        );
+        assert!(
+            after_ckpt.hot_pages <= 4,
+            "expected hot_pages <= 4 after checkpoint, got {after_ckpt:?}"
+        );
+
+        // Identify at least two evicted cold pages and their sample files.
+        let cold_samples: Vec<(u64, u64, String, u64)> = {
+            let fs = state.fs.read().unwrap();
+            sample_files
+                .iter()
+                .filter(|&&(_, _, _, pid)| fs.cold_page_ref(pid).is_some())
+                .cloned()
+                .collect()
+        };
+        assert!(
+            cold_samples.len() >= 4,
+            "expected multiple sample files on evicted cold pages"
+        );
+        let cold_packed_file = expected_locs
+            .iter()
+            .find(|(ino, _, _, _)| {
+                state
+                    .fs
+                    .read()
+                    .unwrap()
+                    .cold_page_ref(*ino >> INODE_PAGE_SHIFT)
+                    .is_some()
+            })
+            .cloned()
+            .expect("at least one packed file must live on an evicted cold page");
+        let cold_packed_meta = sample_files
+            .iter()
+            .find(|&&(_, ino, _, _)| ino == cold_packed_file.0)
+            .cloned()
+            .unwrap();
+
+        // 4. Verify cold-safe data_gc_once issues ZERO metadata/pg/* GETs,
+        //    preserves the cold page's live pack, and sweeps an orphan pack.
+        let orphan_key = format!("group-packs/{}", sha256_hex(b"orphan-pack-for-cold-gc"));
+        backend.put(&orphan_key, b"orphan-pack-for-cold-gc").unwrap();
+        let page_gets_before_gc = backend.page_gets.load(Ordering::SeqCst);
+        let gc_cfg = crate::GcConfig {
+            dry_run: false,
+            sweep_data: true,
+            grace_seconds: 0,
+            data_batch: 1024,
+            ..Default::default()
+        };
+        crate::data_gc_once(&state, backend.as_ref(), &gc_cfg, false).unwrap();
+        assert_eq!(
+            backend.page_gets.load(Ordering::SeqCst),
+            page_gets_before_gc,
+            "cold-safe data_gc_once must NOT GET any metadata/pg/* object"
+        );
+        assert!(
+            backend.exists(&live_pack_key).unwrap(),
+            "live pack referenced by cold page must survive data GC"
+        );
+        assert!(
+            !backend.exists(&orphan_key).unwrap(),
+            "orphan pack must be reclaimed by data GC"
+        );
+
+        // Pick distinct files on cold pages for Stat, Lookup, Readdir, ReadPlanBatch, Rename, Unlink.
+        let stat_target = cold_packed_meta.clone();
+        let lookup_target = cold_samples
+            .iter()
+            .find(|x| x.1 != stat_target.1)
+            .unwrap()
+            .clone();
+        let rename_target = cold_samples
+            .iter()
+            .find(|x| x.1 != stat_target.1 && x.1 != lookup_target.1)
+            .unwrap()
+            .clone();
+        let unlink_target = cold_samples
+            .iter()
+            .find(|x| x.1 != stat_target.1 && x.1 != lookup_target.1 && x.1 != rename_target.1)
+            .unwrap()
+            .clone();
+
+        // 5. Concurrently run gRPC Stat, Lookup, Readdir (List + ListCookie), ReadPlanBatch, Rename, Unlink
+        //    against EVICTED cold files!
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(8)
+            .enable_all()
+            .build()
+            .unwrap();
+        let svc = Arc::new(FuseService::new(Arc::clone(&state)));
+
+        rt.block_on(async {
+            let s1 = Arc::clone(&svc);
+            let t_stat = tokio::spawn(async move {
+                let rep = s1
+                    .stat(authed(pb::StatRequest {
+                        ino: stat_target.1,
+                        follow: false,
+                    }))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(rep.errno, 0);
+                assert_eq!(rep.stat.unwrap().ino, stat_target.1);
+            });
+
+            let s2 = Arc::clone(&svc);
+            let l_parent = lookup_target.0;
+            let l_name = lookup_target.2.clone();
+            let l_ino = lookup_target.1;
+            let t_lookup = tokio::spawn(async move {
+                let rep = s2
+                    .lookup(authed(pb::LookupRequest {
+                        parent: l_parent,
+                        name: l_name.into_bytes(),
+                    }))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(rep.errno, 0);
+                assert_eq!(rep.stat.unwrap().ino, l_ino);
+            });
+
+            let s3 = Arc::clone(&svc);
+            let readdir_dir = stat_target.0;
+            let t_readdir = tokio::spawn(async move {
+                let rep = s3
+                    .list_cookie(authed(pb::ListCookieRequest {
+                        ino: readdir_dir,
+                        cookie: 0,
+                        limit: 64,
+                    }))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(rep.errno, 0);
+                assert_eq!(rep.entries.len(), 64);
+
+                let list_rep = s3
+                    .list(authed(pb::ListRequest {
+                        ino: readdir_dir,
+                        offset: 0,
+                        max_bytes: 8192,
+                    }))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(list_rep.errno, 0);
+                assert!(!list_rep.entries.is_empty());
+            });
+
+            let st_plan = Arc::clone(&state);
+            let (p_ino, p_digest, p_off, p_len) = cold_packed_file.clone();
+            let p_pack = pack_digest.clone();
+            let t_read_plan = tokio::task::spawn_blocking(move || {
+                let req = DirectReadPlanBatchRequest {
+                    reads: vec![DirectReadPlanItem {
+                        ino: p_ino,
+                        offset: 0,
+                        size: p_len as usize,
+                    }],
+                };
+                let raw = st_plan
+                    .direct
+                    .read_plan_batch_parsed(&st_plan, &req, &Identity::root())
+                    .unwrap();
+                let reply: DirectReadPlanBatchReply = serde_json::from_slice(&raw).unwrap();
+                assert_eq!(reply.plans.len(), 1);
+                assert_eq!(reply.plans[0].errno, 0);
+                assert_eq!(reply.plans[0].file_size, p_len as u64);
+                assert_eq!(reply.plans[0].extents.len(), 1);
+                assert_eq!(
+                    reply.plans[0].extents[0].base,
+                    Some(DirectObjectLoc::Packed {
+                        digest: p_digest,
+                        pack: p_pack,
+                        pack_offset: p_off,
+                        pack_len: p_len,
+                    })
+                );
+            });
+
+            let s4 = Arc::clone(&svc);
+            let r_parent = rename_target.0;
+            let r_old = rename_target.2.clone();
+            let t_rename = tokio::spawn(async move {
+                let rep = s4
+                    .rename(authed(pb::RenameRequest {
+                        old_parent: r_parent,
+                        old_name: r_old.into_bytes(),
+                        new_parent: r_parent,
+                        new_name: b"renamed-cold-file".to_vec(),
+                        flags: 0,
+                    }))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(rep.errno, 0);
+            });
+
+            let s5 = Arc::clone(&svc);
+            let u_parent = unlink_target.0;
+            let u_name = unlink_target.2.clone();
+            let t_unlink = tokio::spawn(async move {
+                let rep = s5
+                    .unlink(authed(pb::UnlinkRequest {
+                        parent: u_parent,
+                        name: u_name.into_bytes(),
+                        directory: false,
+                    }))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(rep.errno, 0);
+            });
+
+            t_stat.await.unwrap();
+            t_lookup.await.unwrap();
+            t_readdir.await.unwrap();
+            t_read_plan.await.unwrap();
+            t_rename.await.unwrap();
+            t_unlink.await.unwrap();
+        });
+
+        let ps_after_ops = state.page_store.stats();
+        assert!(
+            ps_after_ops.faults_total > 0,
+            "expected cold faults during concurrent ops, got {ps_after_ops:?}"
+        );
+        assert!(
+            ps_after_ops.fault_bos_hits_total > 0,
+            "expected BOS hits on initial cold faults, got {ps_after_ops:?}"
+        );
+
+        // 6. Re-evict via background evictor + 2nd fault hits local NVMe LZ4 cache!
+        //    Pick a clean cold page whose digest is already cached in NVMe (`nvme_cache_pages > 0`):
+        //    touch `stat_target`'s page if needed, flush dirty mutations, then evict down to 1 hot page
+        //    via `evict_cold_pages_to(1)` (or `maybe_evict_cold_pages` after faulting another page).
+        crate::flush_state(&state).unwrap();
+        // Fault `stat_target.3` once if cold, then fault 4 other pages so `maybe_evict_cold_pages`
+        // evicts `stat_target.3` (clean, already written through to NVMe!) while keeping hot <= 4.
+        rt.block_on(async {
+            let r = svc
+                .stat(authed(pb::StatRequest {
+                    ino: stat_target.1,
+                    follow: false,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(r.errno, 0);
+        });
+        // Ensure `stat_target.3` is definitely evicted cleanly (by faulting 4 other pages so it's LRU-oldest).
+        let other_inos: Vec<u64> = expected_locs
+            .iter()
+            .filter(|(ino, _, _, _)| (*ino >> INODE_PAGE_SHIFT) != stat_target.3)
+            .take(4)
+            .map(|(ino, _, _, _)| *ino)
+            .collect();
+        for &other_ino in &other_inos {
+            state.fs_read_faultable(|fs| fs.stat(other_ino)).unwrap();
+        }
+        let evicted = crate::maybe_evict_cold_pages(&state);
+        assert!(evicted > 0, "background evictor must evict excess hot pages");
+        assert!(state.fs.read().unwrap().cold_meta_stats().hot_pages <= 4);
+        // Make sure `stat_target.3` and `other_inos[0]`'s page are cold right now.
+        state.fs.lock().unwrap().evict_cold_pages_to(1);
+        assert!(
+            state
+                .fs
+                .read()
+                .unwrap()
+                .cold_page_ref(stat_target.3)
+                .is_some(),
+            "stat_target page must be cold before point-read test"
+        );
+        // Zero-lock gRPC Stat on cold `stat_target.1`: leaves page cold (0 page promotions)
+        // and hits the content-addressed raw-body LRU on the 2nd Stat (0 BOS GET)!
+        let installed_before_stat = state.fs.read().unwrap().cold_meta_stats().faults_installed_total;
+        rt.block_on(async {
+            let r = svc
+                .stat(authed(pb::StatRequest {
+                    ino: stat_target.1,
+                    follow: false,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(r.errno, 0);
+            assert_eq!(r.stat.unwrap().ino, stat_target.1);
+        });
+        let raw_hits_before = state.page_store.stats().point_read_raw_hits_total;
+        let bos_before_stat2 = state.page_store.stats().fault_bos_hits_total;
+        rt.block_on(async {
+            let r = svc
+                .stat(authed(pb::StatRequest {
+                    ino: stat_target.1,
+                    follow: false,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(r.errno, 0);
+            assert_eq!(r.stat.unwrap().ino, stat_target.1);
+        });
+        assert_eq!(
+            state.fs.read().unwrap().cold_meta_stats().faults_installed_total,
+            installed_before_stat,
+            "gRPC Stat on cold file must not promote 4096-inode page"
+        );
+        assert!(state.fs.read().unwrap().cold_page_ref(stat_target.3).is_some());
+        assert_eq!(state.page_store.stats().fault_bos_hits_total, bos_before_stat2);
+        assert!(
+            state.page_store.stats().point_read_raw_hits_total > raw_hits_before,
+            "2nd gRPC Stat on same cold page must hit raw-body LRU"
+        );
+
+        // Full-page fault of `other_inos[0]` (evicted clean page already cached in NVMe LZ4,
+        // NOT in raw-body LRU) -> GUARANTEED NVMe LZ4 cache hit (0 BOS GET)!
+        let nvme_target_ino = other_inos[0];
+        assert!(state
+            .fs
+            .read()
+            .unwrap()
+            .cold_page_ref(nvme_target_ino >> INODE_PAGE_SHIFT)
+            .is_some());
+        let bos_before_nvme = state.page_store.stats().fault_bos_hits_total;
+        let nvme_before = state.page_store.stats().fault_nvme_hits_total;
+        let st = state
+            .fs_read_faultable(|fs| fs.stat(nvme_target_ino))
+            .unwrap();
+        assert_eq!(st.ino, nvme_target_ino);
+        let ps_after_nvme = state.page_store.stats();
+        assert_eq!(
+            ps_after_nvme.fault_bos_hits_total, bos_before_nvme,
+            "2nd fault of same clean page must hit NVMe cache, not BOS"
+        );
+        assert!(
+            ps_after_nvme.fault_nvme_hits_total > nvme_before,
+            "expected fault_nvme_hits_total > {nvme_before}, got {ps_after_nvme:?}"
+        );
+
+        // 7. Verify Prometheus `/metrics` exposes all 19+ cold-meta metrics.
+        let metrics_body = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = std::net::TcpStream::connect(addr).unwrap();
+            let (mut server_stream, _) = listener.accept().unwrap();
+            let mut req = crate::Request {
+                method: "GET".into(),
+                path: "/metrics".into(),
+                headers: std::collections::BTreeMap::new(),
+                body: Vec::new(),
+                raw_io: None,
+            };
+            crate::handle(&state, &mut req, &mut server_stream, false).unwrap();
+            drop(server_stream);
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).unwrap();
+            resp
+        };
+        for metric in [
+            "dtfs_cold_meta_hot_pages ",
+            "dtfs_cold_meta_cold_pages ",
+            "dtfs_cold_meta_dirty_pages ",
+            "dtfs_cold_meta_l1_dir_blocks ",
+            "dtfs_cold_meta_evictions_total ",
+            "dtfs_cold_meta_faults_installed_total ",
+            "dtfs_cold_meta_faults_total ",
+            "dtfs_cold_meta_fault_nvme_hits_total ",
+            "dtfs_cold_meta_fault_bos_hits_total ",
+            "dtfs_cold_meta_fault_coalesced_total ",
+            "dtfs_cold_meta_fault_errors_total ",
+            "dtfs_cold_meta_fault_nanoseconds_total ",
+            "dtfs_cold_meta_nvme_cache_bytes ",
+            "dtfs_cold_meta_nvme_cache_pages ",
+            "dtfs_cold_meta_point_reads_total ",
+            "dtfs_cold_meta_point_read_raw_hits_total ",
+            "dtfs_cold_meta_raw_cache_bytes ",
+            "dtfs_cold_meta_raw_cache_pages ",
+            "dtfs_cold_meta_durable_dedup_len ",
+        ] {
+            assert!(
+                metrics_body.contains(metric),
+                "missing metric `{metric}` in /metrics output"
+            );
+        }
+
+        // 8. Simulated server restart from the same object store -> cold boot (hot_pages == 1, cold_pages >= 5)
+        //    -> query deep cold file via gRPC Lookup/Stat + read_plan_batch -> verify exact metadata & PackedLocation!
+        crate::flush_state(&state).unwrap();
+        drop(svc);
+        drop(state);
+
+        let restarted = build_cold_state(
+            root.join("cache-run2"),
+            backend.clone(),
+            &limits,
+            crate::claim::Enforcement::Advisory,
+            true,
+        );
+        let boot_stats = restarted.fs.read().unwrap().cold_meta_stats();
+        assert_eq!(
+            boot_stats.hot_pages, 1,
+            "cold restart must boot with only page 0 hot, got {boot_stats:?}"
+        );
+        assert!(
+            boot_stats.cold_pages >= 5,
+            "cold restart must keep >= 5 pages cold, got {boot_stats:?}"
+        );
+
+        let svc2 = FuseService::new(Arc::clone(&restarted));
+        rt.block_on(async {
+            let look = svc2
+                .lookup(authed(pb::LookupRequest {
+                    parent: stat_target.0,
+                    name: stat_target.2.clone().into_bytes(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(look.errno, 0);
+            let st = look.stat.unwrap();
+            assert_eq!(st.ino, cold_packed_file.0);
+            assert_eq!(st.size, cold_packed_file.3 as u64);
+
+            let stat_rep = svc2
+                .stat(authed(pb::StatRequest {
+                    ino: cold_packed_file.0,
+                    follow: false,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(stat_rep.errno, 0);
+            assert_eq!(stat_rep.stat.unwrap().size, cold_packed_file.3 as u64);
+        });
+
+        let plan_req = DirectReadPlanBatchRequest {
+            reads: vec![DirectReadPlanItem {
+                ino: cold_packed_file.0,
+                offset: 0,
+                size: cold_packed_file.3 as usize,
+            }],
+        };
+        let raw_plan = restarted
+            .direct
+            .read_plan_batch_parsed(&restarted, &plan_req, &Identity::root())
+            .unwrap();
+        let plan_reply: DirectReadPlanBatchReply = serde_json::from_slice(&raw_plan).unwrap();
+        assert_eq!(plan_reply.plans[0].errno, 0);
+        assert_eq!(
+            plan_reply.plans[0].extents[0].base,
+            Some(DirectObjectLoc::Packed {
+                digest: cold_packed_file.1,
+                pack: pack_digest,
+                pack_offset: cold_packed_file.2,
+                pack_len: cold_packed_file.3,
+            })
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cold_ancestry_coherence_and_claim_strict_fault_safety() {
+        use dtfs_core::{
+            direct::{
+                CoherenceClientKind, CoherenceEventKind, CoherenceLeaseRequest, CoherenceMode,
+                DirectCommitBatchRequest, DirectWriteCommit,
+            },
+            model::INODE_PAGE_SHIFT,
+            storage::digest as sha256_hex,
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "dtfs-cold-ancestry-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let backend = Arc::new(CountingColdBackend::new(root.join("objects")));
+
+        let mut limits = Limits::default();
+        limits.cold_metadata_enabled = true;
+        limits.hot_inode_pages_max = 2;
+        limits.max_inodes = 100_000;
+        limits.list_entries = 100_000;
+
+        let state = build_cold_state(
+            root.join("cache"),
+            backend.clone(),
+            &limits,
+            crate::claim::Enforcement::Strict,
+            false,
+        );
+        let id = Identity::root();
+
+        // Build deep chain `/pvc/a/b/c/file` where each level lands on a DISTINCT 4096-inode page!
+        let (pvc_ino, a_ino, b_ino, c_ino, file_ino) = {
+            let mut fs = state.fs.lock().unwrap();
+            let pvc = fs.create("/pvc", Kind::Dir, 0o755, &id, None).unwrap().ino;
+            let pad_dir = fs.create("/pad", Kind::Dir, 0o755, &id, None).unwrap().ino;
+            let mut pad_seq = 0usize;
+            let mut pad_to_next_page = |fs: &mut Fs, prev_page: u64| {
+                while (fs.tree().next_ino >> INODE_PAGE_SHIFT) <= prev_page {
+                    let name = format!("p-{pad_seq}");
+                    pad_seq += 1;
+                    fs.create_node_at(pad_dir, &name, Kind::File, 0o644, 0, None, &id, None)
+                        .unwrap();
+                }
+            };
+            pad_to_next_page(&mut fs, pvc >> INODE_PAGE_SHIFT);
+            let a = fs
+                .create_node_at(pvc, "a", Kind::Dir, 0o755, 0, None, &id, None)
+                .unwrap()
+                .ino;
+            pad_to_next_page(&mut fs, a >> INODE_PAGE_SHIFT);
+            let b = fs
+                .create_node_at(a, "b", Kind::Dir, 0o755, 0, None, &id, None)
+                .unwrap()
+                .ino;
+            pad_to_next_page(&mut fs, b >> INODE_PAGE_SHIFT);
+            let c = fs
+                .create_node_at(b, "c", Kind::Dir, 0o755, 0, None, &id, None)
+                .unwrap()
+                .ino;
+            pad_to_next_page(&mut fs, c >> INODE_PAGE_SHIFT);
+            let f = fs
+                .create_node_at(c, "file", Kind::File, 0o644, 0, None, &id, None)
+                .unwrap()
+                .ino;
+            (pvc, a, b, c, f)
+        };
+        assert_eq!(pvc_ino >> INODE_PAGE_SHIFT, 0);
+        assert_eq!(a_ino >> INODE_PAGE_SHIFT, 1);
+        assert_eq!(b_ino >> INODE_PAGE_SHIFT, 2);
+        assert_eq!(c_ino >> INODE_PAGE_SHIFT, 3);
+        assert_eq!(file_ino >> INODE_PAGE_SHIFT, 4);
+
+        // Checkpoint -> evict pages down to hot_inode_pages_max = 2, then explicitly evict down to page 0.
+        crate::flush_state(&state).unwrap();
+        state.fs.lock().unwrap().evict_cold_pages_to(1);
+        {
+            let fs = state.fs.read().unwrap();
+            assert!(fs.cold_page_ref(b_ino >> INODE_PAGE_SHIFT).is_some());
+            assert!(fs.cold_page_ref(c_ino >> INODE_PAGE_SHIFT).is_some());
+            assert!(fs.cold_page_ref(file_ino >> INODE_PAGE_SHIFT).is_some());
+        }
+
+        // Register exclusive claim on `/pvc` (mount 100) AND coherence SingleWriter session on `/pvc` (mount 100).
+        crate::claim_rpc(
+            &state,
+            &json!({"ino": pvc_ino, "mount": 100, "exclusive": true}),
+            &id,
+        )
+        .unwrap();
+        let lease = state
+            .coherence
+            .register_or_renew_lease(
+                &state.fs,
+                &CoherenceLeaseRequest {
+                    mount_id: 100,
+                    root_ino: pvc_ino,
+                    client_kind: CoherenceClientKind::Fuse,
+                    wants_single_writer: true,
+                    lease_ttl_secs: 60,
+                    release: false,
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(lease.mode, CoherenceMode::SingleWriter);
+
+        // Ensure `/pvc/a`, `/pvc/a/b`, `/pvc/a/b/c`, and `/pvc/a/b/c/file` are ALL cold before mount 200 accesses!
+        state.fs.lock().unwrap().evict_cold_pages_to(1);
+        assert!(state
+            .fs
+            .read()
+            .unwrap()
+            .cold_page_ref(b_ino >> INODE_PAGE_SHIFT)
+            .is_some());
+        assert!(state
+            .fs
+            .read()
+            .unwrap()
+            .cold_page_ref(file_ino >> INODE_PAGE_SHIFT)
+            .is_some());
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let svc = Arc::new(FuseService::new(Arc::clone(&state)));
+
+        fn authed_mount<T>(msg: T, mount_id: u64) -> Request<T> {
+            let mut r = authed(msg);
+            r.metadata_mut().insert(
+                "x-dtfs-mount",
+                MetadataValue::try_from(mount_id.to_string().as_str()).unwrap(),
+            );
+            r
+        }
+
+        // 1. CoherenceHub recall test: mount 200 calls gRPC Stat on deep cold `file_ino`.
+        //    CoherenceHub MUST traverse cold ancestors (file -> c -> b -> a -> pvc) via
+        //    zero-lock point-reads (ZERO full-page promotion!) and recall mount 100!
+        rt.block_on(async {
+            let s_stat = Arc::clone(&svc);
+            let stat_task = tokio::spawn(async move {
+                s_stat
+                    .stat(authed_mount(
+                        pb::StatRequest {
+                            ino: file_ino,
+                            follow: false,
+                        },
+                        200,
+                    ))
+                    .await
+                    .unwrap()
+                    .into_inner()
+            });
+
+            // Poll mount 100 for RecallToShared and acknowledge it.
+            let mut saw_recall = false;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let evs = state.coherence.poll_events(100, 0);
+                if let Some(ev) = evs
+                    .events
+                    .iter()
+                    .find(|e| e.kind == CoherenceEventKind::RecallToShared)
+                {
+                    saw_recall = true;
+                    state
+                        .coherence
+                        .ack_recall(100, 0, ev.lease_epoch, true)
+                        .unwrap();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                saw_recall,
+                "CoherenceHub must traverse cold ancestor pages and trigger RecallToShared on /pvc holder"
+            );
+            let stat_reply = stat_task.await.unwrap();
+            assert_eq!(stat_reply.errno, 0);
+            assert_eq!(stat_reply.stat.unwrap().ino, file_ino);
+        });
+        let ps_after_stat = state.page_store.stats();
+        assert_eq!(
+            ps_after_stat.faults_total, 0,
+            "CoherenceHub + Stat on cold ancestry must trigger 0 full-page faults, got {ps_after_stat:?}"
+        );
+        assert!(
+            ps_after_stat.point_reads_total >= 4,
+            "expected >= 4 cold ancestor point-reads, got {ps_after_stat:?}"
+        );
+        assert_eq!(
+            state
+                .fs
+                .read()
+                .unwrap()
+                .cold_meta_stats()
+                .faults_installed_total,
+            0,
+            "CoherenceHub + Stat must not promote cold ancestor pages into RAM"
+        );
+
+        // 2. Strict Claim enforcement test against COLD ancestor pages:
+        //    Re-evict all non-zero pages so `/pvc/a`, `/pvc/a/b`, `/pvc/a/b/c`, `file` are cold again!
+        state.fs.lock().unwrap().evict_cold_pages_to(1);
+        assert!(state
+            .fs
+            .read()
+            .unwrap()
+            .cold_page_ref(b_ino >> INODE_PAGE_SHIFT)
+            .is_some());
+        assert!(state
+            .fs
+            .read()
+            .unwrap()
+            .cold_page_ref(file_ino >> INODE_PAGE_SHIFT)
+            .is_some());
+
+        // 2a. gRPC SetAttr from mount 200 on cold `file_ino` must fault ancestors and reject with EACCES!
+        rt.block_on(async {
+            let rep = svc
+                .set_attr(authed_mount(
+                    pb::SetAttrRequest {
+                        ino: file_ino,
+                        fh: 0,
+                        valid: 1,
+                        mode: 0o600,
+                        ..Default::default()
+                    },
+                    200,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(
+                rep.errno,
+                libc::EACCES,
+                "strict exclusive claim on /pvc must block mount 200 SetAttr even when /pvc/a/b is cold"
+            );
+        });
+
+        // 2b. Re-evict cold pages and test DirectApi::commit_batch_parsed from mount 200 -> MUST reject EACCES!
+        state.fs.lock().unwrap().evict_cold_pages_to(1);
+        assert!(state
+            .fs
+            .read()
+            .unwrap()
+            .cold_page_ref(b_ino >> INODE_PAGE_SHIFT)
+            .is_some());
+        let chunk_digest = sha256_hex(b"unauthorized-cold-write");
+        let commit_err = state
+            .direct
+            .commit_batch_parsed(
+                &state,
+                &DirectCommitBatchRequest {
+                    mount_id: 200,
+                    claim_epoch: 0,
+                    lease_id: None,
+                    packs: Vec::new(),
+                    standalone_digests: vec![chunk_digest.clone()],
+                    writes: vec![DirectWriteCommit {
+                        ino: file_ino,
+                        chunk_index: 0,
+                        chunk_len: 23,
+                        file_size: 23,
+                        exact_size: true,
+                        digest: chunk_digest,
+                        mtime_mode: Default::default(),
+                        mtime_ns: 0,
+                    }],
+                },
+                0,
+                &id,
+            )
+            .unwrap_err();
+        assert_eq!(
+            commit_err.code,
+            libc::EACCES,
+            "strict exclusive claim on /pvc must block mount 200 commit_batch even when ancestors are cold"
+        );
+
+        // 2c. Re-evict cold pages and test gRPC Unlink from mount 200 on `(c_ino, "file")` -> MUST reject EACCES!
+        state.fs.lock().unwrap().evict_cold_pages_to(1);
+        assert!(state
+            .fs
+            .read()
+            .unwrap()
+            .cold_page_ref(b_ino >> INODE_PAGE_SHIFT)
+            .is_some());
+        rt.block_on(async {
+            let rep = svc
+                .unlink(authed_mount(
+                    pb::UnlinkRequest {
+                        parent: c_ino,
+                        name: b"file".to_vec(),
+                        directory: false,
+                    },
+                    200,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(
+                rep.errno,
+                libc::EACCES,
+                "strict exclusive claim on /pvc must block mount 200 Unlink even when /pvc/a/b is cold"
+            );
+        });
+
+        // 3. Re-evict cold pages and verify the claim OWNER (mount 100) CAN mutate cold `file_ino`!
+        state.fs.lock().unwrap().evict_cold_pages_to(1);
+        rt.block_on(async {
+            let rep = svc
+                .set_attr(authed_mount(
+                    pb::SetAttrRequest {
+                        ino: file_ino,
+                        fh: 0,
+                        valid: 1,
+                        mode: 0o600,
+                        ..Default::default()
+                    },
+                    100,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(rep.errno, 0, "claim owner mount 100 must succeed on cold file");
+            assert_eq!(rep.stat.unwrap().mode & 0o777, 0o600);
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zero_lock_cold_point_reads_preserve_cold_pages_and_allow_mutations() {
+        use dtfs_core::{
+            direct::{
+                DirectCommitBatchRequest, DirectObjectLoc, DirectPackCommit, DirectPackMember,
+                DirectReadPlanBatchReply, DirectReadPlanBatchRequest, DirectReadPlanItem,
+                DirectWriteCommit,
+            },
+            model::INODE_PAGE_SHIFT,
+            storage::{digest as sha256_hex, Backend},
+        };
+        use std::io::Read as _;
+
+        let root = std::env::temp_dir().join(format!(
+            "dtfs-cold-pt-read-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let backend = Arc::new(CountingColdBackend::new(root.join("objects")));
+
+        let mut limits = Limits::default();
+        limits.cold_metadata_enabled = true;
+        limits.hot_inode_pages_max = 2;
+        limits.max_inodes = 100_000;
+        limits.list_entries = 100_000;
+
+        let state = build_cold_state(
+            root.join("cache"),
+            backend.clone(),
+            &limits,
+            crate::claim::Enforcement::Advisory,
+            false,
+        );
+        // Add a non-root user account to verify EACCES parity on cold inodes.
+        let mut state = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("unique state"));
+        state.accounts.push(crate::Account {
+            username: "unpriv".into(),
+            password: "pw".into(),
+            token: Some("tok-unpriv".into()),
+            id: Identity {
+                uid: 1000,
+                gid: 1000,
+                groups: vec![1000],
+            },
+            s3_secret: None,
+        });
+        let state = Arc::new(state);
+        let root_id = Identity::root();
+        let unpriv_id = Identity {
+            uid: 1000,
+            gid: 1000,
+            groups: vec![1000],
+        };
+
+        fn authed_unpriv<T>(msg: T) -> Request<T> {
+            let mut req = Request::new(msg);
+            req.metadata_mut()
+                .insert("authorization", MetadataValue::from_static("Bearer tok-unpriv"));
+            req
+        }
+
+        // Create `/hotdir` on page 0 and populate 6+ inode pages (pages 0..=5) inside `/hotdir`
+        // so `/hotdir` stays hot on page 0 while child files/symlinks/subdirs span cold pages 2..=5.
+        let hotdir_ino;
+        let mut cold_targets: Vec<(u64, String, u64)> = Vec::new(); // (ino, name, page_id)
+        let private_file: (u64, String);
+        let cold_symlink: (u64, String);
+        let cold_subdir: (u64, String);
+        let hole_ino_on_cold_page;
+        {
+            let mut fs = state.fs.lock().unwrap();
+            hotdir_ino = fs
+                .create("/hotdir", Kind::Dir, 0o755, &root_id, None)
+                .unwrap()
+                .ino;
+            assert_eq!(hotdir_ino >> INODE_PAGE_SHIFT, 0);
+
+            let mut pad_seq = 0usize;
+            let mut pad_to_page = |fs: &mut Fs, target_page: u64| {
+                while (fs.tree().next_ino >> INODE_PAGE_SHIFT) < target_page {
+                    let name = format!("pad-{pad_seq:05}");
+                    pad_seq += 1;
+                    fs.create_node_at(hotdir_ino, &name, Kind::File, 0o644, 0, None, &root_id, None)
+                        .unwrap();
+                }
+            };
+
+            // Place sample files on pages 2, 3, 4, 5.
+            for target_page in 2..=5u64 {
+                pad_to_page(&mut fs, target_page);
+                for slot in 0..3u64 {
+                    let fname = format!("cold-p{target_page}-s{slot}");
+                    let st = fs
+                        .create_node_at(
+                            hotdir_ino,
+                            &fname,
+                            Kind::File,
+                            0o644,
+                            0,
+                            None,
+                            &root_id,
+                            None,
+                        )
+                        .unwrap();
+                    assert_eq!(st.ino >> INODE_PAGE_SHIFT, target_page);
+                    fs.set_xattr(
+                        st.ino,
+                        "user.tag",
+                        Some(format!("val-{target_page}-{slot}").into_bytes()),
+                        0,
+                        &root_id,
+                    )
+                    .unwrap();
+                    fs.set_xattr(
+                        st.ino,
+                        "user.meta",
+                        Some(b"cold-point-read".to_vec()),
+                        0,
+                        &root_id,
+                    )
+                    .unwrap();
+                    cold_targets.push((st.ino, fname, target_page));
+                }
+            }
+
+            // Create a root-only 0o600 file, a symlink, a subdir, and a deleted hole on page 5.
+            let priv_st = fs
+                .create_node_at(
+                    hotdir_ino,
+                    "secret-p5",
+                    Kind::File,
+                    0o600,
+                    0,
+                    None,
+                    &root_id,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(priv_st.ino >> INODE_PAGE_SHIFT, 5);
+            fs.set_xattr(
+                priv_st.ino,
+                "user.secret",
+                Some(b"classified".to_vec()),
+                0,
+                &root_id,
+            )
+            .unwrap();
+            private_file = (priv_st.ino, "secret-p5".to_owned());
+
+            let sym_st = fs
+                .create_node_at(
+                    hotdir_ino,
+                    "sym-p5",
+                    Kind::Symlink,
+                    0o777,
+                    0,
+                    Some("../cold-target"),
+                    &root_id,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(sym_st.ino >> INODE_PAGE_SHIFT, 5);
+            cold_symlink = (sym_st.ino, "sym-p5".to_owned());
+
+            let sub_st = fs
+                .create_node_at(
+                    hotdir_ino,
+                    "sub-p5",
+                    Kind::Dir,
+                    0o755,
+                    0,
+                    None,
+                    &root_id,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(sub_st.ino >> INODE_PAGE_SHIFT, 5);
+            cold_subdir = (sub_st.ino, "sub-p5".to_owned());
+
+            let temp_st = fs
+                .create_node_at(
+                    hotdir_ino,
+                    "deleted-hole-p5",
+                    Kind::File,
+                    0o644,
+                    0,
+                    None,
+                    &root_id,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(temp_st.ino >> INODE_PAGE_SHIFT, 5);
+            hole_ino_on_cold_page = temp_st.ino;
+            fs.unlink("/hotdir/deleted-hole-p5", false, &root_id).unwrap();
+        }
+
+        // Commit packed chunks to the cold sample files + private file before checkpointing.
+        let mut pack_blob = Vec::new();
+        let mut pack_members = Vec::new();
+        let mut writes = Vec::new();
+        let mut expected_packed: HashMap<u64, (String, u32, u32)> = HashMap::new();
+        for &(ino, ref name, _) in cold_targets
+            .iter()
+            .chain(std::iter::once(&(private_file.0, private_file.1.clone(), 5)))
+        {
+            let payload = format!("payload-for-{name}-ino-{ino}").into_bytes();
+            let digest = sha256_hex(&payload);
+            let offset = pack_blob.len() as u32;
+            let len = payload.len() as u32;
+            pack_blob.extend_from_slice(&payload);
+            pack_members.push(DirectPackMember {
+                id: digest.clone(),
+                offset,
+                len,
+            });
+            writes.push(DirectWriteCommit {
+                ino,
+                chunk_index: 0,
+                chunk_len: len,
+                file_size: len as u64,
+                exact_size: true,
+                digest: digest.clone(),
+                mtime_mode: Default::default(),
+                mtime_ns: 0,
+            });
+            expected_packed.insert(ino, (digest, offset, len));
+        }
+        let pack_digest = sha256_hex(&pack_blob);
+        backend
+            .put(&format!("group-packs/{pack_digest}"), &pack_blob)
+            .unwrap();
+        state
+            .direct
+            .commit_batch_parsed(
+                &state,
+                &DirectCommitBatchRequest {
+                    mount_id: 1,
+                    claim_epoch: 0,
+                    lease_id: None,
+                    packs: vec![DirectPackCommit {
+                        pack: pack_digest.clone(),
+                        members: pack_members,
+                    }],
+                    standalone_digests: Vec::new(),
+                    writes,
+                },
+                0,
+                &root_id,
+            )
+            .unwrap();
+
+        // Snapshot ground-truth hot stats BEFORE eviction so we verify 100% exact equality!
+        let hot_stats: HashMap<u64, dtfs_core::model::Stat> = {
+            let fs = state.fs.read().unwrap();
+            cold_targets
+                .iter()
+                .map(|(ino, _, _)| (*ino, fs.stat(*ino).unwrap()))
+                .chain(std::iter::once((
+                    private_file.0,
+                    fs.stat(private_file.0).unwrap(),
+                )))
+                .chain(std::iter::once((
+                    cold_symlink.0,
+                    fs.stat(cold_symlink.0).unwrap(),
+                )))
+                .collect()
+        };
+
+        // Checkpoint and evict down to page 0 + 1 page (pages 2..=5 guaranteed COLD!).
+        crate::flush_state(&state).unwrap();
+        state.fs.lock().unwrap().evict_cold_pages_to(1);
+        for pid in 2..=5u64 {
+            assert!(
+                state.fs.read().unwrap().cold_page_ref(pid).is_some(),
+                "page {pid} must be evicted cold before zero-lock point-read test"
+            );
+        }
+
+        // Capture baselines before all read-only cold point-read operations.
+        let meta_base = state.fs.read().unwrap().cold_meta_stats();
+        let ps_base = state.page_store.stats();
+        assert_eq!(meta_base.faults_installed_total, 0);
+        assert_eq!(ps_base.faults_total, 0);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let svc = Arc::new(FuseService::new(Arc::clone(&state)));
+
+        // A. DirectApi::read_plan_batch_parsed against cold pages 2..=5 (cold miss + warm repeat),
+        //    plus ENOENT (deleted hole on cold page + missing page), EISDIR, EACCES, and EFBIG.
+        let mut batch_reads: Vec<DirectReadPlanItem> = cold_targets
+            .iter()
+            .map(|(ino, _, _)| DirectReadPlanItem {
+                ino: *ino,
+                offset: 0,
+                size: expected_packed[ino].2 as usize,
+            })
+            .collect();
+        batch_reads.push(DirectReadPlanItem {
+            ino: hole_ino_on_cold_page,
+            offset: 0,
+            size: 64,
+        });
+        batch_reads.push(DirectReadPlanItem {
+            ino: 999_999_999,
+            offset: 0,
+            size: 64,
+        });
+        batch_reads.push(DirectReadPlanItem {
+            ino: cold_subdir.0,
+            offset: 0,
+            size: 64,
+        });
+        batch_reads.push(DirectReadPlanItem {
+            ino: cold_targets[0].0,
+            offset: 0,
+            size: (128 << 20),
+        });
+        let batch_req = DirectReadPlanBatchRequest { reads: batch_reads };
+
+        for round in 0..2 {
+            let raw = state
+                .direct
+                .read_plan_batch_parsed(&state, &batch_req, &root_id)
+                .unwrap();
+            let reply: DirectReadPlanBatchReply = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(reply.plans.len(), cold_targets.len() + 4);
+            for (idx, (ino, _, _)) in cold_targets.iter().enumerate() {
+                let p = &reply.plans[idx];
+                let (ref exp_dig, exp_off, exp_len) = expected_packed[ino];
+                assert_eq!(p.errno, 0, "round {round} ino {ino}");
+                assert_eq!(p.file_size, exp_len as u64);
+                assert_eq!(p.extents.len(), 1);
+                assert_eq!(
+                    p.extents[0].base,
+                    Some(DirectObjectLoc::Packed {
+                        digest: exp_dig.clone(),
+                        pack: pack_digest.clone(),
+                        pack_offset: exp_off,
+                        pack_len: exp_len,
+                    })
+                );
+            }
+            assert_eq!(reply.plans[cold_targets.len()].errno, libc::ENOENT);
+            assert_eq!(reply.plans[cold_targets.len() + 1].errno, libc::ENOENT);
+            assert_eq!(reply.plans[cold_targets.len() + 2].errno, libc::EISDIR);
+            assert_eq!(reply.plans[cold_targets.len() + 3].errno, libc::EFBIG);
+        }
+
+        // Non-root read_plan_batch on 0o600 root-owned cold file -> EACCES!
+        let unpriv_raw = state
+            .direct
+            .read_plan_batch_parsed(
+                &state,
+                &DirectReadPlanBatchRequest {
+                    reads: vec![DirectReadPlanItem {
+                        ino: private_file.0,
+                        offset: 0,
+                        size: 32,
+                    }],
+                },
+                &unpriv_id,
+            )
+            .unwrap();
+        let unpriv_reply: DirectReadPlanBatchReply = serde_json::from_slice(&unpriv_raw).unwrap();
+        assert_eq!(unpriv_reply.plans[0].errno, libc::EACCES);
+
+        // B. gRPC Stat, Lookup, GetXattr, ListXattr, Readlink, Access, GetAcl on cold inodes.
+        rt.block_on(async {
+            // Stat every cold sample file + deleted hole -> exact parity with hot_stats.
+            for (ino, _, _) in &cold_targets {
+                let rep = svc
+                    .stat(authed(pb::StatRequest {
+                        ino: *ino,
+                        follow: false,
+                    }))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(rep.errno, 0);
+                let got = rep.stat.unwrap();
+                let exp = &hot_stats[ino];
+                assert_eq!(got.ino, exp.ino);
+                assert_eq!(got.size, exp.size);
+                assert_eq!(got.mtime_ns, exp.mtime_ns);
+                assert_eq!(got.mode, exp.mode);
+                assert_eq!(got.xattr_hint, 2);
+            }
+            let hole_stat = svc
+                .stat(authed(pb::StatRequest {
+                    ino: hole_ino_on_cold_page,
+                    follow: false,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(hole_stat.errno, libc::ENOENT);
+
+            // Lookup cold child files inside hot `/hotdir` + missing name.
+            for (ino, name, _) in &cold_targets {
+                let rep = svc
+                    .lookup(authed(pb::LookupRequest {
+                        parent: hotdir_ino,
+                        name: name.as_bytes().to_vec(),
+                    }))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(rep.errno, 0);
+                let got = rep.stat.unwrap();
+                let exp = &hot_stats[ino];
+                assert_eq!(got.ino, exp.ino);
+                assert_eq!(got.size, exp.size);
+                assert_eq!(got.mtime_ns, exp.mtime_ns);
+            }
+            let missing_lookup = svc
+                .lookup(authed(pb::LookupRequest {
+                    parent: hotdir_ino,
+                    name: b"no-such-cold-file".to_vec(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(missing_lookup.errno, libc::ENOENT);
+
+            // GetXattr & ListXattr on cold file (present, ENODATA, EACCES).
+            let (x_ino, _, x_pid) = &cold_targets[0];
+            let gx = svc
+                .get_xattr(authed(pb::XattrRequest {
+                    ino: *x_ino,
+                    name: b"user.tag".to_vec(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(gx.errno, 0);
+            assert_eq!(gx.value, format!("val-{x_pid}-0").into_bytes());
+
+            let gx_miss = svc
+                .get_xattr(authed(pb::XattrRequest {
+                    ino: *x_ino,
+                    name: b"user.nonexistent".to_vec(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(gx_miss.errno, libc::ENODATA);
+
+            let gx_denied = svc
+                .get_xattr(authed_unpriv(pb::XattrRequest {
+                    ino: private_file.0,
+                    name: b"user.secret".to_vec(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(gx_denied.errno, libc::EACCES);
+
+            let lx = svc
+                .list_xattr(authed(pb::XattrRequest {
+                    ino: *x_ino,
+                    name: Vec::new(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(lx.errno, 0);
+            assert_eq!(
+                lx.names,
+                vec![b"user.meta".to_vec(), b"user.tag".to_vec()]
+            );
+
+            // Readlink on cold symlink + EINVAL on regular cold file.
+            let rl = svc
+                .readlink(authed(pb::ReadlinkRequest { ino: cold_symlink.0 }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(rl.errno, 0);
+            assert_eq!(rl.target, b"../cold-target");
+
+            let rl_file = svc
+                .readlink(authed(pb::ReadlinkRequest {
+                    ino: cold_targets[0].0,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(rl_file.errno, libc::EINVAL);
+
+            // Access & GetAcl on cold 0o600 file.
+            let acc_ok = svc
+                .access(authed(pb::AccessRequest {
+                    ino: private_file.0,
+                    mask: 4,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(acc_ok.errno, 0);
+
+            let acc_denied = svc
+                .access(authed_unpriv(pb::AccessRequest {
+                    ino: private_file.0,
+                    mask: 4,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(acc_denied.errno, libc::EACCES);
+
+            let acl_ok = svc
+                .get_acl(authed(pb::AclRequest {
+                    ino: private_file.0,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(acl_ok.errno, 0);
+            assert!(!acl_ok.policy_json.is_empty());
+        });
+
+        // C. CRITICAL INVARIANT ASSERTIONS:
+        //    ZERO page promotions, ZERO eviction thrashing, all cold pages STAYED cold,
+        //    while point-read + raw-LRU metrics increased!
+        let meta_after_reads = state.fs.read().unwrap().cold_meta_stats();
+        let ps_after_reads = state.page_store.stats();
+        assert_eq!(
+            meta_after_reads.faults_installed_total, 0,
+            "zero-lock point reads must install 0 cold pages, got {meta_after_reads:?}"
+        );
+        assert_eq!(
+            meta_after_reads.evictions_total, meta_base.evictions_total,
+            "zero-lock point reads must trigger 0 page evictions, got {meta_after_reads:?}"
+        );
+        assert_eq!(meta_after_reads.hot_pages, meta_base.hot_pages);
+        assert_eq!(meta_after_reads.cold_pages, meta_base.cold_pages);
+        assert_eq!(
+            ps_after_reads.faults_total, 0,
+            "zero-lock point reads must trigger 0 full-page faults, got {ps_after_reads:?}"
+        );
+        assert!(
+            ps_after_reads.point_reads_total > 0,
+            "expected point_reads_total > 0, got {ps_after_reads:?}"
+        );
+        assert!(
+            ps_after_reads.point_read_raw_hits_total > 0,
+            "expected point_read_raw_hits_total > 0, got {ps_after_reads:?}"
+        );
+        assert!(ps_after_reads.raw_cache_pages >= 4);
+        assert!(ps_after_reads.raw_cache_bytes > 0);
+        for pid in 2..=5u64 {
+            assert!(
+                state.fs.read().unwrap().cold_page_ref(pid).is_some(),
+                "page {pid} must remain cold after all read-only point reads"
+            );
+        }
+
+        // Verify /metrics exposes all 4 new point-read & raw-cache metrics with positive values.
+        let metrics_body = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = std::net::TcpStream::connect(addr).unwrap();
+            let (mut server_stream, _) = listener.accept().unwrap();
+            let mut req = crate::Request {
+                method: "GET".into(),
+                path: "/metrics".into(),
+                headers: std::collections::BTreeMap::new(),
+                body: Vec::new(),
+                raw_io: None,
+            };
+            crate::handle(&state, &mut req, &mut server_stream, false).unwrap();
+            drop(server_stream);
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).unwrap();
+            resp
+        };
+        assert!(metrics_body.contains(&format!(
+            "dtfs_cold_meta_point_reads_total {}",
+            ps_after_reads.point_reads_total
+        )));
+        assert!(metrics_body.contains(&format!(
+            "dtfs_cold_meta_point_read_raw_hits_total {}",
+            ps_after_reads.point_read_raw_hits_total
+        )));
+        assert!(metrics_body.contains(&format!(
+            "dtfs_cold_meta_raw_cache_bytes {}",
+            ps_after_reads.raw_cache_bytes
+        )));
+        assert!(metrics_body.contains(&format!(
+            "dtfs_cold_meta_raw_cache_pages {}",
+            ps_after_reads.raw_cache_pages
+        )));
+
+        // D. Mutations (`set_attr`, `rename`, `unlink`, `commit_batch`) on those exact same
+        //    cold inodes still promote cleanly and update state accurately!
+        let setattr_target = cold_targets[0].clone();
+        let rename_target = cold_targets[1].clone();
+        let unlink_target = cold_targets[2].clone();
+        let commit_target = cold_targets[3].clone();
+
+        rt.block_on(async {
+            // 1. SetAttr (chmod 0o600) on cold file.
+            let sa = svc
+                .set_attr(authed(pb::SetAttrRequest {
+                    ino: setattr_target.0,
+                    fh: 0,
+                    valid: 1,
+                    mode: 0o600,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(sa.errno, 0);
+            assert_eq!(sa.stat.unwrap().mode & 0o777, 0o600);
+
+            // 2. Rename cold file.
+            let rn = svc
+                .rename(authed(pb::RenameRequest {
+                    old_parent: hotdir_ino,
+                    old_name: rename_target.1.as_bytes().to_vec(),
+                    new_parent: hotdir_ino,
+                    new_name: b"renamed-after-point-read".to_vec(),
+                    flags: 0,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(rn.errno, 0);
+
+            // 3. Unlink cold file.
+            let ul = svc
+                .unlink(authed(pb::UnlinkRequest {
+                    parent: hotdir_ino,
+                    name: unlink_target.1.as_bytes().to_vec(),
+                    directory: false,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(ul.errno, 0);
+        });
+
+        // 4. Direct commit_batch on cold file on page 3.
+        let updated_payload = b"updated-cold-file-after-point-read".to_vec();
+        let updated_digest = sha256_hex(&updated_payload);
+        let updated_len = updated_payload.len() as u32;
+        backend
+            .put(&format!("chunks/{updated_digest}"), &updated_payload)
+            .unwrap();
+        state
+            .direct
+            .commit_batch_parsed(
+                &state,
+                &DirectCommitBatchRequest {
+                    mount_id: 1,
+                    claim_epoch: 0,
+                    lease_id: None,
+                    packs: Vec::new(),
+                    standalone_digests: vec![updated_digest.clone()],
+                    writes: vec![DirectWriteCommit {
+                        ino: commit_target.0,
+                        chunk_index: 0,
+                        chunk_len: updated_len,
+                        file_size: updated_len as u64,
+                        exact_size: true,
+                        digest: updated_digest.clone(),
+                        mtime_mode: Default::default(),
+                        mtime_ns: 0,
+                    }],
+                },
+                0,
+                &root_id,
+            )
+            .unwrap();
+
+        assert!(
+            state.fs.read().unwrap().cold_meta_stats().faults_installed_total > 0,
+            "mutations on cold inodes must promote their pages cleanly"
+        );
+
+        // Flush new checkpoint + evict back to page 0, then point-read mutated files again:
+        // must observe updated mode/rename/unlink/chunk with ZERO new page promotions!
+        crate::flush_state(&state).unwrap();
+        state.fs.lock().unwrap().evict_cold_pages_to(1);
+        let faults_before_verify = state
+            .fs
+            .read()
+            .unwrap()
+            .cold_meta_stats()
+            .faults_installed_total;
+        let evictions_before_verify = state.fs.read().unwrap().cold_meta_stats().evictions_total;
+
+        rt.block_on(async {
+            let sa_check = svc
+                .stat(authed(pb::StatRequest {
+                    ino: setattr_target.0,
+                    follow: false,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(sa_check.errno, 0);
+            assert_eq!(sa_check.stat.unwrap().mode & 0o777, 0o600);
+
+            let rn_new = svc
+                .lookup(authed(pb::LookupRequest {
+                    parent: hotdir_ino,
+                    name: b"renamed-after-point-read".to_vec(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(rn_new.errno, 0);
+            assert_eq!(rn_new.stat.unwrap().ino, rename_target.0);
+
+            let rn_old = svc
+                .lookup(authed(pb::LookupRequest {
+                    parent: hotdir_ino,
+                    name: rename_target.1.as_bytes().to_vec(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(rn_old.errno, libc::ENOENT);
+
+            let ul_check = svc
+                .stat(authed(pb::StatRequest {
+                    ino: unlink_target.0,
+                    follow: false,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(ul_check.errno, libc::ENOENT);
+        });
+
+        let plan_raw = state
+            .direct
+            .read_plan_batch_parsed(
+                &state,
+                &DirectReadPlanBatchRequest {
+                    reads: vec![DirectReadPlanItem {
+                        ino: commit_target.0,
+                        offset: 0,
+                        size: updated_len as usize,
+                    }],
+                },
+                &root_id,
+            )
+            .unwrap();
+        let plan_rep: DirectReadPlanBatchReply = serde_json::from_slice(&plan_raw).unwrap();
+        assert_eq!(plan_rep.plans[0].errno, 0);
+        assert_eq!(plan_rep.plans[0].file_size, updated_len as u64);
+        assert_eq!(
+            plan_rep.plans[0].extents[0].base,
+            Some(DirectObjectLoc::Chunk {
+                digest: updated_digest,
+            })
+        );
+
+        assert_eq!(
+            state
+                .fs
+                .read()
+                .unwrap()
+                .cold_meta_stats()
+                .faults_installed_total,
+            faults_before_verify,
+            "post-mutation cold point reads must not promote pages"
+        );
+        assert_eq!(
+            state.fs.read().unwrap().cold_meta_stats().evictions_total,
+            evictions_before_verify,
+            "post-mutation cold point reads must not trigger evictions"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn coherence_zero_lock_cold_ancestry_single_batch_and_recall() {
+        use dtfs_core::{
+            direct::{CoherenceClientKind, CoherenceLeaseRequest, CoherenceMode},
+            model::INODE_PAGE_SHIFT,
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "dtfs-coh-cold-ancestry-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let backend = Arc::new(CountingColdBackend::new(root.join("objects")));
+
+        let mut limits = Limits::default();
+        limits.cold_metadata_enabled = true;
+        limits.hot_inode_pages_max = 2;
+        limits.max_inodes = 100_000;
+        limits.list_entries = 100_000;
+
+        let state = build_cold_state(
+            root.join("cache"),
+            backend,
+            &limits,
+            crate::claim::Enforcement::Advisory,
+            false,
+        );
+        let root_id = Identity::root();
+
+        fn authed_mount<T>(msg: T, mount_id: u64) -> Request<T> {
+            let mut req = Request::new(msg);
+            req.metadata_mut()
+                .insert("authorization", MetadataValue::from_static("Bearer fuse-token"));
+            req.metadata_mut().insert(
+                "x-dtfs-mount",
+                MetadataValue::try_from(mount_id.to_string()).unwrap(),
+            );
+            req
+        }
+
+        // Create `/dir_a` and `/dir_b` on page 0 (hot), plus cold files across pages 2..=5
+        // and a nested cold directory `/dir_a/cold_sub` on cold page 3 with a child file on page 5!
+        let dir_a;
+        let dir_b;
+        let cold_sub_in_a;
+        let cold_nested_file_in_a;
+        let mut cold_files_a: Vec<u64> = Vec::new();
+        let mut cold_files_b: Vec<u64> = Vec::new();
+        {
+            let mut fs = state.fs.lock().unwrap();
+            dir_a = fs
+                .create("/dir_a", Kind::Dir, 0o755, &root_id, None)
+                .unwrap()
+                .ino;
+            dir_b = fs
+                .create("/dir_b", Kind::Dir, 0o755, &root_id, None)
+                .unwrap()
+                .ino;
+            assert_eq!(dir_a >> INODE_PAGE_SHIFT, 0);
+            assert_eq!(dir_b >> INODE_PAGE_SHIFT, 0);
+
+            let pad_dir = fs
+                .create("/pad", Kind::Dir, 0o755, &root_id, None)
+                .unwrap()
+                .ino;
+            let mut pad_seq = 0usize;
+            let mut pad_to_page = |fs: &mut Fs, target_page: u64| {
+                while (fs.tree().next_ino >> INODE_PAGE_SHIFT) < target_page {
+                    let name = format!("p-{pad_seq:05}");
+                    pad_seq += 1;
+                    fs.create_node_at(pad_dir, &name, Kind::File, 0o644, 0, None, &root_id, None)
+                        .unwrap();
+                }
+            };
+
+            pad_to_page(&mut fs, 2);
+            for i in 0..4 {
+                let st_a = fs
+                    .create_node_at(
+                        dir_a,
+                        &format!("a2-{i}"),
+                        Kind::File,
+                        0o644,
+                        0,
+                        None,
+                        &root_id,
+                        None,
+                    )
+                    .unwrap();
+                let st_b = fs
+                    .create_node_at(
+                        dir_b,
+                        &format!("b2-{i}"),
+                        Kind::File,
+                        0o644,
+                        0,
+                        None,
+                        &root_id,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(st_a.ino >> INODE_PAGE_SHIFT, 2);
+                assert_eq!(st_b.ino >> INODE_PAGE_SHIFT, 2);
+                cold_files_a.push(st_a.ino);
+                cold_files_b.push(st_b.ino);
+            }
+
+            pad_to_page(&mut fs, 3);
+            cold_sub_in_a = fs
+                .create_node_at(
+                    dir_a,
+                    "cold_sub",
+                    Kind::Dir,
+                    0o755,
+                    0,
+                    None,
+                    &root_id,
+                    None,
+                )
+                .unwrap()
+                .ino;
+            assert_eq!(cold_sub_in_a >> INODE_PAGE_SHIFT, 3);
+            for i in 0..4 {
+                let st_b = fs
+                    .create_node_at(
+                        dir_b,
+                        &format!("b3-{i}"),
+                        Kind::File,
+                        0o644,
+                        0,
+                        None,
+                        &root_id,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(st_b.ino >> INODE_PAGE_SHIFT, 3);
+                cold_files_b.push(st_b.ino);
+            }
+
+            pad_to_page(&mut fs, 4);
+            for i in 0..4 {
+                let st_a = fs
+                    .create_node_at(
+                        dir_a,
+                        &format!("a4-{i}"),
+                        Kind::File,
+                        0o644,
+                        0,
+                        None,
+                        &root_id,
+                        None,
+                    )
+                    .unwrap();
+                let st_b = fs
+                    .create_node_at(
+                        dir_b,
+                        &format!("b4-{i}"),
+                        Kind::File,
+                        0o644,
+                        0,
+                        None,
+                        &root_id,
+                        None,
+                    )
+                    .unwrap();
+                cold_files_a.push(st_a.ino);
+                cold_files_b.push(st_b.ino);
+            }
+
+            pad_to_page(&mut fs, 5);
+            cold_nested_file_in_a = fs
+                .create_node_at(
+                    cold_sub_in_a,
+                    "nested-leaf",
+                    Kind::File,
+                    0o644,
+                    0,
+                    None,
+                    &root_id,
+                    None,
+                )
+                .unwrap()
+                .ino;
+            assert_eq!(cold_nested_file_in_a >> INODE_PAGE_SHIFT, 5);
+            for i in 0..4 {
+                let st_b = fs
+                    .create_node_at(
+                        dir_b,
+                        &format!("b5-{i}"),
+                        Kind::File,
+                        0o644,
+                        0,
+                        None,
+                        &root_id,
+                        None,
+                    )
+                    .unwrap();
+                cold_files_b.push(st_b.ino);
+            }
+        }
+
+        // Checkpoint and evict down to page 0 so pages 2..=5 are COLD.
+        crate::flush_state(&state).unwrap();
+        state.fs.lock().unwrap().evict_cold_pages_to(1);
+        for pid in 2..=5u64 {
+            assert!(
+                state.fs.read().unwrap().cold_page_ref(pid).is_some(),
+                "page {pid} must be evicted cold"
+            );
+        }
+
+        // Register two disjoint SingleWriter mounts: mount 101 on `/dir_a`, mount 102 on `/dir_b`.
+        let lease_a = state
+            .coherence
+            .register_or_renew_lease(
+                &state.fs,
+                &CoherenceLeaseRequest {
+                    mount_id: 101,
+                    root_ino: dir_a,
+                    client_kind: CoherenceClientKind::Fuse,
+                    wants_single_writer: true,
+                    lease_ttl_secs: 60,
+                    release: false,
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(lease_a.mode, CoherenceMode::SingleWriter);
+        let lease_b = state
+            .coherence
+            .register_or_renew_lease(
+                &state.fs,
+                &CoherenceLeaseRequest {
+                    mount_id: 102,
+                    root_ino: dir_b,
+                    client_kind: CoherenceClientKind::Fuse,
+                    wants_single_writer: true,
+                    lease_ttl_secs: 60,
+                    release: false,
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(lease_b.mode, CoherenceMode::SingleWriter);
+
+        let meta_base = state.fs.read().unwrap().cold_meta_stats();
+        let ps_base = state.page_store.stats();
+        assert_eq!(meta_base.faults_installed_total, 0);
+        assert_eq!(ps_base.faults_total, 0);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let svc = Arc::new(FuseService::new(Arc::clone(&state)));
+
+        // 1. Disjoint single + batch + gRPC reads on cold files in `/dir_b` by mount 102:
+        //    must return 0 recalls (mount 101 stays SingleWriter) and 0 full-page faults!
+        for &ino_b in &cold_files_b {
+            let waits = state
+                .coherence
+                .collect_recalls_for_access(&state.fs, 102, ino_b)
+                .unwrap();
+            assert!(waits.is_empty(), "disjoint cold file {ino_b} must not recall mount 101");
+        }
+        let batch_disjoint = state
+            .coherence
+            .collect_recalls_for_access_batch(&state.fs, 102, &cold_files_b)
+            .unwrap();
+        assert!(batch_disjoint.is_empty());
+
+        rt.block_on(async {
+            for &ino_b in &cold_files_b {
+                state
+                    .coherence
+                    .ensure_coherent_access_async(&state.fs, 102, ino_b)
+                    .await
+                    .unwrap();
+                // Full gRPC stat + open(O_RDONLY) + close with coherence gate active!
+                let st = svc
+                    .stat(authed_mount(
+                        pb::StatRequest {
+                            ino: ino_b,
+                            follow: false,
+                        },
+                        102,
+                    ))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(st.errno, 0);
+                let op = svc
+                    .open(authed_mount(
+                        pb::OpenRequest {
+                            ino: ino_b,
+                            flags: libc::O_RDONLY as u32,
+                            writeback: false,
+                            mount: 102,
+                        },
+                        102,
+                    ))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(op.errno, 0);
+                assert!(op.fh > 0);
+                let cl = svc
+                    .close(authed_mount(pb::CloseRequest { fh: op.fh }, 102))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(cl.errno, 0);
+            }
+        });
+        assert_eq!(state.coherence.active_single_writers(), 2);
+
+        // 2. Multi-hop cold ancestry (`nested-leaf` on page 5 -> `cold_sub` on page 3 -> `/dir_a` on page 0):
+        //    access by mount 102 MUST detect intersection and recall mount 101 with 0 page faults!
+        let waits_nested = state
+            .coherence
+            .collect_recalls_for_access(&state.fs, 102, cold_nested_file_in_a)
+            .unwrap();
+        assert_eq!(waits_nested.len(), 1);
+        assert_eq!(waits_nested[0].mount_id(), 101);
+        state
+            .coherence
+            .ack_recall(101, 0, waits_nested[0].target_epoch(), true)
+            .unwrap();
+        assert_eq!(state.coherence.active_single_writers(), 1);
+
+        // 3. Re-register a fresh SingleWriter on `/dir_a` (mount 103) and verify intersecting
+        //    batch access (`collect_recalls_for_access_batch`) recalls mount 103 with 0 faults!
+        let _ = state
+            .coherence
+            .register_or_renew_lease(
+                &state.fs,
+                &CoherenceLeaseRequest {
+                    mount_id: 101,
+                    root_ino: dir_a,
+                    client_kind: CoherenceClientKind::Fuse,
+                    wants_single_writer: false,
+                    lease_ttl_secs: 60,
+                    release: true,
+                },
+                0,
+            )
+            .unwrap();
+        let lease_c = state
+            .coherence
+            .register_or_renew_lease(
+                &state.fs,
+                &CoherenceLeaseRequest {
+                    mount_id: 103,
+                    root_ino: dir_a,
+                    client_kind: CoherenceClientKind::Fuse,
+                    wants_single_writer: true,
+                    lease_ttl_secs: 60,
+                    release: false,
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(lease_c.mode, CoherenceMode::SingleWriter);
+
+        let mut mixed_batch = cold_files_b.clone();
+        mixed_batch.push(cold_files_a[0]);
+        let waits_batch = state
+            .coherence
+            .collect_recalls_for_access_batch(&state.fs, 102, &mixed_batch)
+            .unwrap();
+        assert_eq!(waits_batch.len(), 1);
+        assert_eq!(waits_batch[0].mount_id(), 103);
+        state
+            .coherence
+            .ack_recall(103, 0, waits_batch[0].target_epoch(), true)
+            .unwrap();
+
+        // 4. Register a SingleWriter rooted on COLD `/dir_a/cold_sub` (mount 104) after releasing 103,
+        //    and verify tree-wide access on `/dir_a` recalls 104 AND `resolve_nearest_existing_ino_faultable`
+        //    resolves through cold dir `/dir_a/cold_sub` with 0 page faults!
+        let _ = state
+            .coherence
+            .register_or_renew_lease(
+                &state.fs,
+                &CoherenceLeaseRequest {
+                    mount_id: 103,
+                    root_ino: dir_a,
+                    client_kind: CoherenceClientKind::Fuse,
+                    wants_single_writer: false,
+                    lease_ttl_secs: 60,
+                    release: true,
+                },
+                0,
+            )
+            .unwrap();
+        let lease_cold_root = state
+            .coherence
+            .register_or_renew_lease(
+                &state.fs,
+                &CoherenceLeaseRequest {
+                    mount_id: 104,
+                    root_ino: cold_sub_in_a,
+                    client_kind: CoherenceClientKind::Fuse,
+                    wants_single_writer: true,
+                    lease_ttl_secs: 60,
+                    release: false,
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(lease_cold_root.mode, CoherenceMode::SingleWriter);
+
+        let nearest = state
+            .coherence
+            .resolve_nearest_existing_ino_faultable(&state.fs, "/dir_a/cold_sub/nested-leaf");
+        assert_eq!(nearest, cold_nested_file_in_a);
+
+        let waits_tree = state
+            .coherence
+            .collect_recalls_for_tree_access(&state.fs, 102, dir_a)
+            .unwrap();
+        assert_eq!(waits_tree.len(), 1);
+        assert_eq!(waits_tree[0].mount_id(), 104);
+        state
+            .coherence
+            .ack_recall(104, 0, waits_tree[0].target_epoch(), true)
+            .unwrap();
+
+        // 5. HARD INVARIANT: ZERO full-page faults, ZERO evictions, positive cold point reads!
+        let meta_after = state.fs.read().unwrap().cold_meta_stats();
+        let ps_after = state.page_store.stats();
+        assert_eq!(
+            meta_after.faults_installed_total, 0,
+            "coherence cold ancestry must install 0 pages, got {meta_after:?}"
+        );
+        assert_eq!(
+            meta_after.evictions_total, meta_base.evictions_total,
+            "coherence cold ancestry must trigger 0 evictions, got {meta_after:?}"
+        );
+        assert_eq!(
+            ps_after.faults_total, 0,
+            "coherence cold ancestry must trigger 0 full-page faults, got {ps_after:?}"
+        );
+        assert!(
+            ps_after.point_reads_total > ps_base.point_reads_total,
+            "expected point_reads_total to advance, got {ps_after:?}"
+        );
+        for pid in 2..=5u64 {
+            assert!(
+                state.fs.read().unwrap().cold_page_ref(pid).is_some(),
+                "page {pid} must remain cold after coherence ancestry checks"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fuse_grpc_list_cookie_list_open_lseek_zero_lock_cold_pages() {
+        use dtfs_core::model::{CHUNK, INODE_PAGE_SHIFT};
+
+        let root = std::env::temp_dir().join(format!(
+            "dtfs-cold-list-open-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let backend = Arc::new(CountingColdBackend::new(root.join("objects")));
+
+        let mut limits = Limits::default();
+        limits.cold_metadata_enabled = true;
+        limits.hot_inode_pages_max = 2;
+        limits.max_inodes = 100_000;
+        limits.list_entries = 100_000;
+
+        let state = build_cold_state(
+            root.join("cache"),
+            backend,
+            &limits,
+            crate::claim::Enforcement::Advisory,
+            false,
+        );
+        let mut state = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("unique state"));
+        state.accounts.push(crate::Account {
+            username: "unpriv".into(),
+            password: "pw".into(),
+            token: Some("tok-unpriv-list".into()),
+            id: Identity {
+                uid: 1000,
+                gid: 1000,
+                groups: vec![1000],
+            },
+            s3_secret: None,
+        });
+        let state = Arc::new(state);
+        let root_id = Identity::root();
+
+        fn authed_unpriv<T>(msg: T) -> Request<T> {
+            let mut req = Request::new(msg);
+            req.metadata_mut().insert(
+                "authorization",
+                MetadataValue::from_static("Bearer tok-unpriv-list"),
+            );
+            req
+        }
+
+        let big_dir;
+        let small_dir;
+        let cold_private_ino;
+        let cold_subdir_ino;
+        let cold_sparse_ino;
+        let cold_hole_ino;
+        let cold_trunc_ino;
+        {
+            let mut fs = state.fs.lock().unwrap();
+            big_dir = fs
+                .create("/coldlist", Kind::Dir, 0o755, &root_id, None)
+                .unwrap()
+                .ino;
+            small_dir = fs
+                .create("/smallcold", Kind::Dir, 0o755, &root_id, None)
+                .unwrap()
+                .ino;
+            let pad_dir = fs
+                .create("/pad", Kind::Dir, 0o755, &root_id, None)
+                .unwrap()
+                .ino;
+            assert_eq!(big_dir >> INODE_PAGE_SHIFT, 0);
+            assert_eq!(small_dir >> INODE_PAGE_SHIFT, 0);
+
+            let mut pad_seq = 0usize;
+            let mut pad_to_page = |fs: &mut Fs, target_page: u64| {
+                while (fs.tree().next_ino >> INODE_PAGE_SHIFT) < target_page {
+                    let name = format!("p-{pad_seq:05}");
+                    pad_seq += 1;
+                    fs.create_node_at(pad_dir, &name, Kind::File, 0o644, 0, None, &root_id, None)
+                        .unwrap();
+                }
+            };
+
+            // Populate `/coldlist` (64 entries across pages 2..=5) and `/smallcold` (12 entries across pages 2..=5).
+            let mut priv_ino = 0;
+            let mut sub_ino = 0;
+            let mut sparse_ino = 0;
+            let mut hole_ino = 0;
+            let mut trunc_ino = 0;
+            for target_page in 2..=5u64 {
+                pad_to_page(&mut fs, target_page);
+                for idx in 0..16 {
+                    let name = format!("f-p{target_page}-{idx:02}");
+                    let st = fs
+                        .create_node_at(
+                            big_dir,
+                            &name,
+                            Kind::File,
+                            if idx % 2 == 0 { 0o644 } else { 0o640 },
+                            0,
+                            None,
+                            &root_id,
+                            None,
+                        )
+                        .unwrap();
+                    assert_eq!(st.ino >> INODE_PAGE_SHIFT, target_page);
+                    if idx % 3 == 0 {
+                        fs.set_xattr(
+                            st.ino,
+                            "user.k",
+                            Some(format!("v-{target_page}-{idx}").into_bytes()),
+                            0,
+                            &root_id,
+                        )
+                        .unwrap();
+                    }
+                    if target_page == 2 && idx == 0 {
+                        let fh = fs.open(st.ino, libc::O_RDWR, &root_id).unwrap();
+                        fs.write(st.ino, 0, b"hello-cold-trunc", &root_id, Some(fh))
+                            .unwrap();
+                        fs.close(fh, &root_id).unwrap();
+                        trunc_ino = st.ino;
+                    }
+                }
+                for idx in 0..3 {
+                    let name = format!("s-p{target_page}-{idx:02}");
+                    let st = fs
+                        .create_node_at(
+                            small_dir,
+                            &name,
+                            Kind::File,
+                            0o644,
+                            0,
+                            None,
+                            &root_id,
+                            None,
+                        )
+                        .unwrap();
+                    assert_eq!(st.ino >> INODE_PAGE_SHIFT, target_page);
+                    if idx == 1 {
+                        fs.set_xattr(st.ino, "user.s", Some(b"1".to_vec()), 0, &root_id)
+                            .unwrap();
+                    }
+                }
+                if target_page == 3 {
+                    priv_ino = fs
+                        .create_node_at(
+                            big_dir,
+                            "z-private",
+                            Kind::File,
+                            0o600,
+                            0,
+                            None,
+                            &root_id,
+                            None,
+                        )
+                        .unwrap()
+                        .ino;
+                    sub_ino = fs
+                        .create_node_at(
+                            big_dir,
+                            "z-subdir",
+                            Kind::Dir,
+                            0o755,
+                            0,
+                            None,
+                            &root_id,
+                            None,
+                        )
+                        .unwrap()
+                        .ino;
+                    let tmp = fs
+                        .create_node_at(
+                            pad_dir,
+                            "z-hole",
+                            Kind::File,
+                            0o644,
+                            0,
+                            None,
+                            &root_id,
+                            None,
+                        )
+                        .unwrap()
+                        .ino;
+                    fs.unlink_at(pad_dir, "z-hole", false, &root_id).unwrap();
+                    hole_ino = tmp;
+                }
+                if target_page == 4 {
+                    sparse_ino = fs
+                        .create_node_at(
+                            big_dir,
+                            "z-sparse",
+                            Kind::File,
+                            0o644,
+                            0,
+                            None,
+                            &root_id,
+                            None,
+                        )
+                        .unwrap()
+                        .ino;
+                    let fh = fs.open(sparse_ino, libc::O_RDWR, &root_id).unwrap();
+                    let data_off = (CHUNK as u64) * 2;
+                    fs.write(sparse_ino, data_off, b"sparse-data", &root_id, Some(fh))
+                        .unwrap();
+                    fs.close(fh, &root_id).unwrap();
+                }
+            }
+            cold_private_ino = priv_ino;
+            cold_subdir_ino = sub_ino;
+            cold_sparse_ino = sparse_ino;
+            cold_hole_ino = hole_ino;
+            cold_trunc_ino = trunc_ino;
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let svc = Arc::new(FuseService::new(Arc::clone(&state)));
+
+        // Helper to drain all `list_cookie` pages with a given `limit`.
+        let drain_list_cookie = |svc: Arc<FuseService>, dir_ino: u64, limit: u32| -> Vec<(u64, String, pb::Stat)> {
+            rt.block_on(async {
+                let mut out = Vec::new();
+                let mut cookie = 0u64;
+                loop {
+                    let rep = svc
+                        .list_cookie(authed(pb::ListCookieRequest {
+                            ino: dir_ino,
+                            cookie,
+                            limit,
+                        }))
+                        .await
+                        .unwrap()
+                        .into_inner();
+                    assert_eq!(rep.errno, 0, "list_cookie failed: {}", rep.message);
+                    for entry in rep.entries {
+                        out.push((entry.cookie, entry.name, entry.stat.unwrap()));
+                    }
+                    if rep.eof {
+                        break;
+                    }
+                    assert!(rep.next_cookie > cookie, "cookie must advance monotonically");
+                    cookie = rep.next_cookie;
+                }
+                out
+            })
+        };
+
+        // Snapshot ground-truth HOT listings & lseek BEFORE eviction!
+        // Note: `small_dir` is unindexed (`cookie=0, limit=64`), `big_dir` triggers pagination (`limit=17`)
+        // AFTER eviction by NOT running `big_dir` before eviction? Wait: snapshot `big_dir` via
+        // `Fs::list_cookie_page_with_meta` after `ensure_cookie_index` on a clone or snapshot BOTH:
+        // 1) Snapshot `small_dir` unindexed (does NOT create `dir_cookies`!).
+        let hot_small = drain_list_cookie(Arc::clone(&svc), small_dir, 64);
+        assert_eq!(hot_small.len(), 12);
+        // 2) Snapshot `big_dir` sorted expected stats under `&Fs` WITHOUT building `dir_cookies`,
+        //    so cold round 1 ALSO exercises the `NeedsCookieIndex` -> `ensure_cookie_index` path!
+        let hot_big_by_name: HashMap<String, pb::Stat> = {
+            let fs = state.fs.read().unwrap();
+            let dir_node = fs.inode(big_dir).unwrap();
+            assert!(
+                fs.list_cookie_page_hot_or_cold(big_dir, 0, 18, &root_id)
+                    .unwrap()
+                    .is_none(),
+                "big_dir must start unindexed to exercise cold ensure_cookie_index"
+            );
+            dir_node
+                .children
+                .iter()
+                .map(|(name, &ino)| {
+                    let (st, gen, hint) = Fs::inode_list_meta(fs.inode(ino).unwrap());
+                    (name.clone(), stat_from_parts(&st, gen, hint))
+                })
+                .collect()
+        };
+        assert_eq!(hot_big_by_name.len(), 67);
+        let hot_legacy_small: Vec<(Vec<u8>, pb::Stat)> = rt.block_on(async {
+            let rep = svc
+                .list(authed(pb::ListRequest {
+                    ino: small_dir,
+                    offset: 0,
+                    max_bytes: 65536,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(rep.errno, 0);
+            rep.entries
+                .into_iter()
+                .map(|e| (e.name, e.stat.unwrap()))
+                .collect()
+        });
+        assert_eq!(hot_legacy_small.len(), 12);
+        let (hot_seek_data, hot_seek_hole) = {
+            let fs = state.fs.read().unwrap();
+            (
+                fs.lseek(cold_sparse_ino, 0, libc::SEEK_DATA).unwrap(),
+                fs.lseek(cold_sparse_ino, (CHUNK as u64) * 2, libc::SEEK_HOLE)
+                    .unwrap(),
+            )
+        };
+        assert_eq!(hot_seek_data, (CHUNK as u64) * 2);
+
+        // Checkpoint and evict pages 2..=5 to COLD!
+        crate::flush_state(&state).unwrap();
+        state.fs.lock().unwrap().evict_cold_pages_to(1);
+        for pid in 2..=5u64 {
+            assert!(
+                state.fs.read().unwrap().cold_page_ref(pid).is_some(),
+                "page {pid} must be cold"
+            );
+        }
+
+        let meta_base = state.fs.read().unwrap().cold_meta_stats();
+        let ps_base = state.page_store.stats();
+        assert_eq!(meta_base.faults_installed_total, 0);
+        assert_eq!(ps_base.faults_total, 0);
+
+        // A. Single-page unindexed `list_cookie` on `/smallcold` (round 1 cold miss + round 2 raw-LRU inline hit!).
+        for _round in 0..2 {
+            let cold_small = drain_list_cookie(Arc::clone(&svc), small_dir, 64);
+            assert_eq!(cold_small, hot_small, "cold unindexed list_cookie must match hot byte-for-byte");
+        }
+
+        // B. Paginated `list_cookie` (`limit = 17`, 4 pages!) on `/coldlist`:
+        //    round 1 builds `dir_cookies` via `ensure_cookie_index` + cold batch point-read;
+        //    round 2 hits indexed `cookie == 0` & `cookie > 0` with warm `RawPageCache`!
+        let cold_big_r1 = drain_list_cookie(Arc::clone(&svc), big_dir, 17);
+        let cold_big_r2 = drain_list_cookie(Arc::clone(&svc), big_dir, 17);
+        assert_eq!(cold_big_r1, cold_big_r2, "paginated cold list_cookie must be deterministic");
+        assert_eq!(cold_big_r1.len(), hot_big_by_name.len());
+        for (_, name, got_stat) in &cold_big_r1 {
+            let exp_stat = hot_big_by_name
+                .get(name)
+                .unwrap_or_else(|| panic!("unexpected entry {name}"));
+            assert_eq!(got_stat, exp_stat, "stat mismatch on cold entry {name}");
+        }
+
+        // C. Legacy offset-based `list` on `/smallcold` with cold children -> exact parity!
+        let cold_legacy_small: Vec<(Vec<u8>, pb::Stat)> = rt.block_on(async {
+            let rep = svc
+                .list(authed(pb::ListRequest {
+                    ino: small_dir,
+                    offset: 0,
+                    max_bytes: 65536,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(rep.errno, 0);
+            rep.entries
+                .into_iter()
+                .map(|e| (e.name, e.stat.unwrap()))
+                .collect()
+        });
+        assert_eq!(cold_legacy_small, hot_legacy_small);
+
+        // D. Non-truncating `open` (`O_RDONLY`, `O_RDWR`, `EACCES`, `EISDIR`, `ENOENT`) + `close` + `lseek` on cold inodes!
+        rt.block_on(async {
+            // Open sparse cold file O_RDONLY, run lseek(SEEK_DATA & SEEK_HOLE) via both fh and ino, then close!
+            let op = svc
+                .open(authed(pb::OpenRequest {
+                    ino: cold_sparse_ino,
+                    flags: libc::O_RDONLY as u32,
+                    writeback: false,
+                    mount: 77,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(op.errno, 0);
+            assert!(op.fh > 0);
+
+            let sd = svc
+                .lseek(authed(pb::LseekRequest {
+                    ino: cold_sparse_ino,
+                    fh: op.fh,
+                    offset: 0,
+                    whence: libc::SEEK_DATA as u32,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(sd.errno, 0);
+            assert_eq!(sd.offset, hot_seek_data);
+
+            let sh = svc
+                .lseek(authed(pb::LseekRequest {
+                    ino: cold_sparse_ino,
+                    fh: 0,
+                    offset: (CHUNK as u64) * 2,
+                    whence: libc::SEEK_HOLE as u32,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(sh.errno, 0);
+            assert_eq!(sh.offset, hot_seek_hole);
+
+            let cl = svc
+                .close(authed(pb::CloseRequest { fh: op.fh }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(cl.errno, 0);
+
+            // EACCES on cold 0o600 file for unprivileged user.
+            let denied = svc
+                .open(authed_unpriv(pb::OpenRequest {
+                    ino: cold_private_ino,
+                    flags: libc::O_RDONLY as u32,
+                    writeback: false,
+                    mount: 0,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(denied.errno, libc::EACCES);
+
+            // EISDIR on cold subdir with O_WRONLY.
+            let isdir = svc
+                .open(authed(pb::OpenRequest {
+                    ino: cold_subdir_ino,
+                    flags: libc::O_WRONLY as u32,
+                    writeback: false,
+                    mount: 0,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(isdir.errno, libc::EISDIR);
+
+            // ENOENT on deleted hole in a cold page.
+            let enoent = svc
+                .open(authed(pb::OpenRequest {
+                    ino: cold_hole_ino,
+                    flags: libc::O_RDONLY as u32,
+                    writeback: false,
+                    mount: 0,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(enoent.errno, libc::ENOENT);
+        });
+
+        // E. HARD INVARIANT: ZERO full-page faults, ZERO evictions, positive point reads & raw hits!
+        let meta_after = state.fs.read().unwrap().cold_meta_stats();
+        let ps_after = state.page_store.stats();
+        assert_eq!(
+            meta_after.faults_installed_total, 0,
+            "cold list_cookie/list/open/lseek must install 0 pages, got {meta_after:?}"
+        );
+        assert_eq!(
+            meta_after.evictions_total, meta_base.evictions_total,
+            "cold list_cookie/list/open/lseek must trigger 0 evictions, got {meta_after:?}"
+        );
+        assert_eq!(
+            ps_after.faults_total, 0,
+            "cold list_cookie/list/open/lseek must trigger 0 full-page faults, got {ps_after:?}"
+        );
+        assert!(
+            ps_after.point_reads_total > 0,
+            "expected point_reads_total > 0, got {ps_after:?}"
+        );
+        assert!(
+            ps_after.point_read_raw_hits_total > 0,
+            "expected point_read_raw_hits_total > 0, got {ps_after:?}"
+        );
+        for pid in 2..=5u64 {
+            assert!(
+                state.fs.read().unwrap().cold_page_ref(pid).is_some(),
+                "page {pid} must remain cold after list_cookie/list/open/lseek"
+            );
+        }
+
+        // F. Verify mutating `open(O_WRONLY | O_TRUNC)` still properly promotes & truncates a cold file!
+        rt.block_on(async {
+            let op = svc
+                .open(authed(pb::OpenRequest {
+                    ino: cold_trunc_ino,
+                    flags: (libc::O_WRONLY | libc::O_TRUNC) as u32,
+                    writeback: false,
+                    mount: 0,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(op.errno, 0);
+            let st = svc
+                .stat(authed(pb::StatRequest {
+                    ino: cold_trunc_ino,
+                    follow: false,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(st.errno, 0);
+            assert_eq!(st.stat.unwrap().size, 0);
+            let cl = svc
+                .close(authed(pb::CloseRequest { fh: op.fh }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(cl.errno, 0);
+        });
+        assert!(
+            state
+                .fs
+                .read()
+                .unwrap()
+                .cold_meta_stats()
+                .faults_installed_total
+                > 0,
+            "mutating O_TRUNC open must promote the mutated page"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

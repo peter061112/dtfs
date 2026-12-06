@@ -18,7 +18,7 @@
 //! never hand out a lower epoch than a previous process did.
 use dtfs_core::{fs::Fs, Error, Result};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -71,6 +71,20 @@ pub trait Ancestry {
     fn is_ancestor(&self, ancestor: u64, descendant: u64) -> bool;
     /// True when `ino` is the filesystem root.
     fn is_root(&self, ino: u64) -> bool;
+    /// Return the direct parent inode of `ino`, or `None` when `ino` is the
+    /// root, unattached (`parent == 0`), self-parented, or absent.
+    ///
+    /// Default implementations that do not override `parent_of` leave
+    /// [`Self::supports_parent_walk`] as `false`, so callers fall back to
+    /// [`Self::is_ancestor`] without breaking existing mocks.
+    fn parent_of(&self, _ino: u64) -> Option<u64> {
+        None
+    }
+    /// True when [`Self::parent_of`] walks the exact parent chain consistent
+    /// with [`Self::is_ancestor`], enabling O(depth) root-indexed lookups.
+    fn supports_parent_walk(&self) -> bool {
+        false
+    }
 }
 
 impl Ancestry for Fs {
@@ -96,6 +110,19 @@ impl Ancestry for Fs {
 
     fn is_root(&self, ino: u64) -> bool {
         self.tree().root == ino
+    }
+
+    fn parent_of(&self, ino: u64) -> Option<u64> {
+        let node = self.inode(ino).ok()?;
+        if node.parent == 0 || node.parent == ino {
+            None
+        } else {
+            Some(node.parent)
+        }
+    }
+
+    fn supports_parent_walk(&self) -> bool {
+        true
     }
 }
 
@@ -140,7 +167,19 @@ pub struct Registry {
     allow_root: bool,
     lease: Duration,
     claims: BTreeMap<(u32, u64), Claim>,
+    /// Secondary root-inode index mapping `claim.root -> (uid, mount)`.
+    /// Valid exclusive claims cannot intersect, so each claimed root maps to
+    /// a single unique holder, turning `enforce_strict` from O(M * T * depth)
+    /// into O(T * depth) under exclusive `fs.lock()`.
+    claims_by_root: HashMap<u64, (u32, u64)>,
     tombstones: BTreeMap<(u32, u64), Tombstone>,
+    /// Conservative lower bound on the earliest active claim expiry (`None`
+    /// when `claims` is empty). Avoids O(M) scans in lazy `expire()` calls
+    /// while preserving exact expiry semantics.
+    earliest_claim_expiry: Option<Instant>,
+    /// Conservative lower bound on the earliest tombstone expiry (`None` when
+    /// `tombstones` is empty). Avoids scanning all tombstones on every `grant`.
+    earliest_tombstone_expiry: Option<Instant>,
     last_epoch: u64,
 }
 
@@ -151,7 +190,10 @@ impl Registry {
             allow_root: false,
             lease: Duration::from_secs(LEASE_SECONDS),
             claims: BTreeMap::new(),
+            claims_by_root: HashMap::new(),
             tombstones: BTreeMap::new(),
+            earliest_claim_expiry: None,
+            earliest_tombstone_expiry: None,
             last_epoch: 0,
         }
     }
@@ -185,6 +227,12 @@ impl Registry {
         self.claims.get(&(uid, mount)).map(|claim| claim.epoch)
     }
 
+    /// Snapshot all currently claimed root inodes so cold-page callers can
+    /// pre-fault ancestor chains before ancestry intersection checks.
+    pub fn active_roots(&self) -> Vec<u64> {
+        self.claims_by_root.keys().copied().collect()
+    }
+
     /// Claim epochs are strictly increasing across server restarts. The high
     /// bits come from unix milliseconds and the low [`EPOCH_COUNTER_BITS`]
     /// absorb same-millisecond grants; `max(last_epoch + 1)` keeps the local
@@ -213,8 +261,26 @@ impl Registry {
     /// new claimant never sees a lease older than the TTL.
     pub fn expire_verbose(&mut self, now: Instant) -> Vec<ClaimInfo> {
         let ttl = Duration::from_secs(TOMBSTONE_TTL_SECONDS);
-        self.tombstones
-            .retain(|_, tombstone| now.saturating_duration_since(tombstone.at) <= ttl);
+        if !self.tombstones.is_empty()
+            && self
+                .earliest_tombstone_expiry
+                .is_none_or(|earliest| now > earliest)
+        {
+            self.tombstones
+                .retain(|_, tombstone| now.saturating_duration_since(tombstone.at) <= ttl);
+            self.earliest_tombstone_expiry = self
+                .tombstones
+                .values()
+                .map(|tombstone| tombstone.at + ttl)
+                .min();
+        }
+        if self.claims.is_empty()
+            || self
+                .earliest_claim_expiry
+                .is_some_and(|earliest| now <= earliest)
+        {
+            return Vec::new();
+        }
         let expired: Vec<((u32, u64), ClaimInfo)> = self
             .claims
             .iter()
@@ -235,6 +301,9 @@ impl Registry {
             .collect();
         for (key, info) in &expired {
             self.claims.remove(key);
+            if self.claims_by_root.get(&info.root) == Some(key) {
+                self.claims_by_root.remove(&info.root);
+            }
             self.tombstones.insert(
                 *key,
                 Tombstone {
@@ -243,19 +312,36 @@ impl Registry {
                     at: now,
                 },
             );
+            let tombstone_exp = now + ttl;
+            self.earliest_tombstone_expiry = Some(match self.earliest_tombstone_expiry {
+                Some(prev) => prev.min(tombstone_exp),
+                None => tombstone_exp,
+            });
         }
-        while self.tombstones.len() > MAX_TOMBSTONES {
-            let oldest = self
-                .tombstones
-                .iter()
-                .min_by_key(|(_, tombstone)| tombstone.at)
-                .map(|(key, _)| *key);
-            match oldest {
-                Some(key) => {
-                    self.tombstones.remove(&key);
+        self.earliest_claim_expiry = self
+            .claims
+            .values()
+            .map(|claim| claim.last_seen + self.lease)
+            .min();
+        if self.tombstones.len() > MAX_TOMBSTONES {
+            while self.tombstones.len() > MAX_TOMBSTONES {
+                let oldest = self
+                    .tombstones
+                    .iter()
+                    .min_by_key(|(_, tombstone)| tombstone.at)
+                    .map(|(key, _)| *key);
+                match oldest {
+                    Some(key) => {
+                        self.tombstones.remove(&key);
+                    }
+                    None => break,
                 }
-                None => break,
             }
+            self.earliest_tombstone_expiry = self
+                .tombstones
+                .values()
+                .map(|tombstone| tombstone.at + ttl)
+                .min();
         }
         expired.into_iter().map(|(_, info)| info).collect()
     }
@@ -287,26 +373,46 @@ impl Registry {
     pub fn touch(&mut self, uid: u32, mount: u64, now: Instant) {
         if let Some(claim) = self.claims.get_mut(&(uid, mount)) {
             claim.last_seen = now;
+            let exp = now + self.lease;
+            self.earliest_claim_expiry = Some(match self.earliest_claim_expiry {
+                Some(prev) => prev.min(exp),
+                None => exp,
+            });
         }
     }
 
     /// Clean ENDMOUNT: drop the claim without a tombstone; a fresh mount with
     /// a new id (or even this id after a clean unmount) may claim again.
     pub fn release(&mut self, uid: u32, mount: u64) {
-        self.claims.remove(&(uid, mount));
+        let key = (uid, mount);
+        if let Some(removed) = self.claims.remove(&key) {
+            if self.claims_by_root.get(&removed.root) == Some(&key) {
+                self.claims_by_root.remove(&removed.root);
+            }
+            if self.claims.is_empty() {
+                self.earliest_claim_expiry = None;
+            }
+        }
     }
 
     /// Explicit release request: idempotent when no claim is held, but a held
     /// claim must name the same root; a mismatch keeps the claim in place.
     pub fn release_root(&mut self, uid: u32, mount: u64, root: u64) -> Result<()> {
-        if let Some(claim) = self.claims.get(&(uid, mount)) {
+        let key = (uid, mount);
+        if let Some(claim) = self.claims.get(&key) {
             if claim.root != root {
                 return Err(Error::new(
                     libc::EINVAL,
                     "released root does not match the held claim",
                 ));
             }
-            self.claims.remove(&(uid, mount));
+            self.claims.remove(&key);
+            if self.claims_by_root.get(&root) == Some(&key) {
+                self.claims_by_root.remove(&root);
+            }
+            if self.claims.is_empty() {
+                self.earliest_claim_expiry = None;
+            }
         }
         Ok(())
     }
@@ -355,6 +461,11 @@ impl Registry {
         if let Some(existing) = self.claims.get_mut(&(uid, mount)) {
             if existing.root == root {
                 existing.last_seen = now;
+                let exp = now + self.lease;
+                self.earliest_claim_expiry = Some(match self.earliest_claim_expiry {
+                    Some(prev) => prev.min(exp),
+                    None => exp,
+                });
                 return Ok(Grant {
                     epoch: existing.epoch,
                     lease_secs: self.lease.as_secs() as u32,
@@ -369,19 +480,65 @@ impl Registry {
                 ),
             ));
         }
-        for (key, other) in &self.claims {
-            if ancestry.is_ancestor(root, other.root) || ancestry.is_ancestor(other.root, root) {
-                return Err(Error::new(
-                    libc::EBUSY,
-                    format!(
-                        "claim root intersects existing claim (holder uid={} mount={} root={} epoch={} age_ms={})",
-                        key.0,
-                        key.1,
-                        other.root,
-                        other.epoch,
-                        now.saturating_duration_since(other.last_seen).as_millis(),
-                    ),
-                ));
+        if ancestry.supports_parent_walk() {
+            // O(depth) upward check for any existing claim covering `root`.
+            let mut at = root;
+            for step in 0..=MAX_ANCESTRY_DEPTH {
+                if let Some(holder_key) = self.claims_by_root.get(&at) {
+                    if let Some(other) = self.claims.get(holder_key) {
+                        return Err(Error::new(
+                            libc::EBUSY,
+                            format!(
+                                "claim root intersects existing claim (holder uid={} mount={} root={} epoch={} age_ms={})",
+                                holder_key.0,
+                                holder_key.1,
+                                other.root,
+                                other.epoch,
+                                now.saturating_duration_since(other.last_seen).as_millis(),
+                            ),
+                        ));
+                    }
+                }
+                if step == MAX_ANCESTRY_DEPTH {
+                    break;
+                }
+                let Some(parent) = ancestry.parent_of(at) else {
+                    break;
+                };
+                at = parent;
+            }
+            // Check whether any existing claim lives strictly below `root`.
+            for (key, other) in &self.claims {
+                if ancestry.is_ancestor(root, other.root) {
+                    return Err(Error::new(
+                        libc::EBUSY,
+                        format!(
+                            "claim root intersects existing claim (holder uid={} mount={} root={} epoch={} age_ms={})",
+                            key.0,
+                            key.1,
+                            other.root,
+                            other.epoch,
+                            now.saturating_duration_since(other.last_seen).as_millis(),
+                        ),
+                    ));
+                }
+            }
+        } else {
+            for (key, other) in &self.claims {
+                if ancestry.is_ancestor(root, other.root) || ancestry.is_ancestor(other.root, root)
+                {
+                    return Err(Error::new(
+                        libc::EBUSY,
+                        format!(
+                            "claim root intersects existing claim (holder uid={} mount={} root={} epoch={} age_ms={})",
+                            key.0,
+                            key.1,
+                            other.root,
+                            other.epoch,
+                            now.saturating_duration_since(other.last_seen).as_millis(),
+                        ),
+                    ));
+                }
             }
         }
         let epoch = match lapsed {
@@ -402,8 +559,17 @@ impl Registry {
                 last_seen: now,
             },
         );
+        self.claims_by_root.insert(root, (uid, mount));
+        let exp = now + self.lease;
+        self.earliest_claim_expiry = Some(match self.earliest_claim_expiry {
+            Some(prev) => prev.min(exp),
+            None => exp,
+        });
         if let Some((old_root, old_epoch)) = lapsed {
             self.tombstones.remove(&(uid, mount));
+            if self.tombstones.is_empty() {
+                self.earliest_tombstone_expiry = None;
+            }
             eprintln!(
                 "dtfs claim resurrected: uid={} mount={} root={} old_root={} epoch_old={} epoch={} generation={}",
                 uid,
@@ -451,11 +617,67 @@ impl Registry {
         mount: u64,
         targets: &[u64],
     ) -> Result<()> {
-        if self.enforcement != Enforcement::Strict || self.claims.is_empty() {
+        if self.enforcement != Enforcement::Strict || self.claims.is_empty() || targets.is_empty() {
+            return Ok(());
+        }
+        let caller = (uid, mount);
+        if ancestry.supports_parent_walk() {
+            if targets.len() == 1 {
+                let mut at = targets[0];
+                for step in 0..=MAX_ANCESTRY_DEPTH {
+                    if self
+                        .claims_by_root
+                        .get(&at)
+                        .is_some_and(|&holder| holder != caller)
+                    {
+                        return Err(Error::new(
+                            libc::EACCES,
+                            "exclusive claim covers mutation target",
+                        ));
+                    }
+                    if step == MAX_ANCESTRY_DEPTH {
+                        break;
+                    }
+                    let Some(parent) = ancestry.parent_of(at) else {
+                        break;
+                    };
+                    at = parent;
+                }
+                return Ok(());
+            }
+            // Deduplicate visited ancestors across targets (e.g. 512 writes in
+            // a single commit-batch sharing parent dirs) so the batch walks up
+            // to `/` at most once per distinct directory instead of O(M * T * depth).
+            let mut cleared = HashSet::with_capacity(targets.len().min(64));
+            for &target in targets {
+                let mut at = target;
+                for step in 0..=MAX_ANCESTRY_DEPTH {
+                    if !cleared.insert(at) {
+                        break;
+                    }
+                    if self
+                        .claims_by_root
+                        .get(&at)
+                        .is_some_and(|&holder| holder != caller)
+                    {
+                        return Err(Error::new(
+                            libc::EACCES,
+                            "exclusive claim covers mutation target",
+                        ));
+                    }
+                    if step == MAX_ANCESTRY_DEPTH {
+                        break;
+                    }
+                    let Some(parent) = ancestry.parent_of(at) else {
+                        break;
+                    };
+                    at = parent;
+                }
+            }
             return Ok(());
         }
         for (key, claim) in &self.claims {
-            if *key == (uid, mount) {
+            if *key == caller {
                 continue;
             }
             for target in targets {
@@ -537,6 +759,17 @@ mod tests {
 
         fn is_root(&self, ino: u64) -> bool {
             self.0.get(&ino) == Some(&0)
+        }
+
+        fn parent_of(&self, ino: u64) -> Option<u64> {
+            match self.0.get(&ino) {
+                Some(&parent) if parent != 0 && parent != ino => Some(parent),
+                _ => None,
+            }
+        }
+
+        fn supports_parent_walk(&self) -> bool {
+            true
         }
     }
 
@@ -989,5 +1222,171 @@ mod tests {
         assert!(registry
             .grant(&tree, 1001, 7, 10, EXCLUSIVE, expired_at)
             .is_ok());
+    }
+
+    #[test]
+    fn enforce_strict_scales_o_depth_with_500_active_claims_and_exact_semantics() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingMap {
+            edges: BTreeMap<u64, u64>,
+            parent_calls: AtomicUsize,
+            ancestor_calls: AtomicUsize,
+        }
+        impl Ancestry for CountingMap {
+            fn is_ancestor(&self, ancestor: u64, descendant: u64) -> bool {
+                self.ancestor_calls.fetch_add(1, Ordering::Relaxed);
+                let mut at = descendant;
+                for _ in 0..32 {
+                    if at == ancestor {
+                        return true;
+                    }
+                    match self.edges.get(&at) {
+                        Some(&parent) if parent != 0 && parent != at => at = parent,
+                        _ => return false,
+                    }
+                }
+                false
+            }
+            fn is_root(&self, ino: u64) -> bool {
+                self.edges.get(&ino) == Some(&0)
+            }
+            fn parent_of(&self, ino: u64) -> Option<u64> {
+                self.parent_calls.fetch_add(1, Ordering::Relaxed);
+                match self.edges.get(&ino) {
+                    Some(&parent) if parent != 0 && parent != ino => Some(parent),
+                    _ => None,
+                }
+            }
+            fn supports_parent_walk(&self) -> bool {
+                true
+            }
+        }
+
+        // Legacy mock that does NOT implement `parent_of` -> exercises fallback path.
+        struct LegacyMap(BTreeMap<u64, u64>);
+        impl Ancestry for LegacyMap {
+            fn is_ancestor(&self, ancestor: u64, descendant: u64) -> bool {
+                let mut at = descendant;
+                for _ in 0..32 {
+                    if at == ancestor {
+                        return true;
+                    }
+                    match self.0.get(&at) {
+                        Some(&parent) if parent != 0 && parent != at => at = parent,
+                        _ => return false,
+                    }
+                }
+                false
+            }
+            fn is_root(&self, ino: u64) -> bool {
+                self.0.get(&ino) == Some(&0)
+            }
+        }
+
+        // Build depth-6 tree with 500 disjoint claimed subtrees + 1 unclaimed subtree.
+        let mut edges = BTreeMap::from([(1, 0), (2, 1), (3, 2), (4, 3), (50, 4), (51, 50)]);
+        let mut pvc_roots = Vec::with_capacity(500);
+        let mut pvc_leaves = Vec::with_capacity(500);
+        for i in 0..500u64 {
+            let pvc = 10_000 + i * 3;
+            let child = pvc + 1;
+            let leaf = pvc + 2;
+            edges.insert(pvc, 4);
+            edges.insert(child, pvc);
+            edges.insert(leaf, child);
+            pvc_roots.push(pvc);
+            pvc_leaves.push(leaf);
+        }
+        // Add 256 files inside the unclaimed dir 50 for batched check.
+        let mut unclaimed_batch = Vec::with_capacity(256);
+        for i in 0..256u64 {
+            let f = 90_000 + i;
+            edges.insert(f, 50);
+            unclaimed_batch.push(f);
+        }
+        let legacy_tree = LegacyMap(edges.clone());
+        let counting_tree = CountingMap {
+            edges,
+            parent_calls: AtomicUsize::new(0),
+            ancestor_calls: AtomicUsize::new(0),
+        };
+
+        let now = Instant::now();
+        let mut reg = registry(Enforcement::Strict);
+        for (idx, &pvc) in pvc_roots.iter().enumerate() {
+            reg.grant(&counting_tree, 1000, 100 + idx as u64, pvc, EXCLUSIVE, now)
+                .unwrap();
+        }
+        assert_eq!(reg.len(), 500);
+        assert_eq!(reg.claims_by_root.len(), 500);
+
+        // Reset counters and verify O(depth) single-target checks across 500 active claims.
+        counting_tree.parent_calls.store(0, Ordering::Relaxed);
+        counting_tree.ancestor_calls.store(0, Ordering::Relaxed);
+        let t0 = Instant::now();
+        for i in 0..500usize {
+            let owner_mount = 100 + i as u64;
+            let leaf = pvc_leaves[i];
+            // Owner allowed in its own subtree.
+            reg.enforce_strict(&counting_tree, 1000, owner_mount, &[leaf])
+                .unwrap();
+            // Foreign mount blocked with EACCES inside claimed subtree.
+            let err = reg
+                .enforce_strict(&counting_tree, 2000, 9999, &[leaf])
+                .unwrap_err();
+            assert_eq!(err.code, libc::EACCES);
+            // Foreign mount allowed in unclaimed sibling.
+            reg.enforce_strict(&counting_tree, 2000, 9999, &[51])
+                .unwrap();
+        }
+        let elapsed = t0.elapsed();
+        assert_eq!(
+            counting_tree.ancestor_calls.load(Ordering::Relaxed),
+            0,
+            "enforce_strict must use O(depth) parent_of walk, never O(M) is_ancestor"
+        );
+        // 1500 checks * depth<=6 hops <= 9000 parent_of calls (vs 500*1500*6 = 4,500,000 O(M) calls!).
+        let parent_calls = counting_tree.parent_calls.load(Ordering::Relaxed);
+        assert!(
+            parent_calls <= 10_000,
+            "expected O(depth) parent_of calls (<=10_000), got {parent_calls}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "1500 strict checks across 500 claims should finish in milliseconds, took {elapsed:?}"
+        );
+
+        // Multi-target batch of 256 files sharing parent dir 50 walks up to root ONCE.
+        counting_tree.parent_calls.store(0, Ordering::Relaxed);
+        reg.enforce_strict(&counting_tree, 2000, 9999, &unclaimed_batch)
+            .unwrap();
+        let batch_parent_calls = counting_tree.parent_calls.load(Ordering::Relaxed);
+        assert!(
+            batch_parent_calls <= 270,
+            "256 sibling files must share cleared ancestors (<=270 hops), got {batch_parent_calls}"
+        );
+
+        // Fallback mock without `parent_of` produces identical semantics.
+        reg.enforce_strict(&legacy_tree, 1000, 100, &[pvc_leaves[0]])
+            .unwrap();
+        assert_eq!(
+            reg.enforce_strict(&legacy_tree, 2000, 9999, &[pvc_leaves[0]])
+                .unwrap_err()
+                .code,
+            libc::EACCES
+        );
+        reg.enforce_strict(&legacy_tree, 2000, 9999, &[51]).unwrap();
+
+        // Release and expiry keep `claims_by_root` strictly synchronized.
+        reg.release(1000, 100);
+        assert!(!reg.claims_by_root.contains_key(&pvc_roots[0]));
+        reg.enforce_strict(&counting_tree, 2000, 9999, &[pvc_leaves[0]])
+            .unwrap();
+        reg.release_root(1000, 101, pvc_roots[1]).unwrap();
+        assert!(!reg.claims_by_root.contains_key(&pvc_roots[1]));
+        let expired = reg.expire_verbose(now + Duration::from_secs(LEASE_SECONDS + 1));
+        assert_eq!(expired.len(), 498);
+        assert!(reg.claims_by_root.is_empty());
     }
 }

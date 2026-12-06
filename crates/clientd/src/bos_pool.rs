@@ -38,17 +38,124 @@ use tokio::task::JoinSet;
 pub const EMPTY_SHA256: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const MAX_RETRIES: usize = 5;
-const MAX_RETRY_DELAY_MS: u64 = 2_000;
+const BOS_RETRY_BASE_MS: [u64; MAX_RETRIES] = [50, 100, 250, 500, 1_000];
 const PACK_CACHE_MAX_BYTES: usize = crate::config::DEFAULT_PACK_BLOB_CACHE_MAX_BYTES;
+/// Hard entry-count cap for `PackBlobCache` so tiny single-member packs cannot blow up
+/// HashMap/BTreeMap/String metadata overhead inside a byte-bounded budget.
+const PACK_CACHE_MAX_ENTRIES: usize = 1024;
+/// Per-entry metadata overhead charged to `PackBlobCache` (`String` pack id x2 + HashMap/BTreeMap/Arc).
+const PACK_CACHE_ENTRY_OVERHEAD_BYTES: usize = 256;
 pub(crate) const MAX_CONCURRENT_SHA256_VERIFIES: usize = 8;
-const BOS_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+const BOS_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const BOS_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 static LOCAL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static BOS_ERR_LOG_SEQ: AtomicU64 = AtomicU64::new(0);
+static BOS_RETRY_JITTER_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn retry_delay_ms(attempt: usize) -> u64 {
-    50u64
-        .saturating_mul(3u64.saturating_pow(attempt.saturating_sub(1) as u32))
-        .min(MAX_RETRY_DELAY_MS)
+fn retry_delay(attempt: usize) -> Duration {
+    let idx = attempt.saturating_sub(1).min(BOS_RETRY_BASE_MS.len() - 1);
+    let base_ms = BOS_RETRY_BASE_MS[idx];
+    let seq = BOS_RETRY_JITTER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u64, |d| d.subsec_nanos() as u64);
+    let mut x = seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ now_ns;
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    let max_jitter = (base_ms / 4).max(1);
+    let jitter_ms = x % (max_jitter + 1);
+    Duration::from_millis(base_ms.saturating_add(jitter_ms))
+}
+
+#[derive(Debug)]
+struct BosAttemptError {
+    err: Error,
+    is_transport: bool,
+    retryable: bool,
+}
+
+impl From<Error> for BosAttemptError {
+    fn from(err: Error) -> Self {
+        let retryable = is_retryable_bos_err(&err);
+        Self {
+            err,
+            is_transport: false,
+            retryable,
+        }
+    }
+}
+
+fn classify_bos_transport_error(op: &str, phase: &str, err: &reqwest::Error) -> BosAttemptError {
+    let mut code = if err.is_timeout() {
+        libc::ETIMEDOUT
+    } else {
+        libc::EHOSTUNREACH
+    };
+    let mut retryable =
+        err.is_connect() || err.is_timeout() || err.is_request() || err.is_body();
+
+    let mut src = std::error::Error::source(err);
+    while let Some(e) = src {
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+            if let Some(raw) = io_err.raw_os_error() {
+                match raw {
+                    libc::EHOSTUNREACH | libc::ENETUNREACH => {
+                        code = libc::EHOSTUNREACH;
+                        retryable = true;
+                    }
+                    libc::EADDRNOTAVAIL => {
+                        code = libc::EADDRNOTAVAIL;
+                        retryable = true;
+                    }
+                    libc::ECONNRESET | libc::EPIPE | libc::ECONNABORTED => {
+                        code = libc::ECONNRESET;
+                        retryable = true;
+                    }
+                    libc::ECONNREFUSED => {
+                        code = libc::ECONNREFUSED;
+                        retryable = true;
+                    }
+                    libc::ETIMEDOUT => {
+                        code = libc::ETIMEDOUT;
+                        retryable = true;
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::AddrNotAvailable
+            ) {
+                retryable = true;
+            }
+        }
+        let lower = e.to_string().to_ascii_lowercase();
+        if lower.contains("no route to host")
+            || lower.contains("cannot assign requested address")
+            || lower.contains("connection reset")
+            || lower.contains("broken pipe")
+            || lower.contains("unexpected eof")
+            || lower.contains("connection closed before message completed")
+            || lower.contains("channel closed")
+        {
+            retryable = true;
+        }
+        src = e.source();
+    }
+
+    BosAttemptError {
+        err: Error::new(code, format!("BOS {op} {phase}: {err}")),
+        is_transport: true,
+        retryable,
+    }
 }
 
 fn log_bos_error_ratelimited(op: &str, bucket: &str, key: &str, err: &Error) {
@@ -65,26 +172,50 @@ fn log_bos_error_ratelimited(op: &str, bucket: &str, key: &str, err: &Error) {
 /// sequential small-file or sequential chunk cold reads fetch each 8 MiB pack
 /// from BOS ONCE instead of issuing thousands of tiny Range GETs.
 struct PackBlobCache {
-    entries: HashMap<String, (Arc<Vec<u8>>, u64)>,
+    /// `pack_id -> (blob, lru_seq, accounted_bytes)`
+    entries: HashMap<String, (Arc<Vec<u8>>, u64, usize)>,
     order: BTreeMap<u64, String>,
     used_bytes: usize,
     max_bytes: usize,
+    max_entries: usize,
     seq: u64,
 }
 
 impl PackBlobCache {
     fn new(max_bytes: usize) -> Self {
+        Self::with_limits(max_bytes, PACK_CACHE_MAX_ENTRIES)
+    }
+
+    fn with_limits(max_bytes: usize, max_entries: usize) -> Self {
         Self {
             entries: HashMap::new(),
             order: BTreeMap::new(),
             used_bytes: 0,
             max_bytes,
+            max_entries,
             seq: 0,
         }
     }
 
+    #[inline]
+    fn entry_cost(blob: &Vec<u8>) -> usize {
+        blob.capacity()
+            .max(blob.len())
+            .saturating_add(PACK_CACHE_ENTRY_OVERHEAD_BYTES)
+    }
+
+    #[inline]
+    fn shrink_if_sparse(&mut self) {
+        if self.entries.capacity() > 256
+            && self.entries.len().saturating_mul(4) < self.entries.capacity()
+        {
+            let target = self.entries.len().max(64);
+            self.entries.shrink_to(target);
+        }
+    }
+
     fn get(&mut self, pack: &str) -> Option<Arc<Vec<u8>>> {
-        let (blob, old_seq) = self.entries.get_mut(pack)?;
+        let (blob, old_seq, _) = self.entries.get_mut(pack)?;
         self.order.remove(old_seq);
         self.seq = self.seq.wrapping_add(1);
         *old_seq = self.seq;
@@ -94,38 +225,46 @@ impl PackBlobCache {
 
     fn insert(&mut self, pack: String, blob: Arc<Vec<u8>>) {
         let sz = blob.len();
-        if sz == 0 || sz > self.max_bytes {
+        if sz == 0 || sz > self.max_bytes || self.max_entries == 0 {
             return;
         }
-        if let Some((prev, old_seq)) = self.entries.remove(&pack) {
+        if let Some((_, old_seq, old_cost)) = self.entries.remove(&pack) {
             self.order.remove(&old_seq);
-            self.used_bytes = self.used_bytes.saturating_sub(prev.len());
+            self.used_bytes = self.used_bytes.saturating_sub(old_cost);
         }
-        while self.used_bytes + sz > self.max_bytes {
-            let Some((&oldest_seq, oldest_key)) = self.order.iter().next() else {
+        let cost = Self::entry_cost(&blob);
+        let mut evicted_any = false;
+        while !self.entries.is_empty()
+            && (self.used_bytes.saturating_add(cost) > self.max_bytes
+                || self.entries.len() >= self.max_entries)
+        {
+            let Some((_, oldest_key)) = self.order.pop_first() else {
                 break;
             };
-            let oldest_key = oldest_key.clone();
-            self.order.remove(&oldest_seq);
-            if let Some((evicted, _)) = self.entries.remove(&oldest_key) {
-                self.used_bytes = self.used_bytes.saturating_sub(evicted.len());
+            if let Some((_, _, evicted_cost)) = self.entries.remove(&oldest_key) {
+                self.used_bytes = self.used_bytes.saturating_sub(evicted_cost);
+                evicted_any = true;
             }
         }
         self.seq = self.seq.wrapping_add(1);
-        self.used_bytes += sz;
+        self.used_bytes = self.used_bytes.saturating_add(cost);
         self.order.insert(self.seq, pack.clone());
-        self.entries.insert(pack, (blob, self.seq));
+        self.entries.insert(pack, (blob, self.seq, cost));
+        if evicted_any {
+            self.shrink_if_sparse();
+        }
     }
 
     fn remove(&mut self, pack: &str) {
-        if let Some((prev, old_seq)) = self.entries.remove(pack) {
+        if let Some((_, old_seq, old_cost)) = self.entries.remove(pack) {
             self.order.remove(&old_seq);
-            self.used_bytes = self.used_bytes.saturating_sub(prev.len());
+            self.used_bytes = self.used_bytes.saturating_sub(old_cost);
         }
     }
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.entries.shrink_to(0);
         self.order.clear();
         self.used_bytes = 0;
     }
@@ -186,6 +325,9 @@ impl FlightLeader {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             guard.remove(&self.digest);
+            if guard.is_empty() && guard.capacity() > 256 {
+                guard.shrink_to(0);
+            }
         }
         let _ = self.tx.send(Some(res));
         self.finished = true;
@@ -202,6 +344,9 @@ impl Drop for FlightLeader {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 guard.remove(&self.digest);
+                if guard.is_empty() && guard.capacity() > 256 {
+                    guard.shrink_to(0);
+                }
             }
             let _ = self
                 .tx
@@ -244,6 +389,9 @@ impl PutFlightLeader {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             guard.remove(&self.key);
+            if guard.is_empty() && guard.capacity() > 256 {
+                guard.shrink_to(0);
+            }
         }
         let _ = self.tx.send(Some(res));
         self.finished = true;
@@ -260,6 +408,9 @@ impl Drop for PutFlightLeader {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 guard.remove(&self.key);
+                if guard.is_empty() && guard.capacity() > 256 {
+                    guard.shrink_to(0);
+                }
             }
             let _ = self.tx.send(Some(Err(Error::new(
                 libc::EIO,
@@ -365,6 +516,32 @@ impl BosPool {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+    }
+
+    /// Periodic low-overhead maintenance: shrinks sparse pack cache & single-flight maps.
+    pub fn run_maintenance(&self) {
+        self.pack_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shrink_if_sparse();
+        for map in [&self.inflight.map, &self.pack_inflight.map] {
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.capacity() > 256 && guard.len().saturating_mul(4) < guard.capacity() {
+                let target = guard.len().max(64);
+                guard.shrink_to(target);
+            }
+        }
+        {
+            let mut guard = self
+                .put_inflight
+                .map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.capacity() > 256 && guard.len().saturating_mul(4) < guard.capacity() {
+                let target = guard.len().max(64);
+                guard.shrink_to(target);
+            }
+        }
     }
 
     fn evict_pack_cache(&self, pack: &str) {
@@ -608,10 +785,12 @@ impl BosPool {
             return Err(Error::new(libc::EINVAL, "no BOS data buckets in layout"));
         }
         let timeout_secs = bos_timeout_secs.clamp(5, 600);
+        let effective_pool_idle = pool_idle_per_host.max(max_concurrency).max(32);
         let http = reqwest::Client::builder()
             .tcp_nodelay(true)
-            .pool_max_idle_per_host(pool_idle_per_host.max(1))
-            .pool_idle_timeout(BOS_POOL_IDLE_TIMEOUT)
+            .tcp_keepalive(Some(BOS_TCP_KEEPALIVE))
+            .pool_max_idle_per_host(effective_pool_idle)
+            .pool_idle_timeout(Some(BOS_POOL_IDLE_TIMEOUT))
             .timeout(Duration::from_secs(timeout_secs))
             .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
@@ -813,18 +992,33 @@ impl BosPool {
                                 .fetch_add(obj.data.len() as u64, Ordering::Relaxed);
                             return Ok(());
                         }
-                        Err(e) if attempt < MAX_RETRIES && is_retryable_bos_err(&e) => {
-                            attempt += 1;
-                            self.metrics
-                                .bos_retries_total
-                                .fetch_add(1, Ordering::Relaxed);
-                            let delay_ms = retry_delay_ms(attempt);
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        }
-                        Err(e) => {
-                            self.metrics.bos_errors_total.fetch_add(1, Ordering::Relaxed);
-                            log_bos_error_ratelimited("PUT", &target.bucket, &obj.key, &e);
-                            return Err(e);
+                        Err(ae) => {
+                            if ae.is_transport {
+                                self.metrics.bos_errors_total.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if attempt < MAX_RETRIES
+                                && (ae.retryable || is_retryable_bos_err(&ae.err))
+                            {
+                                attempt += 1;
+                                self.metrics
+                                    .bos_retries_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                                if ae.is_transport {
+                                    log_bos_error_ratelimited(
+                                        "PUT(retry)",
+                                        &target.bucket,
+                                        &obj.key,
+                                        &ae.err,
+                                    );
+                                }
+                                tokio::time::sleep(retry_delay(attempt)).await;
+                                continue;
+                            }
+                            if !ae.is_transport {
+                                self.metrics.bos_errors_total.fetch_add(1, Ordering::Relaxed);
+                            }
+                            log_bos_error_ratelimited("PUT", &target.bucket, &obj.key, &ae.err);
+                            return Err(ae.err);
                         }
                     }
                 }
@@ -1385,20 +1579,28 @@ impl BosPool {
                         .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                     return Ok(bytes);
                 }
-                Err(e) if attempt < MAX_RETRIES && is_retryable_bos_err(&e) => {
-                    attempt += 1;
-                    self.metrics
-                        .bos_retries_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    let delay_ms = retry_delay_ms(attempt);
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                }
-                Err(e) => {
-                    if e.code != libc::ENOENT {
+                Err(ae) => {
+                    if ae.is_transport {
                         self.metrics.bos_errors_total.fetch_add(1, Ordering::Relaxed);
-                        log_bos_error_ratelimited("GET", &target.bucket, key, &e);
                     }
-                    return Err(e);
+                    if attempt < MAX_RETRIES && (ae.retryable || is_retryable_bos_err(&ae.err)) {
+                        attempt += 1;
+                        self.metrics
+                            .bos_retries_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        if ae.is_transport {
+                            log_bos_error_ratelimited("GET(retry)", &target.bucket, key, &ae.err);
+                        }
+                        tokio::time::sleep(retry_delay(attempt)).await;
+                        continue;
+                    }
+                    if !ae.is_transport && ae.err.code != libc::ENOENT {
+                        self.metrics.bos_errors_total.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if ae.err.code != libc::ENOENT {
+                        log_bos_error_ratelimited("GET", &target.bucket, key, &ae.err);
+                    }
+                    return Err(ae.err);
                 }
             }
         }
@@ -1451,9 +1653,12 @@ fn is_retryable_bos_err(err: &Error) -> bool {
     matches!(
         err.code,
         libc::EHOSTUNREACH
+            | libc::ENETUNREACH
+            | libc::EADDRNOTAVAIL
             | libc::ETIMEDOUT
             | libc::ECONNRESET
             | libc::ECONNREFUSED
+            | libc::EPIPE
             | libc::EBUSY
             | libc::EAGAIN
     )
@@ -1631,7 +1836,7 @@ async fn s3_put_object(
     key: &str,
     payload_sha256: &str,
     body: Bytes,
-) -> Result<()> {
+) -> std::result::Result<(), BosAttemptError> {
     let req = build_signed_request(
         http,
         reqwest::Method::PUT,
@@ -1646,7 +1851,7 @@ async fn s3_put_object(
     let resp = req
         .send()
         .await
-        .map_err(|e| Error::new(libc::EHOSTUNREACH, format!("BOS PUT transport: {e}")))?;
+        .map_err(|e| classify_bos_transport_error("PUT", "transport", &e))?;
     let status = resp.status().as_u16();
     if (200..300).contains(&status) {
         drain_small_response_body(resp).await;
@@ -1654,32 +1859,44 @@ async fn s3_put_object(
     }
     let snippet = read_error_snippet_and_drain(resp).await;
     if is_retryable_bos_put_error(status, &snippet) {
-        Err(Error::new(
-            libc::EBUSY,
-            if snippet.is_empty() {
-                format!("BOS PUT HTTP {status}")
-            } else {
-                format!("BOS PUT HTTP {status}: {snippet}")
-            },
-        ))
+        Err(BosAttemptError {
+            err: Error::new(
+                libc::EBUSY,
+                if snippet.is_empty() {
+                    format!("BOS PUT HTTP {status}")
+                } else {
+                    format!("BOS PUT HTTP {status}: {snippet}")
+                },
+            ),
+            is_transport: false,
+            retryable: true,
+        })
     } else if status == 403 {
-        Err(Error::new(
-            libc::EACCES,
-            if snippet.is_empty() {
-                "BOS PUT 403 Forbidden".to_owned()
-            } else {
-                format!("BOS PUT 403 Forbidden: {snippet}")
-            },
-        ))
+        Err(BosAttemptError {
+            err: Error::new(
+                libc::EACCES,
+                if snippet.is_empty() {
+                    "BOS PUT 403 Forbidden".to_owned()
+                } else {
+                    format!("BOS PUT 403 Forbidden: {snippet}")
+                },
+            ),
+            is_transport: false,
+            retryable: false,
+        })
     } else {
-        Err(Error::new(
-            libc::EIO,
-            if snippet.is_empty() {
-                format!("BOS PUT HTTP {status}")
-            } else {
-                format!("BOS PUT HTTP {status}: {snippet}")
-            },
-        ))
+        Err(BosAttemptError {
+            err: Error::new(
+                libc::EIO,
+                if snippet.is_empty() {
+                    format!("BOS PUT HTTP {status}")
+                } else {
+                    format!("BOS PUT HTTP {status}: {snippet}")
+                },
+            ),
+            is_transport: false,
+            retryable: false,
+        })
     }
 }
 
@@ -1693,7 +1910,7 @@ async fn s3_get_object(
     range: Option<(u64, usize)>,
     max_bytes: usize,
     max_pack_bytes: usize,
-) -> Result<Vec<u8>> {
+) -> std::result::Result<Vec<u8>, BosAttemptError> {
     let req = build_signed_request(
         http,
         reqwest::Method::GET,
@@ -1708,51 +1925,67 @@ async fn s3_get_object(
     let resp = req
         .send()
         .await
-        .map_err(|e| Error::new(libc::EHOSTUNREACH, format!("BOS GET transport: {e}")))?;
+        .map_err(|e| classify_bos_transport_error("GET", "transport", &e))?;
     let status = resp.status().as_u16();
     if status == 404 {
         drain_small_response_body(resp).await;
-        return Err(Error::new(libc::ENOENT, "BOS object not found"));
+        return Err(BosAttemptError {
+            err: Error::new(libc::ENOENT, "BOS object not found"),
+            is_transport: false,
+            retryable: false,
+        });
     }
     if !resp.status().is_success() {
         let snippet = read_error_snippet_and_drain(resp).await;
         if is_retryable_bos_http_error(status, &snippet) {
-            return Err(Error::new(
-                libc::EBUSY,
+            return Err(BosAttemptError {
+                err: Error::new(
+                    libc::EBUSY,
+                    if snippet.is_empty() {
+                        format!("BOS GET HTTP {status}")
+                    } else {
+                        format!("BOS GET HTTP {status}: {snippet}")
+                    },
+                ),
+                is_transport: false,
+                retryable: true,
+            });
+        }
+        if status == 403 {
+            return Err(BosAttemptError {
+                err: Error::new(
+                    libc::EACCES,
+                    if snippet.is_empty() {
+                        "BOS GET 403 Forbidden".to_owned()
+                    } else {
+                        format!("BOS GET 403 Forbidden: {snippet}")
+                    },
+                ),
+                is_transport: false,
+                retryable: false,
+            });
+        }
+        return Err(BosAttemptError {
+            err: Error::new(
+                libc::EIO,
                 if snippet.is_empty() {
                     format!("BOS GET HTTP {status}")
                 } else {
                     format!("BOS GET HTTP {status}: {snippet}")
                 },
-            ));
-        }
-        if status == 403 {
-            return Err(Error::new(
-                libc::EACCES,
-                if snippet.is_empty() {
-                    "BOS GET 403 Forbidden".to_owned()
-                } else {
-                    format!("BOS GET 403 Forbidden: {snippet}")
-                },
-            ));
-        }
-        return Err(Error::new(
-            libc::EIO,
-            if snippet.is_empty() {
-                format!("BOS GET HTTP {status}")
-            } else {
-                format!("BOS GET HTTP {status}: {snippet}")
-            },
-        ));
+            ),
+            is_transport: false,
+            retryable: false,
+        });
     }
     if let Some((offset, len)) = range {
         let end = offset + len as u64;
         if status != 206 {
             drain_small_response_body(resp).await;
-            return Err(Error::new(
+            return Err(BosAttemptError::from(Error::new(
                 libc::EIO,
                 format!("BOS Range GET returned HTTP {status}"),
-            ));
+            )));
         }
         if let Some(cr) = resp
             .headers()
@@ -1764,35 +1997,47 @@ async fn s3_get_object(
             let total = cr.strip_prefix(&prefix).and_then(|s| s.parse::<u64>().ok());
             if total.is_none_or(|t| t < end || t > max_pack_bytes as u64) {
                 drain_small_response_body(resp).await;
-                return Err(Error::new(
+                return Err(BosAttemptError::from(Error::new(
                     libc::EIO,
                     format!("BOS invalid Content-Range: {cr}"),
-                ));
+                )));
             }
         }
         if let Some(cl) = resp.content_length() {
             if cl != len as u64 {
                 drain_small_response_body(resp).await;
-                return Err(Error::new(libc::EIO, "BOS Range GET length mismatch"));
+                return Err(BosAttemptError::from(Error::new(
+                    libc::EIO,
+                    "BOS Range GET length mismatch",
+                )));
             }
         }
     }
     if let Some(cl) = resp.content_length() {
         if cl > max_bytes as u64 {
             drain_small_response_body(resp).await;
-            return Err(Error::new(libc::EFBIG, "BOS GET exceeds max_bytes"));
+            return Err(BosAttemptError::from(Error::new(
+                libc::EFBIG,
+                "BOS GET exceeds max_bytes",
+            )));
         }
     }
     let body = resp
         .bytes()
         .await
-        .map_err(|e| Error::new(libc::EHOSTUNREACH, format!("BOS GET body read: {e}")))?;
+        .map_err(|e| classify_bos_transport_error("GET", "body read", &e))?;
     if body.len() > max_bytes {
-        return Err(Error::new(libc::EFBIG, "BOS GET body exceeds max_bytes"));
+        return Err(BosAttemptError::from(Error::new(
+            libc::EFBIG,
+            "BOS GET body exceeds max_bytes",
+        )));
     }
     if let Some((_, len)) = range {
         if body.len() != len {
-            return Err(Error::new(libc::EIO, "BOS Range GET short body"));
+            return Err(BosAttemptError::from(Error::new(
+                libc::EIO,
+                "BOS Range GET short body",
+            )));
         }
     }
     Ok(body.to_vec())
@@ -1972,5 +2217,180 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bos_pool_retries_transient_transport_errors_and_accounts_metrics() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload = vec![0xABu8; 8192];
+        let digest = sha256_hex(&payload);
+
+        // 1. Mock BOS server that abruptly drops the TCP connection (transport error!)
+        //    on the first 2 GET attempts and succeeds with 200 OK on attempt 3.
+        let get_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let get_addr = get_listener.local_addr().unwrap();
+        let get_attempts = Arc::new(AtomicU64::new(0));
+        let get_attempts_srv = Arc::clone(&get_attempts);
+        let payload_srv = payload.clone();
+        let get_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = get_listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 4096];
+                let _ = sock.read(&mut req_buf).await;
+                let n = get_attempts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                if n <= 2 {
+                    // Abruptly close without sending response headers -> transport error!
+                    drop(sock);
+                    continue;
+                }
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&payload_srv).await;
+                let _ = sock.flush().await;
+                break;
+            }
+        });
+
+        let metrics = Arc::new(Metrics::default());
+        let pool = Arc::new(
+            BosPool::new_s3(
+                vec![DirectBucketTarget {
+                    role: "metadata-data".to_owned(),
+                    bucket: "dtfs-shard-0".to_owned(),
+                    prefix: "dtfs/test".to_owned(),
+                    endpoint: format!("http://{get_addr}"),
+                    region: "bj".to_owned(),
+                }],
+                "AKTEST".to_owned(),
+                "SKTEST".to_owned(),
+                8,
+                8,
+                DIRECT_MAX_PACK_BYTES,
+                Arc::clone(&metrics),
+            )
+            .unwrap(),
+        );
+
+        let got = pool
+            .fetch_objects(vec![DirectObjectLoc::Chunk {
+                digest: digest.clone(),
+            }])
+            .await
+            .expect("BOS GET must retry transient transport drops and succeed");
+        get_srv.await.unwrap();
+        assert_eq!(got.get(&digest).unwrap().as_slice(), payload.as_slice());
+        assert_eq!(get_attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            metrics.bos_errors_total.load(Ordering::Relaxed),
+            2,
+            "every BOS transport error must increment bos_errors_total"
+        );
+        assert_eq!(
+            metrics.bos_retries_total.load(Ordering::Relaxed),
+            2,
+            "every BOS transport retry must increment bos_retries_total"
+        );
+
+        // 2. Mock BOS server for PUT: transport drop on attempt 1, HTTP 503 on attempt 2, 200 OK on attempt 3.
+        let put_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let put_addr = put_listener.local_addr().unwrap();
+        let put_attempts = Arc::new(AtomicU64::new(0));
+        let put_attempts_srv = Arc::clone(&put_attempts);
+        let put_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = put_listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 4096];
+                let _ = sock.read(&mut req_buf).await;
+                let n = put_attempts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    drop(sock);
+                    continue;
+                } else if n == 2 {
+                    let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                    continue;
+                }
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+                break;
+            }
+        });
+
+        let put_metrics = Arc::new(Metrics::default());
+        let put_pool = Arc::new(
+            BosPool::new_s3(
+                vec![DirectBucketTarget {
+                    role: "metadata-data".to_owned(),
+                    bucket: "dtfs-shard-0".to_owned(),
+                    prefix: "dtfs/test".to_owned(),
+                    endpoint: format!("http://{put_addr}"),
+                    region: "bj".to_owned(),
+                }],
+                "AKTEST".to_owned(),
+                "SKTEST".to_owned(),
+                8,
+                8,
+                DIRECT_MAX_PACK_BYTES,
+                Arc::clone(&put_metrics),
+            )
+            .unwrap(),
+        );
+        put_pool
+            .put_packs_batch(vec![PutObject {
+                key: format!("group-packs/{digest}"),
+                sha256: digest.clone(),
+                data: Bytes::from(payload),
+            }])
+            .await
+            .expect("BOS PUT must retry transport drop + 503 and succeed");
+        put_srv.await.unwrap();
+        assert_eq!(put_attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(put_metrics.bos_errors_total.load(Ordering::Relaxed), 1);
+        assert_eq!(put_metrics.bos_retries_total.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn pack_blob_cache_caps_entry_count_accounts_overhead_and_shrinks() {
+        // Even with a huge 64 MiB byte budget, tiny packs must never exceed PACK_CACHE_MAX_ENTRIES!
+        let mut cache = PackBlobCache::new(64 * 1024 * 1024);
+        for i in 0..(PACK_CACHE_MAX_ENTRIES + 500) {
+            let pack = format!("pack-{i:06}");
+            let blob = Arc::new(vec![(i & 0xFF) as u8; 128]);
+            cache.insert(pack, blob);
+            assert!(
+                cache.entries.len() <= PACK_CACHE_MAX_ENTRIES,
+                "PackBlobCache len {} exceeded cap {PACK_CACHE_MAX_ENTRIES}",
+                cache.entries.len()
+            );
+        }
+        assert_eq!(cache.entries.len(), PACK_CACHE_MAX_ENTRIES);
+        assert_eq!(cache.order.len(), PACK_CACHE_MAX_ENTRIES);
+        assert_eq!(
+            cache.used_bytes,
+            PACK_CACHE_MAX_ENTRIES * (128 + PACK_CACHE_ENTRY_OVERHEAD_BYTES)
+        );
+        // Oldest 500 evicted; newest surviving entry still readable.
+        assert!(cache.get("pack-000000").is_none());
+        assert!(cache
+            .get(&format!("pack-{:06}", PACK_CACHE_MAX_ENTRIES + 499))
+            .is_some());
+
+        // Clear zeroes used_bytes and shrinks capacity.
+        cache.clear();
+        assert_eq!(cache.entries.len(), 0);
+        assert_eq!(cache.order.len(), 0);
+        assert_eq!(cache.used_bytes, 0);
+        assert!(cache.entries.capacity() <= 64);
     }
 }

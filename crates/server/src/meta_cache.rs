@@ -388,6 +388,29 @@ impl MetaCache {
         let mut cut: Option<&String> = None;
         let mut exhausted = true;
         let skip = usize::try_from(offset).unwrap_or(usize::MAX);
+        if fs.has_cold_pages() {
+            let mut used_est = 4usize;
+            let mut child_inos = Vec::new();
+            let pre_walk: Box<dyn Iterator<Item = (&String, &u64)>> = match &start {
+                Some(Some(name)) => Box::new(node.children.range::<str, _>((
+                    std::ops::Bound::Included(name.as_str()),
+                    std::ops::Bound::Unbounded,
+                ))),
+                _ => Box::new(node.children.iter().skip(skip)),
+            };
+            for (name, &child) in pre_walk {
+                let size = 68 + name.len();
+                if used_est + size > max_bytes && !child_inos.is_empty() {
+                    break;
+                }
+                child_inos.push(child);
+                used_est += size;
+            }
+            let missing = fs.missing_cold_pages_for_inodes(&child_inos);
+            if !missing.is_empty() {
+                return Err(Error::page_fault_batch(missing));
+            }
+        }
         let walk: Box<dyn Iterator<Item = (&String, &u64)>> = match &start {
             Some(Some(name)) => Box::new(node.children.range::<str, _>((
                 std::ops::Bound::Included(name.as_str()),

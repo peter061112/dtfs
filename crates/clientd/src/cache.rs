@@ -9,7 +9,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant, UNIX_EPOCH},
@@ -17,6 +17,14 @@ use std::{
 use tokio::sync::{watch, Semaphore};
 
 pub const MAX_DURABLE_DIGESTS: usize = crate::config::DEFAULT_DURABLE_LRU_MAX_DIGESTS;
+/// Per-entry metadata & allocator overhead charged to Tier-1 RAM Read LRU budget
+/// (`DigestKey` 40B + `HashMap` bucket/load slack ~80B + `BTreeMap` LRU node ~72B +
+/// `Arc<Vec<u8>>` header/allocator rounding ~64B). Prevents 1-4 KiB small-file workloads
+/// from overshooting `ram_read_bytes` by 75-100+ MiB of RSS.
+pub const RAM_CACHE_ENTRY_OVERHEAD_BYTES: u64 = 256;
+/// Minimum HashMap capacity before periodic/post-eviction sparse shrinking kicks in.
+const CACHE_MAP_SHRINK_THRESHOLD: usize = 4096;
+const CACHE_MAP_SHRINK_FLOOR: usize = 1024;
 /// Bounded TTL for local known-durable dedup entries (strictly below the server's
 /// `DIRECT_MIN_GC_GRACE_SECS = 900s` so digests evicted by `data-gc` are re-verified
 /// via batched `CheckDigests` before skipping BOS upload).
@@ -131,7 +139,9 @@ fn cas_path_key(cas_dir: &Path, key: &DigestKey) -> PathBuf {
 }
 
 struct RamLruState {
-    entries: HashMap<DigestKey, (Arc<Vec<u8>>, u64)>,
+    /// `key -> (payload, lru_seq, accounted_bytes)` where `accounted_bytes` includes
+    /// both `Vec` backing capacity (`max(len, capacity)`) and `RAM_CACHE_ENTRY_OVERHEAD_BYTES`.
+    entries: HashMap<DigestKey, (Arc<Vec<u8>>, u64, u64)>,
     order: BTreeMap<u64, DigestKey>,
     used_bytes: u64,
     next_seq: u64,
@@ -147,8 +157,23 @@ impl RamLruState {
         }
     }
 
+    #[inline]
+    fn entry_cost(data: &Vec<u8>) -> u64 {
+        (data.capacity().max(data.len()) as u64).saturating_add(RAM_CACHE_ENTRY_OVERHEAD_BYTES)
+    }
+
+    #[inline]
+    fn shrink_if_sparse(&mut self) {
+        if self.entries.capacity() > CACHE_MAP_SHRINK_THRESHOLD
+            && self.entries.len().saturating_mul(4) < self.entries.capacity()
+        {
+            let target = self.entries.len().max(CACHE_MAP_SHRINK_FLOOR);
+            self.entries.shrink_to(target);
+        }
+    }
+
     fn get(&mut self, key: &DigestKey) -> Option<Arc<Vec<u8>>> {
-        let (data, old_seq) = self.entries.get_mut(key)?;
+        let (data, old_seq, _) = self.entries.get_mut(key)?;
         let out = Arc::clone(data);
         let prev = *old_seq;
         let seq = self.next_seq;
@@ -160,11 +185,11 @@ impl RamLruState {
     }
 
     fn put(&mut self, key: DigestKey, data: Arc<Vec<u8>>, max_bytes: u64) -> u64 {
-        let len = data.len() as u64;
-        if max_bytes == 0 || len > max_bytes {
+        let payload_len = data.len() as u64;
+        if max_bytes == 0 || payload_len > max_bytes {
             return self.used_bytes;
         }
-        if let Some((_, old_seq)) = self.entries.get_mut(&key) {
+        if let Some((_, old_seq, _)) = self.entries.get_mut(&key) {
             let prev = *old_seq;
             let seq = self.next_seq;
             self.next_seq = self.next_seq.wrapping_add(1);
@@ -173,24 +198,31 @@ impl RamLruState {
             self.order.insert(seq, key);
             return self.used_bytes;
         }
-        while self.used_bytes.saturating_add(len) > max_bytes {
+        let cost = Self::entry_cost(&data);
+        let mut evicted_any = false;
+        while !self.entries.is_empty() && self.used_bytes.saturating_add(cost) > max_bytes {
             let Some((_, victim)) = self.order.pop_first() else {
                 break;
             };
-            if let Some((vdata, _)) = self.entries.remove(&victim) {
-                self.used_bytes = self.used_bytes.saturating_sub(vdata.len() as u64);
+            if let Some((_, _, vcost)) = self.entries.remove(&victim) {
+                self.used_bytes = self.used_bytes.saturating_sub(vcost);
+                evicted_any = true;
             }
         }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
-        self.used_bytes = self.used_bytes.saturating_add(len);
-        self.entries.insert(key.clone(), (data, seq));
+        self.used_bytes = self.used_bytes.saturating_add(cost);
+        self.entries.insert(key.clone(), (data, seq, cost));
         self.order.insert(seq, key);
+        if evicted_any {
+            self.shrink_if_sparse();
+        }
         self.used_bytes
     }
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.entries.shrink_to(0);
         self.order.clear();
         self.used_bytes = 0;
     }
@@ -201,15 +233,22 @@ struct DiskIndexState {
     order: BTreeMap<u64, DigestKey>,
     used_bytes: u64,
     next_seq: u64,
+    max_files: usize,
 }
 
 impl DiskIndexState {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_max_files(crate::config::DEFAULT_DISK_CACHE_MAX_FILES)
+    }
+
+    fn with_max_files(max_files: usize) -> Self {
         Self {
             entries: HashMap::new(),
             order: BTreeMap::new(),
             used_bytes: 0,
             next_seq: 1,
+            max_files,
         }
     }
 
@@ -234,8 +273,58 @@ impl DiskIndexState {
         self.used_bytes
     }
 
+    /// Evict oldest LRU entries whenever EITHER `used_bytes > max_bytes` OR
+    /// `entries.len() > max_files`, returning evicted digests to unlink outside the lock.
+    fn evict_to_budget(&mut self, max_bytes: u64, max_files: usize) -> (Vec<DigestKey>, u64) {
+        let mut evicted = Vec::new();
+        while self.used_bytes > max_bytes || self.entries.len() > max_files {
+            let Some((_, victim)) = self.order.pop_first() else {
+                break;
+            };
+            if let Some((vsize, _)) = self.entries.remove(&victim) {
+                self.used_bytes = self.used_bytes.saturating_sub(vsize);
+                evicted.push(victim);
+            }
+        }
+        if !evicted.is_empty() {
+            self.shrink_if_sparse();
+        }
+        (evicted, self.used_bytes)
+    }
+
+    #[inline]
+    fn shrink_if_sparse(&mut self) {
+        if self.entries.capacity() > CACHE_MAP_SHRINK_THRESHOLD
+            && self.entries.len().saturating_mul(4) < self.entries.capacity()
+        {
+            let target = self.entries.len().max(CACHE_MAP_SHRINK_FLOOR);
+            self.entries.shrink_to(target);
+        }
+    }
+
     /// Insert or update entry and return evicted digests to delete from disk outside the lock.
     fn insert(&mut self, key: DigestKey, size: u64, max_bytes: u64) -> (Vec<DigestKey>, u64) {
+        self.insert_with_limits(key, size, max_bytes, self.max_files)
+    }
+
+    fn insert_with_limits(
+        &mut self,
+        key: DigestKey,
+        size: u64,
+        max_bytes: u64,
+        max_files: usize,
+    ) -> (Vec<DigestKey>, u64) {
+        if max_bytes == 0 || max_files == 0 || size > max_bytes {
+            let mut evicted = Vec::new();
+            if let Some((old_size, old_seq)) = self.entries.remove(&key) {
+                self.order.remove(&old_seq);
+                self.used_bytes = self.used_bytes.saturating_sub(old_size);
+                evicted.push(key);
+            }
+            let (more, used) = self.evict_to_budget(max_bytes, max_files);
+            evicted.extend(more);
+            return (evicted, used);
+        }
         if let Some((old_size, old_seq)) = self.entries.get_mut(&key) {
             let prev = *old_seq;
             let seq = self.next_seq;
@@ -245,28 +334,24 @@ impl DiskIndexState {
             *old_seq = seq;
             self.order.remove(&prev);
             self.order.insert(seq, key);
-            return (Vec::new(), self.used_bytes);
-        }
-        let mut evicted = Vec::new();
-        while self.used_bytes.saturating_add(size) > max_bytes {
-            let Some((_, victim)) = self.order.pop_first() else {
-                break;
-            };
-            if let Some((vsize, _)) = self.entries.remove(&victim) {
-                self.used_bytes = self.used_bytes.saturating_sub(vsize);
-                evicted.push(victim);
-            }
+            return self.evict_to_budget(max_bytes, max_files);
         }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         self.used_bytes = self.used_bytes.saturating_add(size);
         self.entries.insert(key.clone(), (size, seq));
         self.order.insert(seq, key);
-        (evicted, self.used_bytes)
+        self.evict_to_budget(max_bytes, max_files)
+    }
+
+    fn set_max_files(&mut self, max_files: usize, max_bytes: u64) -> (Vec<DigestKey>, u64) {
+        self.max_files = max_files;
+        self.evict_to_budget(max_bytes, max_files)
     }
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.entries.shrink_to(0);
         self.order.clear();
         self.used_bytes = 0;
     }
@@ -349,7 +434,35 @@ impl DurableLruState {
             };
             self.entries.remove(&victim);
         }
+        self.shrink_if_sparse();
         self.entries.len()
+    }
+
+    fn prune_expired(&mut self, now: Instant) -> usize {
+        let expired: Vec<(DigestKey, u64)> = self
+            .entries
+            .iter()
+            .filter(|(_, &(_, confirmed_at))| {
+                now.saturating_duration_since(confirmed_at) > KNOWN_DURABLE_TTL
+            })
+            .map(|(k, &(seq, _))| (k.clone(), seq))
+            .collect();
+        for (k, seq) in expired {
+            self.entries.remove(&k);
+            self.order.remove(&seq);
+        }
+        self.shrink_if_sparse();
+        self.entries.len()
+    }
+
+    #[inline]
+    fn shrink_if_sparse(&mut self) {
+        if self.entries.capacity() > CACHE_MAP_SHRINK_THRESHOLD
+            && self.entries.len().saturating_mul(4) < self.entries.capacity()
+        {
+            let target = self.entries.len().max(CACHE_MAP_SHRINK_FLOOR);
+            self.entries.shrink_to(target);
+        }
     }
 }
 
@@ -377,11 +490,16 @@ struct DiskFlightLeader {
 impl DiskFlightLeader {
     fn finish(mut self, result: DiskFlightResult) {
         self.finished = true;
-        self.inflight
+        let mut map = self
+            .inflight
             .map
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.digest);
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.digest);
+        if map.is_empty() && map.capacity() > 256 {
+            map.shrink_to(0);
+        }
+        drop(map);
         let _ = self.tx.send(Some(result));
     }
 }
@@ -389,11 +507,16 @@ impl DiskFlightLeader {
 impl Drop for DiskFlightLeader {
     fn drop(&mut self) {
         if !self.finished {
-            self.inflight
+            let mut map = self
+                .inflight
                 .map
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&self.digest);
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(&self.digest);
+            if map.is_empty() && map.capacity() > 256 {
+                map.shrink_to(0);
+            }
+            drop(map);
             let _ = self.tx.send(Some(None));
         }
     }
@@ -403,6 +526,7 @@ pub struct CacheManager {
     cas_dir: PathBuf,
     ram_max_bytes: u64,
     disk_max_bytes: u64,
+    disk_max_files: AtomicUsize,
     ram: Mutex<RamLruState>,
     disk: Mutex<DiskIndexState>,
     disk_inflight: Arc<DiskFlightMap>,
@@ -422,10 +546,11 @@ impl CacheManager {
         disk_max_bytes: u64,
         metrics: Arc<Metrics>,
     ) -> Result<Arc<Self>> {
-        Self::open_with_durable_cap(
+        Self::open_with_caps(
             cache_dir,
             ram_max_bytes,
             disk_max_bytes,
+            crate::config::default_disk_cache_max_files(),
             MAX_DURABLE_DIGESTS,
             metrics,
         )
@@ -438,10 +563,28 @@ impl CacheManager {
         durable_lru_max_digests: usize,
         metrics: Arc<Metrics>,
     ) -> Result<Arc<Self>> {
+        Self::open_with_caps(
+            cache_dir,
+            ram_max_bytes,
+            disk_max_bytes,
+            crate::config::default_disk_cache_max_files(),
+            durable_lru_max_digests,
+            metrics,
+        )
+    }
+
+    pub fn open_with_caps(
+        cache_dir: &Path,
+        ram_max_bytes: u64,
+        disk_max_bytes: u64,
+        disk_max_files: usize,
+        durable_lru_max_digests: usize,
+        metrics: Arc<Metrics>,
+    ) -> Result<Arc<Self>> {
         let cas_dir = cache_dir.join("cas");
         fs::create_dir_all(&cas_dir)?;
 
-        let mut disk_state = DiskIndexState::new();
+        let mut disk_state = DiskIndexState::with_max_files(disk_max_files);
         let mut found: Vec<(u128, DigestKey, u64)> = Vec::new();
         let mut to_delete: Vec<PathBuf> = Vec::new();
 
@@ -492,7 +635,7 @@ impl CacheManager {
         found.sort_by_key(|(mtime, _, _)| *mtime);
         let mut evict_startup = Vec::new();
         for (_, digest, size) in found {
-            if disk_max_bytes == 0 || size > disk_max_bytes {
+            if disk_max_bytes == 0 || disk_max_files == 0 || size > disk_max_bytes {
                 evict_startup.push(digest);
                 continue;
             }
@@ -513,6 +656,7 @@ impl CacheManager {
             cas_dir,
             ram_max_bytes,
             disk_max_bytes,
+            disk_max_files: AtomicUsize::new(disk_max_files),
             ram: Mutex::new(RamLruState::new()),
             disk: Mutex::new(disk_state),
             disk_inflight: Arc::new(DiskFlightMap::new()),
@@ -546,7 +690,10 @@ impl CacheManager {
     /// Lightweight check whether `digest` is currently indexed in Tier-3 NVMe CAS
     /// without mutating LRU order or hit counters (used by lookahead prefetch).
     pub fn is_cached_on_disk(&self, digest: &str) -> bool {
-        if self.disk_max_bytes == 0 || !is_valid_digest(digest) {
+        if self.disk_max_bytes == 0
+            || self.disk_max_files.load(Ordering::Relaxed) == 0
+            || !is_valid_digest(digest)
+        {
             return false;
         }
         let key = DigestKey::from_digest(digest);
@@ -561,7 +708,11 @@ impl CacheManager {
     /// regular-file type, and exact byte length (`expected_size`), for Linux 6.9+
     /// `FUSE_PASSTHROUGH` backing-file registration.
     pub fn open_cas_file_verified(&self, digest: &str, expected_size: u64) -> Option<std::fs::File> {
-        if !is_valid_digest(digest) || expected_size == 0 || self.disk_max_bytes == 0 {
+        if !is_valid_digest(digest)
+            || expected_size == 0
+            || self.disk_max_bytes == 0
+            || self.disk_max_files.load(Ordering::Relaxed) == 0
+        {
             return None;
         }
         let key = DigestKey::from_digest(digest);
@@ -594,7 +745,7 @@ impl CacheManager {
             return Some(hit);
         }
         // 2. Tier-3 NVMe CAS Disk Cache
-        if self.disk_max_bytes == 0 {
+        if self.disk_max_bytes == 0 || self.disk_max_files.load(Ordering::Relaxed) == 0 {
             return None;
         }
         let epoch_at_start = self.drop_epoch.load(Ordering::Acquire);
@@ -759,7 +910,10 @@ impl CacheManager {
         let key = DigestKey::from_digest(&digest);
         let epoch_at_start = self.drop_epoch.load(Ordering::Acquire);
         self.put_ram_key(key.clone(), Arc::clone(&data));
-        if self.disk_max_bytes == 0 || data.len() as u64 > self.disk_max_bytes {
+        if self.disk_max_bytes == 0
+            || self.disk_max_files.load(Ordering::Relaxed) == 0
+            || data.len() as u64 > self.disk_max_bytes
+        {
             return;
         }
         // Fast skip if already indexed on disk.
@@ -858,7 +1012,10 @@ impl CacheManager {
         }
         let epoch_at_start = self.drop_epoch.load(Ordering::Acquire);
         self.put_ram(digest.clone(), Arc::clone(&data));
-        if self.disk_max_bytes == 0 || data.len() as u64 > self.disk_max_bytes {
+        if self.disk_max_bytes == 0
+            || self.disk_max_files.load(Ordering::Relaxed) == 0
+            || data.len() as u64 > self.disk_max_bytes
+        {
             return;
         }
         let this = Arc::clone(self);
@@ -869,6 +1026,7 @@ impl CacheManager {
 
     async fn put_disk_with_epoch(&self, digest: String, data: Arc<Vec<u8>>, epoch_at_start: u64) {
         if self.disk_max_bytes == 0
+            || self.disk_max_files.load(Ordering::Relaxed) == 0
             || !is_valid_digest(&digest)
             || data.len() as u64 > self.disk_max_bytes
             || self.drop_epoch.load(Ordering::Acquire) != epoch_at_start
@@ -1004,6 +1162,83 @@ impl CacheManager {
         self.metrics
             .known_durable_digests
             .store(count as u64, Ordering::Relaxed);
+    }
+
+    /// Configured maximum number of individual CAS files retained in Tier-3 NVMe disk cache.
+    pub fn disk_max_files(&self) -> usize {
+        self.disk_max_files.load(Ordering::Relaxed)
+    }
+
+    /// Update the maximum number of individual CAS files retained in Tier-3 NVMe disk cache,
+    /// evicting oldest LRU files immediately if the current count exceeds the new cap.
+    pub fn set_disk_max_files(&self, max_files: usize) {
+        self.disk_max_files.store(max_files, Ordering::Relaxed);
+        let (evicted, used) = {
+            let mut guard = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+            guard.set_max_files(max_files, self.disk_max_bytes)
+        };
+        self.metrics.disk_cache_bytes.store(used, Ordering::Relaxed);
+        if !evicted.is_empty() {
+            let cas_dir = self.cas_dir.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    for victim in evicted {
+                        let _ = fs::remove_file(cas_path_key(&cas_dir, &victim));
+                    }
+                });
+            } else {
+                for victim in evicted {
+                    let _ = fs::remove_file(cas_path_key(&cas_dir, &victim));
+                }
+            }
+        }
+    }
+
+    /// Periodic low-overhead maintenance: prunes expired known-durable digests (> 120s)
+    /// and shrinks sparse hash maps across Tier-1 RAM LRU, Tier-3 disk index, and durable LRU.
+    pub fn run_maintenance(&self) {
+        let now = Instant::now();
+        {
+            let mut guard = self.ram.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shrink_if_sparse();
+        }
+        {
+            let mut guard = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shrink_if_sparse();
+        }
+        {
+            let mut guard = self.durable.lock().unwrap_or_else(|e| e.into_inner());
+            let rem = guard.prune_expired(now);
+            self.metrics
+                .known_durable_digests
+                .store(rem as u64, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn ram_entry_count(&self) -> usize {
+        self.ram
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
+    }
+
+    #[cfg(test)]
+    pub fn ram_used_bytes(&self) -> u64 {
+        self.ram
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .used_bytes
+    }
+
+    #[cfg(test)]
+    pub fn disk_entry_count(&self) -> usize {
+        self.disk
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
     }
 
     /// Configured maximum number of content digests tracked in the known-durable dedup LRU.
@@ -1317,6 +1552,183 @@ mod tests {
             cache.disk_read_sem.available_permits(),
             MAX_CONCURRENT_DISK_READS
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn disk_index_and_cache_manager_enforce_disk_max_files_lru_cap() {
+        // 1. Unit test DiskIndexState LRU eviction strictly on max_files even when total bytes are tiny.
+        let mut disk = DiskIndexState::with_max_files(32);
+        let huge_byte_budget = 32u64 * 1024 * 1024 * 1024;
+        let mut keys = Vec::new();
+        for i in 0u32..100 {
+            let payload = format!("small-4k-block-{i:04}").into_bytes();
+            let k = DigestKey::from_digest(&sha256_hex(&payload));
+            keys.push(k.clone());
+            let (_ev, used) = disk.insert(k, 4096, huge_byte_budget);
+            assert!(
+                disk.entries.len() <= 32,
+                "DiskIndexState must never exceed max_files=32, got {}",
+                disk.entries.len()
+            );
+            assert_eq!(used, (disk.entries.len() as u64) * 4096);
+        }
+        assert_eq!(disk.entries.len(), 32);
+        assert_eq!(disk.used_bytes, 32 * 4096);
+        // Oldest 68 entries evicted; newest 32 retained.
+        for k in &keys[..68] {
+            assert!(!disk.entries.contains_key(k), "oldest entry must be evicted");
+        }
+        for k in &keys[68..] {
+            assert!(disk.entries.contains_key(k), "newest 32 entries must remain");
+        }
+        // Touch key #68 (currently oldest surviving) -> inserting #100 evicts #69 instead of #68!
+        assert!(disk.touch(&keys[68]));
+        let k100 = DigestKey::from_digest(&sha256_hex(b"block-100"));
+        let (ev, _) = disk.insert(k100.clone(), 4096, huge_byte_budget);
+        assert_eq!(ev, vec![keys[69].clone()]);
+        assert!(disk.entries.contains_key(&keys[68]));
+        assert!(disk.entries.contains_key(&k100));
+
+        // 2. End-to-end CacheManager test with 100 x 4 KiB files and disk_max_files = 32.
+        let dir = std::env::temp_dir().join(format!(
+            "dtfs-cache-disk-max-files-{}-{}",
+            std::process::id(),
+            CAS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let metrics = Arc::new(Metrics::default());
+        let cache = CacheManager::open_with_caps(
+            &dir,
+            64 * 1024 * 1024,
+            64 * 1024 * 1024,
+            32,
+            1024,
+            Arc::clone(&metrics),
+        )
+        .unwrap();
+        assert_eq!(cache.disk_max_files(), 32);
+
+        for i in 0u32..100 {
+            let mut payload = vec![0u8; 4096];
+            payload[0..4].copy_from_slice(&i.to_le_bytes());
+            let digest = sha256_hex(&payload);
+            cache.put_ram_and_disk(digest, Arc::new(payload)).await;
+        }
+        assert_eq!(cache.disk_entry_count(), 32);
+        assert_eq!(metrics.disk_cache_bytes.load(Ordering::Relaxed), 32 * 4096);
+
+        let count_cas_files = |root: &Path| -> usize {
+            let mut n = 0usize;
+            if let Ok(subs) = fs::read_dir(root.join("cas")) {
+                for sub in subs.flatten() {
+                    if let Ok(files) = fs::read_dir(sub.path()) {
+                        for f in files.flatten() {
+                            if f.path().is_file() {
+                                n += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            n
+        };
+        assert_eq!(
+            count_cas_files(&dir),
+            32,
+            "on-disk CAS file count must match disk_max_files=32"
+        );
+
+        // Runtime cap tightening via `set_disk_max_files(16)` evicts immediately.
+        cache.set_disk_max_files(16);
+        assert_eq!(cache.disk_entry_count(), 16);
+        assert_eq!(metrics.disk_cache_bytes.load(Ordering::Relaxed), 16 * 4096);
+
+        // Re-opening with an even smaller cap (10) evicts excess files on startup scan.
+        let metrics2 = Arc::new(Metrics::default());
+        let cache2 = CacheManager::open_with_caps(
+            &dir,
+            64 * 1024 * 1024,
+            64 * 1024 * 1024,
+            10,
+            1024,
+            Arc::clone(&metrics2),
+        )
+        .unwrap();
+        assert_eq!(cache2.disk_entry_count(), 10);
+        assert_eq!(count_cas_files(&dir), 10);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ram_cache_accounts_metadata_overhead_and_spare_capacity_and_shrinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "dtfs-cache-ram-overhead-{}-{}",
+            std::process::id(),
+            CAS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let metrics = Arc::new(Metrics::default());
+        // 64 KiB RAM budget.
+        let budget = 64 * 1024u64;
+        let cache = CacheManager::open(&dir, budget, 0, Arc::clone(&metrics)).unwrap();
+
+        // Insert 1,000 x 256-byte small chunks.
+        // Without metadata overhead, 256 entries would fit; with 256 B/entry overhead,
+        // each entry costs 512 B so at most `65536 / 512 = 128` entries can stay resident!
+        for i in 0u32..1_000 {
+            let mut payload = vec![0u8; 256];
+            payload[0..4].copy_from_slice(&i.to_le_bytes());
+            let digest = sha256_hex(&payload);
+            cache.put_ram(digest, Arc::new(payload));
+        }
+        let entries = cache.ram_entry_count();
+        let used = cache.ram_used_bytes();
+        assert!(
+            entries <= (budget / (256 + RAM_CACHE_ENTRY_OVERHEAD_BYTES)) as usize,
+            "RamCache must cap small-file entries using metadata overhead: entries={entries}, used={used}"
+        );
+        assert!(used <= budget, "used={used} exceeded budget={budget}");
+        assert_eq!(
+            used,
+            (entries as u64) * (256 + RAM_CACHE_ENTRY_OVERHEAD_BYTES)
+        );
+        assert_eq!(metrics.ram_cache_bytes.load(Ordering::Relaxed), used);
+
+        // Oversized spare `Vec` capacity must also be accounted so sparse buffers cannot
+        // silently bypass the RAM ceiling.
+        let mut sparse = Vec::with_capacity(16 * 1024);
+        sparse.extend_from_slice(&[0x5Au8; 100]);
+        let sparse_cap = sparse.capacity() as u64;
+        let sparse_digest = sha256_hex(&sparse);
+        cache.put_ram(sparse_digest.clone(), Arc::new(sparse));
+        let used_after_sparse = cache.ram_used_bytes();
+        assert!(used_after_sparse <= budget);
+        assert!(used_after_sparse >= sparse_cap + RAM_CACHE_ENTRY_OVERHEAD_BYTES);
+        assert!(cache.get_ram_sync(&sparse_digest).is_some());
+
+        // Maintenance + clear shrink sparse tables cleanly without losing consistency.
+        cache.run_maintenance();
+        cache.clear_ram_only();
+        assert_eq!(cache.ram_entry_count(), 0);
+        assert_eq!(cache.ram_used_bytes(), 0);
+        assert_eq!(metrics.ram_cache_bytes.load(Ordering::Relaxed), 0);
+
+        // DurableLruState::prune_expired drops TTL-expired entries and shrinks sparse capacity.
+        let mut durable = DurableLruState::new(1024);
+        for i in 0u32..600 {
+            let k = DigestKey::from_digest(&sha256_hex(&i.to_le_bytes()));
+            durable.insert(k);
+        }
+        assert_eq!(durable.entries.len(), 600);
+        let expired_ts = Instant::now() - KNOWN_DURABLE_TTL - Duration::from_secs(1);
+        for (_, ts) in durable.entries.values_mut() {
+            *ts = expired_ts;
+        }
+        let remaining = durable.prune_expired(Instant::now());
+        assert_eq!(remaining, 0);
+        assert_eq!(durable.entries.len(), 0);
+        assert!(durable.order.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

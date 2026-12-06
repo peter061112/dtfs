@@ -124,6 +124,7 @@ struct MockMemFs {
     splice_backing_path: PathBuf,
     splice_backing_size: u64,
     syncfs_calls: AtomicU64,
+    forgotten_inodes: Mutex<HashMap<u64, u64>>,
     init_tx: Mutex<Option<oneshot::Sender<(NegotiatedCaps, FuseNotifier)>>>,
 }
 
@@ -185,6 +186,7 @@ impl MockMemFs {
             splice_backing_path,
             splice_backing_size,
             syncfs_calls: AtomicU64::new(0),
+            forgotten_inodes: Mutex::new(HashMap::new()),
             init_tx: Mutex::new(Some(init_tx)),
         }
     }
@@ -215,6 +217,15 @@ impl FuseHandler for MockMemFs {
         if let Some(tx) = self.init_tx.lock().unwrap().take() {
             let _ = tx.send((caps.clone(), notifier));
         }
+    }
+
+    fn forget(&self, nodeid: u64, nlookup: u64) {
+        *self
+            .forgotten_inodes
+            .lock()
+            .unwrap()
+            .entry(nodeid)
+            .or_insert(0) += nlookup;
     }
 
     fn lookup(&self, ctx: RequestContext, name: Vec<u8>) -> BoxFuture<'_, Result<FuseEntryOut, i32>> {
@@ -1202,4 +1213,818 @@ async fn dispatch_handles_syncfs_opcode() {
     assert!(body.is_empty());
     assert_eq!(handler.syncfs_calls.load(Ordering::Relaxed), 1);
     assert_eq!(metrics.op_count(FUSE_SYNCFS), 1);
+}
+
+#[test]
+fn linux6_inval_entry_expire_only_vs_force_unhash_forget_behavior() {
+    use std::os::unix::fs::MetadataExt;
+    if !Path::new("/dev/fuse").exists() {
+        eprintln!("skipping live mount test: /dev/fuse not present");
+        return;
+    }
+
+    let workdir = make_temp_dir("dtfs-fuse-v2-inval-probe");
+    let mp = workdir.join("mnt");
+    fs::create_dir_all(&mp).expect("create mountpoint");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    let rt_handle = rt.handle().clone();
+
+    let mut mount_cfg = MountConfig::new(&mp);
+    mount_cfg.allow_other = false;
+    let mount = Arc::new(FuseMount::mount(&mount_cfg).expect("mount fuse.dtfs"));
+
+    let (init_tx, init_rx) = oneshot::channel();
+    let handler = Arc::new(MockMemFs::new(PathBuf::from("/dev/null"), 0, init_tx));
+    let metrics = Arc::new(FuseV2Metrics::new());
+    let mut sess_cfg = FuseSessionConfig::default();
+    sess_cfg.num_workers = 2;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let session = FuseSession::new(sess_cfg, metrics.clone());
+
+    let mount_t = mount.clone();
+    let handler_t = handler.clone();
+    let session_thread = std::thread::spawn(move || {
+        session.run(mount_t, handler_t, rt_handle, shutdown_rx)
+    });
+
+    let (caps, notifier) = rt
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), init_rx).await })
+        .expect("FUSE_INIT timed out")
+        .expect("FUSE_INIT closed");
+
+    eprintln!(
+        "[inval-probe] kernel=7.{} has_expire_only={}",
+        caps.kernel_minor, caps.has_expire_only
+    );
+
+    // Create two regular files and close them.
+    let f_expire = mp.join("expire_only.bin");
+    let f_unhash = mp.join("force_unhash.bin");
+    fs::write(&f_expire, b"payload-expire").expect("write expire_only");
+    fs::write(&f_unhash, b"payload-unhash").expect("write force_unhash");
+    let ino_expire = fs::metadata(&f_expire).unwrap().ino();
+    let ino_unhash = fs::metadata(&f_unhash).unwrap().ino();
+
+    // 1. Send FUSE_NOTIFY_INVAL_ENTRY with force_unhash = false (FUSE_EXPIRE_ONLY).
+    notifier
+        .inval_entry(FUSE_ROOT_ID, b"expire_only.bin", false)
+        .expect("inval_entry expire_only");
+    std::thread::sleep(Duration::from_millis(150));
+    let forgot_expire_only = handler
+        .forgotten_inodes
+        .lock()
+        .unwrap()
+        .get(&ino_expire)
+        .copied()
+        .unwrap_or(0);
+
+    // 2. Send FUSE_NOTIFY_INVAL_ENTRY with force_unhash = true (flags = 0, kernel d_invalidate).
+    notifier
+        .inval_entry(FUSE_ROOT_ID, b"force_unhash.bin", true)
+        .expect("inval_entry force_unhash");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut forgot_force_unhash = 0;
+    while std::time::Instant::now() < deadline {
+        forgot_force_unhash = handler
+            .forgotten_inodes
+            .lock()
+            .unwrap()
+            .get(&ino_unhash)
+            .copied()
+            .unwrap_or(0);
+        if forgot_force_unhash > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    eprintln!(
+        "[inval-probe] ino_expire={} forgot(FUSE_EXPIRE_ONLY)={} | ino_unhash={} forgot(force_unhash=true)={}",
+        ino_expire, forgot_expire_only, ino_unhash, forgot_force_unhash
+    );
+
+    // 3. Also test force_unhash=true while an open FD is held: open FD AND fresh path lookup MUST succeed!
+    let open_f = File::open(&f_expire).expect("open expire_only.bin");
+    notifier
+        .inval_entry(FUSE_ROOT_ID, b"expire_only.bin", true)
+        .expect("inval_entry while open");
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut &open_f, &mut buf).expect("read from already-open fd");
+    assert_eq!(buf, b"payload-expire");
+    assert_eq!(
+        fs::read(&f_expire).expect("re-lookup and read after force_unhash"),
+        b"payload-expire"
+    );
+    drop(open_f);
+
+    // After closing, force_unhash=true on f_expire triggers FORGET too.
+    notifier
+        .inval_entry(FUSE_ROOT_ID, b"expire_only.bin", true)
+        .expect("inval_entry after close");
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(2);
+    let mut forgot_expire_after_unhash = 0;
+    while std::time::Instant::now() < deadline2 {
+        forgot_expire_after_unhash = handler
+            .forgotten_inodes
+            .lock()
+            .unwrap()
+            .get(&ino_expire)
+            .copied()
+            .unwrap_or(0);
+        if forgot_expire_after_unhash > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    eprintln!(
+        "[inval-probe] ino_expire forgot after force_unhash={}",
+        forgot_expire_after_unhash
+    );
+
+    // Verify re-reading force_unhash.bin after FORGET re-lookups cleanly with zero errors!
+    assert_eq!(
+        fs::read(&f_unhash).expect("re-read force_unhash.bin after FORGET"),
+        b"payload-unhash"
+    );
+
+    assert!(
+        forgot_force_unhash > 0,
+        "force_unhash=true MUST cause Linux 6.8 kernel to send FUSE_FORGET for unused regular file"
+    );
+    assert!(
+        forgot_expire_after_unhash > 0,
+        "force_unhash=true after closing open fd MUST cause FUSE_FORGET"
+    );
+    if caps.has_expire_only {
+        assert_eq!(
+            forgot_expire_only, 0,
+            "FUSE_EXPIRE_ONLY only expires d_time and does NOT drop dentry / send FUSE_FORGET"
+        );
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = session_thread.join().expect("join session");
+    let _ = mount.unmount(true);
+    let _ = fs::remove_dir_all(&workdir);
+}
+
+/// Real Linux 6.x `/dev/fuse` handler backed by `MockMemFs` + real `MetaCache` so we can
+/// end-to-end stress-test `MetaCache::collect_proactive_dentry_reclaims` + kernel
+/// `FUSE_NOTIFY_INVAL_ENTRY(force_unhash=true)` + `FUSE_FORGET`/`FUSE_BATCH_FORGET`
+/// under multi-threaded concurrent POSIX I/O!
+struct MetaCachedLoopbackFs {
+    inner: MockMemFs,
+    meta_cache: Arc<super::meta_cache::MetaCache>,
+}
+
+impl MetaCachedLoopbackFs {
+    fn new(
+        inner: MockMemFs,
+        meta_cache: Arc<super::meta_cache::MetaCache>,
+    ) -> Self {
+        Self { inner, meta_cache }
+    }
+
+    fn attr_to_file_stat(attr: &FuseAttr) -> dtfs_client::FileStat {
+        let kind = match attr.mode & libc::S_IFMT {
+            libc::S_IFDIR => "dir",
+            libc::S_IFLNK => "symlink",
+            _ => "file",
+        };
+        dtfs_client::FileStat {
+            ino: attr.ino,
+            kind: kind.to_owned(),
+            size: attr.size,
+            mode: attr.mode,
+            uid: attr.uid,
+            gid: attr.gid,
+            nlink: attr.nlink,
+            atime_ns: attr.atime * 1_000_000_000 + (attr.atimensec as u64),
+            mtime_ns: attr.mtime * 1_000_000_000 + (attr.mtimensec as u64),
+            ctime_ns: attr.ctime * 1_000_000_000 + (attr.ctimensec as u64),
+            blocks: Some(attr.blocks),
+            rdev: attr.rdev,
+            xattr_hint: dtfs_client::XATTR_HINT_NONE,
+        }
+    }
+}
+
+impl FuseHandler for MetaCachedLoopbackFs {
+    fn init_done(&self, caps: &NegotiatedCaps, notifier: FuseNotifier) {
+        self.inner.init_done(caps, notifier);
+    }
+
+    fn forget(&self, nodeid: u64, nlookup: u64) {
+        self.inner.forget(nodeid, nlookup);
+        self.meta_cache.dec_lookup(nodeid, nlookup);
+    }
+
+    fn lookup(&self, ctx: RequestContext, name: Vec<u8>) -> BoxFuture<'_, Result<FuseEntryOut, i32>> {
+        Box::pin(async move {
+            let name_s = String::from_utf8(name.clone()).map_err(|_| libc::EINVAL)?;
+            let out = self.inner.lookup(ctx, name).await?;
+            self.meta_cache.upsert_inode_and_inc_lookup(
+                Self::attr_to_file_stat(&out.attr),
+                out.generation,
+                Duration::from_secs(30),
+                1,
+            );
+            let _ = self.meta_cache.put_child_tracking_eviction(
+                ctx.nodeid,
+                name_s,
+                out.nodeid,
+                Duration::from_secs(30),
+            );
+            Ok(out)
+        })
+    }
+
+    fn getattr(
+        &self,
+        ctx: RequestContext,
+        req: FuseGetattrIn,
+    ) -> BoxFuture<'_, Result<FuseAttrOut, i32>> {
+        self.inner.getattr(ctx, req)
+    }
+
+    fn statx(
+        &self,
+        ctx: RequestContext,
+        req: FuseStatxIn,
+    ) -> BoxFuture<'_, Result<FuseStatxOut, i32>> {
+        self.inner.statx(ctx, req)
+    }
+
+    fn setattr(
+        &self,
+        ctx: RequestContext,
+        req: FuseSetattrIn,
+    ) -> BoxFuture<'_, Result<FuseAttrOut, i32>> {
+        self.inner.setattr(ctx, req)
+    }
+
+    fn create(
+        &self,
+        ctx: RequestContext,
+        req: FuseCreateIn,
+        name: Vec<u8>,
+    ) -> BoxFuture<'_, Result<FuseCreateOut, i32>> {
+        Box::pin(async move {
+            let name_s = String::from_utf8(name.clone()).map_err(|_| libc::EINVAL)?;
+            let out = self.inner.create(ctx, req, name).await?;
+            self.meta_cache.upsert_inode_and_inc_lookup(
+                Self::attr_to_file_stat(&out.entry.attr),
+                out.entry.generation,
+                Duration::from_secs(30),
+                1,
+            );
+            self.meta_cache.note_open_mode_with_fh(
+                out.entry.nodeid,
+                true,
+                super::meta_cache::OpenIoMode::Cached,
+                None,
+                true,
+            );
+            let _ = self.meta_cache.put_child_tracking_eviction(
+                ctx.nodeid,
+                name_s,
+                out.entry.nodeid,
+                Duration::from_secs(30),
+            );
+            Ok(out)
+        })
+    }
+
+    fn open(
+        &self,
+        ctx: RequestContext,
+        req: FuseOpenIn,
+    ) -> BoxFuture<'_, Result<FuseOpenOut, i32>> {
+        Box::pin(async move {
+            let out = self.inner.open(ctx, req).await?;
+            let writable = (req.flags as i32 & libc::O_ACCMODE) != libc::O_RDONLY;
+            self.meta_cache.note_open_mode_with_fh(
+                ctx.nodeid,
+                writable,
+                super::meta_cache::OpenIoMode::Cached,
+                None,
+                true,
+            );
+            Ok(out)
+        })
+    }
+
+    fn release(
+        &self,
+        ctx: RequestContext,
+        req: FuseReleaseIn,
+    ) -> BoxFuture<'_, Result<(), i32>> {
+        Box::pin(async move {
+            let writable = (req.flags as i32 & libc::O_ACCMODE) != libc::O_RDONLY;
+            self.meta_cache.note_release_mode_with_fh(
+                ctx.nodeid,
+                writable,
+                super::meta_cache::OpenIoMode::Cached,
+                true,
+            );
+            self.inner.release(ctx, req).await
+        })
+    }
+
+    fn read(
+        &self,
+        ctx: RequestContext,
+        req: FuseReadIn,
+    ) -> BoxFuture<'_, Result<ReadReply, i32>> {
+        self.inner.read(ctx, req)
+    }
+
+    fn write(
+        &self,
+        ctx: RequestContext,
+        req: FuseWriteIn,
+        data: Bytes,
+    ) -> BoxFuture<'_, Result<u32, i32>> {
+        Box::pin(async move {
+            let end = req.offset.saturating_add(data.len() as u64);
+            let n = self.inner.write(ctx, req, data).await?;
+            self.meta_cache.note_local_write(ctx.nodeid, end, 1);
+            Ok(n)
+        })
+    }
+
+    fn mkdir(
+        &self,
+        ctx: RequestContext,
+        req: FuseMkdirIn,
+        name: Vec<u8>,
+    ) -> BoxFuture<'_, Result<FuseEntryOut, i32>> {
+        Box::pin(async move {
+            let name_s = String::from_utf8(name.clone()).map_err(|_| libc::EINVAL)?;
+            let out = self.inner.mkdir(ctx, req, name).await?;
+            self.meta_cache.upsert_inode_and_inc_lookup(
+                Self::attr_to_file_stat(&out.attr),
+                out.generation,
+                Duration::from_secs(30),
+                1,
+            );
+            let _ = self.meta_cache.put_child_tracking_eviction(
+                ctx.nodeid,
+                name_s,
+                out.nodeid,
+                Duration::from_secs(30),
+            );
+            Ok(out)
+        })
+    }
+
+    fn unlink(&self, ctx: RequestContext, name: Vec<u8>) -> BoxFuture<'_, Result<(), i32>> {
+        Box::pin(async move {
+            let name_s = String::from_utf8(name.clone()).map_err(|_| libc::EINVAL)?;
+            self.inner.unlink(ctx, name).await?;
+            if let Some(child_ino) = self.meta_cache.lookup_child_any(ctx.nodeid, &name_s) {
+                self.meta_cache.mark_unlinked(child_ino);
+            }
+            self.meta_cache.remove_child(ctx.nodeid, &name_s, true);
+            Ok(())
+        })
+    }
+
+    fn rmdir(&self, ctx: RequestContext, name: Vec<u8>) -> BoxFuture<'_, Result<(), i32>> {
+        Box::pin(async move {
+            let name_s = String::from_utf8(name.clone()).map_err(|_| libc::EINVAL)?;
+            self.inner.rmdir(ctx, name).await?;
+            self.meta_cache.remove_child(ctx.nodeid, &name_s, true);
+            Ok(())
+        })
+    }
+
+    fn rename(
+        &self,
+        ctx: RequestContext,
+        newdir: u64,
+        flags: u32,
+        oldname: Vec<u8>,
+        newname: Vec<u8>,
+    ) -> BoxFuture<'_, Result<(), i32>> {
+        Box::pin(async move {
+            let old_s = String::from_utf8(oldname.clone()).map_err(|_| libc::EINVAL)?;
+            let new_s = String::from_utf8(newname.clone()).map_err(|_| libc::EINVAL)?;
+            self.inner.rename(ctx, newdir, flags, oldname, newname).await?;
+            let moved_ino = self.meta_cache.lookup_child_any(ctx.nodeid, &old_s);
+            self.meta_cache.remove_child(ctx.nodeid, &old_s, true);
+            if let Some(ino) = moved_ino {
+                let _ = self.meta_cache.put_child_tracking_eviction(
+                    newdir,
+                    new_s,
+                    ino,
+                    Duration::from_secs(30),
+                );
+            }
+            Ok(())
+        })
+    }
+
+    fn readdir(
+        &self,
+        ctx: RequestContext,
+        req: FuseReadIn,
+    ) -> BoxFuture<'_, Result<Vec<u8>, i32>> {
+        self.inner.readdir(ctx, req)
+    }
+
+    fn readdirplus(
+        &self,
+        ctx: RequestContext,
+        req: FuseReadIn,
+    ) -> BoxFuture<'_, Result<Vec<u8>, i32>> {
+        self.inner.readdirplus(ctx, req)
+    }
+}
+
+fn deterministic_crc_payload(tag: u32) -> Vec<u8> {
+    let mut buf = vec![0u8; 512];
+    let mut state: u64 = 0xcbf29ce484222325 ^ (tag as u64).wrapping_mul(0x9e3779b97f4a7c15);
+    buf[0..4].copy_from_slice(&tag.to_le_bytes());
+    for chunk in buf[4..504].chunks_mut(8) {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let bytes = state.to_le_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
+    }
+    // FNV-1a 64-bit checksum trailer in last 8 bytes.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in &buf[..504] {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    buf[504..512].copy_from_slice(&hash.to_le_bytes());
+    buf
+}
+
+fn verify_crc_payload(tag: u32, data: &[u8]) -> Result<(), String> {
+    if data.len() != 512 {
+        return Err(format!("short/wrong read len={} for tag={tag}", data.len()));
+    }
+    let got_tag = u32::from_le_bytes(data[0..4].try_into().unwrap());
+    if got_tag != tag {
+        return Err(format!("tag mismatch: expected {tag}, got {got_tag}"));
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in &data[..504] {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let stored = u64::from_le_bytes(data[504..512].try_into().unwrap());
+    if hash != stored {
+        return Err(format!("CRC mismatch for tag={tag}: expected {stored:#x}, got {hash:#x}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn live_linux6_proactive_dentry_reclaim_caps_pinned_inodes_with_zero_concurrent_io_errors() {
+    use super::abi::{FUSE_BATCH_FORGET, FUSE_FORGET};
+    use super::meta_cache::{MetaCache, MetaCacheConfig};
+    use std::io::Read;
+    use std::sync::atomic::AtomicBool;
+
+    if !Path::new("/dev/fuse").exists() {
+        eprintln!("skipping live mount test: /dev/fuse not present");
+        return;
+    }
+
+    let workdir = make_temp_dir("dtfs-fuse-v2-proactive-reclaim");
+    let mp = workdir.join("mnt");
+    fs::create_dir_all(&mp).expect("create mountpoint");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    let rt_handle = rt.handle().clone();
+
+    let mut mount_cfg = MountConfig::new(&mp);
+    mount_cfg.allow_other = false;
+    let mount = Arc::new(FuseMount::mount(&mount_cfg).expect("mount fuse.dtfs"));
+
+    let (init_tx, init_rx) = oneshot::channel();
+    let meta_cache = Arc::new(MetaCache::new(MetaCacheConfig {
+        max_inodes: 4_096,
+        max_dir_entries: 4_096,
+        ..Default::default()
+    }));
+    let handler = Arc::new(MetaCachedLoopbackFs::new(
+        MockMemFs::new(PathBuf::from("/dev/null"), 0, init_tx),
+        Arc::clone(&meta_cache),
+    ));
+    let metrics = Arc::new(FuseV2Metrics::new());
+    let mut sess_cfg = FuseSessionConfig::default();
+    sess_cfg.num_workers = 4;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let session = FuseSession::new(sess_cfg, metrics.clone());
+
+    let mount_t = mount.clone();
+    let handler_t = handler.clone();
+    let session_thread = std::thread::spawn(move || {
+        session.run(mount_t, handler_t, rt_handle, shutdown_rx)
+    });
+
+    let (_caps, notifier) = rt
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), init_rx).await })
+        .expect("FUSE_INIT timed out")
+        .expect("FUSE_INIT closed");
+
+    // --- Phase A: Create 1,500 small files across 4 subdirectories -> verify proactive reclaim
+    //     triggers real Linux 6.x FUSE_FORGET and pulls pinned_inodes back down to ~256! ---
+    let subdirs: Vec<PathBuf> = (0..4).map(|i| mp.join(format!("d_{i}"))).collect();
+    for d in &subdirs {
+        fs::create_dir(d).expect("mkdir subdir");
+    }
+
+    let total_files = 1_500u32;
+    for i in 0..total_files {
+        let dir = &subdirs[(i % 4) as usize];
+        let p = dir.join(format!("f_{i:04}.bin"));
+        fs::write(&p, deterministic_crc_payload(i)).expect("write initial small file");
+    }
+
+    let pinned_before = meta_cache.pinned_inode_count();
+    assert!(
+        pinned_before >= total_files as usize,
+        "expected >= {total_files} pinned inodes before reclaim, got {pinned_before}"
+    );
+
+    // Wait past min_age=20ms, then invoke proactive reclaim rounds targeting soft_cap=256.
+    std::thread::sleep(Duration::from_millis(40));
+    let soft_cap = 256usize;
+    let min_age = Duration::from_millis(20);
+    for _round in 0..8 {
+        let cands = meta_cache.collect_proactive_dentry_reclaims(
+            FUSE_ROOT_ID,
+            soft_cap,
+            min_age,
+            2_048,
+            |_| false,
+        );
+        if cands.is_empty() {
+            break;
+        }
+        for c in cands {
+            if notifier
+                .inval_entry(c.parent_ino, c.name.as_bytes(), true)
+                .is_ok()
+            {
+                metrics
+                    .proactive_dentry_expires
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Wait for Linux kernel to deliver FUSE_FORGET / FUSE_BATCH_FORGET.
+    let forget_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while meta_cache.pinned_inode_count() > soft_cap + 64
+        && std::time::Instant::now() < forget_deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let pinned_after = meta_cache.pinned_inode_count();
+    let expired_phase_a = metrics.proactive_dentry_expires.load(Ordering::Relaxed);
+    let forgets_phase_a =
+        metrics.op_count(FUSE_FORGET) + metrics.op_count(FUSE_BATCH_FORGET);
+    eprintln!(
+        "[proactive-reclaim] phase A: pinned {} -> {} (cap={}), expires={}, forget_ops={}",
+        pinned_before, pinned_after, soft_cap, expired_phase_a, forgets_phase_a
+    );
+    assert!(
+        pinned_after <= soft_cap + 64,
+        "proactive reclaim failed to pull pinned_inodes back toward cap={soft_cap}: before={pinned_before}, after={pinned_after}"
+    );
+    assert!(
+        expired_phase_a >= 1_100,
+        "expected >= 1100 proactive dentry expires, got {expired_phase_a}"
+    );
+    assert!(
+        forgets_phase_a > 0,
+        "Linux kernel must emit FUSE_FORGET / FUSE_BATCH_FORGET after proactive reclaim"
+    );
+
+    // --- Phase B: Multi-threaded concurrent POSIX stress (open, read+CRC, stat, rename,
+    //     create+unlink, long-lived open FD) WHILE proactive dentry reclaim fires continuously! ---
+    let stop = Arc::new(AtomicBool::new(false));
+    let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let stop_r = Arc::clone(&stop);
+    let mc_r = Arc::clone(&meta_cache);
+    let notif_r = notifier.clone();
+    let metrics_r = Arc::clone(&metrics);
+    let reclaimer = std::thread::spawn(move || {
+        while !stop_r.load(Ordering::Relaxed) {
+            let cands = mc_r.collect_proactive_dentry_reclaims(
+                FUSE_ROOT_ID,
+                64,
+                Duration::from_millis(5),
+                512,
+                |_| false,
+            );
+            for c in cands {
+                if notif_r
+                    .inval_entry(c.parent_ino, c.name.as_bytes(), true)
+                    .is_ok()
+                {
+                    metrics_r
+                        .proactive_dentry_expires
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let mut workers = Vec::new();
+
+    // 3 concurrent open + stat + read + CRC-verify threads targeting d_0 and d_1 files!
+    for tid in 0..3u32 {
+        let mp_w = mp.clone();
+        let errs = Arc::clone(&errors);
+        workers.push(std::thread::spawn(move || {
+            for iter in 0..400u32 {
+                // Pick files in d_0 (i%4==0) and d_1 (i%4==1) that are never renamed/unlinked.
+                let idx = ((iter.wrapping_mul(37).wrapping_add(tid * 131)) % 750) * 2;
+                let dir_idx = idx % 4;
+                let file_idx = if dir_idx < 2 { idx } else { idx - 2 };
+                let p = mp_w
+                    .join(format!("d_{}", file_idx % 4))
+                    .join(format!("f_{file_idx:04}.bin"));
+                match fs::metadata(&p) {
+                    Ok(m) if m.len() == 512 => {}
+                    Ok(m) => errs
+                        .lock()
+                        .unwrap()
+                        .push(format!("reader {tid} bad size {} on {:?}", m.len(), p)),
+                    Err(e) => errs
+                        .lock()
+                        .unwrap()
+                        .push(format!("reader {tid} stat err on {:?}: {e}", p)),
+                }
+                match fs::read(&p) {
+                    Ok(data) => {
+                        if let Err(msg) = verify_crc_payload(file_idx, &data) {
+                            errs.lock().unwrap().push(format!("reader {tid}: {msg}"));
+                        }
+                    }
+                    Err(e) => errs
+                        .lock()
+                        .unwrap()
+                        .push(format!("reader {tid} read err on {:?}: {e}", p)),
+                }
+            }
+        }));
+    }
+
+    // 1 thread holding an open FD continuously while doing repeated pread + CRC verify!
+    {
+        let p_open = mp.join("d_0").join("f_0000.bin");
+        let errs = Arc::clone(&errors);
+        workers.push(std::thread::spawn(move || {
+            let mut f = match File::open(&p_open) {
+                Ok(f) => f,
+                Err(e) => {
+                    errs.lock().unwrap().push(format!("open-fd open err: {e}"));
+                    return;
+                }
+            };
+            for iter in 0..200u32 {
+                let mut buf = Vec::new();
+                if let Err(e) = std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(0)) {
+                    errs.lock().unwrap().push(format!("open-fd seek err: {e}"));
+                    break;
+                }
+                if let Err(e) = f.read_to_end(&mut buf) {
+                    errs.lock()
+                        .unwrap()
+                        .push(format!("open-fd read err iter={iter}: {e}"));
+                    break;
+                }
+                if let Err(msg) = verify_crc_payload(0, &buf) {
+                    errs.lock().unwrap().push(format!("open-fd crc: {msg}"));
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }));
+    }
+
+    // 1 rename thread atomically renaming files back and forth inside d_2 and verifying CRC!
+    {
+        let d2 = mp.join("d_2");
+        let errs = Arc::clone(&errors);
+        workers.push(std::thread::spawn(move || {
+            for k in 0..150u32 {
+                let file_idx = k * 4 + 2; // belongs to d_2
+                let orig = d2.join(format!("f_{file_idx:04}.bin"));
+                let moved = d2.join(format!("f_{file_idx:04}.moved"));
+                if let Err(e) = fs::rename(&orig, &moved) {
+                    errs.lock()
+                        .unwrap()
+                        .push(format!("rename orig->moved {file_idx}: {e}"));
+                    continue;
+                }
+                match fs::read(&moved) {
+                    Ok(data) => {
+                        if let Err(msg) = verify_crc_payload(file_idx, &data) {
+                            errs.lock().unwrap().push(format!("rename crc1: {msg}"));
+                        }
+                    }
+                    Err(e) => errs
+                        .lock()
+                        .unwrap()
+                        .push(format!("rename read moved {file_idx}: {e}")),
+                }
+                if let Err(e) = fs::rename(&moved, &orig) {
+                    errs.lock()
+                        .unwrap()
+                        .push(format!("rename moved->orig {file_idx}: {e}"));
+                    continue;
+                }
+                match fs::read(&orig) {
+                    Ok(data) => {
+                        if let Err(msg) = verify_crc_payload(file_idx, &data) {
+                            errs.lock().unwrap().push(format!("rename crc2: {msg}"));
+                        }
+                    }
+                    Err(e) => errs
+                        .lock()
+                        .unwrap()
+                        .push(format!("rename read orig {file_idx}: {e}")),
+                }
+            }
+        }));
+    }
+
+    // 1 create + write + read-CRC + unlink churn thread in d_3!
+    {
+        let d3 = mp.join("d_3");
+        let errs = Arc::clone(&errors);
+        workers.push(std::thread::spawn(move || {
+            for k in 0..300u32 {
+                let tag = 50_000 + k;
+                let p = d3.join(format!("churn_{k:04}.bin"));
+                if let Err(e) = fs::write(&p, deterministic_crc_payload(tag)) {
+                    errs.lock()
+                        .unwrap()
+                        .push(format!("churn write {k}: {e}"));
+                    continue;
+                }
+                match fs::read(&p) {
+                    Ok(data) => {
+                        if let Err(msg) = verify_crc_payload(tag, &data) {
+                            errs.lock().unwrap().push(format!("churn crc {k}: {msg}"));
+                        }
+                    }
+                    Err(e) => errs.lock().unwrap().push(format!("churn read {k}: {e}")),
+                }
+                if let Err(e) = fs::remove_file(&p) {
+                    errs.lock()
+                        .unwrap()
+                        .push(format!("churn unlink {k}: {e}"));
+                }
+            }
+        }));
+    }
+
+    for w in workers {
+        w.join().expect("worker thread panicked");
+    }
+    stop.store(true, Ordering::Relaxed);
+    reclaimer.join().expect("reclaimer thread panicked");
+
+    let recorded_errs = errors.lock().unwrap();
+    assert!(
+        recorded_errs.is_empty(),
+        "concurrent POSIX ops under continuous proactive dentry reclaim experienced {} errors: {:?}",
+        recorded_errs.len(),
+        &recorded_errs[..recorded_errs.len().min(10)]
+    );
+
+    let total_expires = metrics.proactive_dentry_expires.load(Ordering::Relaxed);
+    eprintln!(
+        "[proactive-reclaim] phase B complete: ZERO concurrent errors, total_expires={}, final_pinned={}",
+        total_expires,
+        meta_cache.pinned_inode_count()
+    );
+    assert!(total_expires > expired_phase_a);
+
+    let _ = shutdown_tx.send(true);
+    let _ = session_thread.join().expect("join session");
+    let _ = mount.unmount(true);
+    let _ = fs::remove_dir_all(&workdir);
 }

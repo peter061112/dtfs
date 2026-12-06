@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use dtfs_core::model::{Kind, Tree};
+use dtfs_core::model::{Kind, Tree, INODE_PAGE_SHIFT};
 
 /// The user ruling allows minute-level error; one TTL for every platform.
 pub const USAGE_TTL: Duration = Duration::from_secs(60);
@@ -55,13 +55,22 @@ pub struct Snapshot {
 /// Hardlinks are counted once per name — the same documented approximation
 /// as the kernel server.
 pub fn subtree_usage(tree: &Tree, root: u64) -> Option<(u64, u64)> {
-    if !tree.inodes.contains_key(&root) {
+    let has_cold = tree.inodes.has_cold_pages();
+    if (has_cold && tree.inodes.cold_page_digest(root >> INODE_PAGE_SHIFT).is_some())
+        || !tree.inodes.contains_key(&root)
+    {
         return None;
     }
     let mut stack = vec![root];
     let mut bytes = 0u64;
     let mut files = 0u64;
     while let Some(ino) = stack.pop() {
+        if has_cold && tree.inodes.cold_page_digest(ino >> INODE_PAGE_SHIFT).is_some() {
+            // Pure-memory usage walk hit an evicted cold page: fail safe so
+            // `usage::query` surfaces `state = "degraded"` instead of returning
+            // a silently truncated `"normal"` count.
+            return None;
+        }
         let Some(node) = tree.inodes.get(&ino) else {
             continue;
         };

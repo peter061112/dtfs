@@ -26,11 +26,20 @@ use std::{
 };
 
 const MAX_CACHED_INODE_PLANS: usize = 65_536;
+/// Hard ceiling on total cached per-chunk extent entries across ALL inodes in `ReadPlanCache`
+/// so large multi-GiB files cannot accumulate hundreds of MiB of extent metadata under the
+/// 65,536-inode cap.
+const MAX_CACHED_PLAN_CHUNKS: usize = 131_072;
 const INO_EPOCH_SLOTS: usize = 4096;
-const META_TRANSPORT_RETRIES: usize = 2;
+/// Up to 6 retries (7 attempts): 50ms, 100ms, 250ms, 500ms, 1000ms, 2000ms + jitter (~5s budget).
+const META_MAX_RETRIES: usize = 6;
+const META_RETRY_BASE_MS: [u64; META_MAX_RETRIES] = [50, 100, 250, 500, 1_000, 2_000];
 /// Strictly below `dtfs-server`'s 15s HTTP/1.1 idle-connection close so `reqwest`
 /// retires idle sockets proactively before the peer sends FIN/RST.
-pub(crate) const META_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
+pub(crate) const META_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+const META_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const META_POOL_MAX_IDLE_PER_HOST: usize = 64;
+static META_RETRY_JITTER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 struct CachedChunkPlan {
@@ -53,6 +62,7 @@ struct ReadPlanCache {
     ttl: Duration,
     entries: HashMap<u64, CachedInodePlan>,
     order: BTreeMap<u64, u64>, // seq -> ino
+    total_chunks: usize,
     next_seq: u64,
     clear_epoch: u64,
     ino_epochs: [u64; INO_EPOCH_SLOTS],
@@ -64,6 +74,7 @@ impl ReadPlanCache {
             ttl,
             entries: HashMap::new(),
             order: BTreeMap::new(),
+            total_chunks: 0,
             next_seq: 1,
             clear_epoch: 0,
             ino_epochs: [0; INO_EPOCH_SLOTS],
@@ -78,6 +89,17 @@ impl ReadPlanCache {
     fn remove_entry(&mut self, ino: u64) {
         if let Some(old) = self.entries.remove(&ino) {
             self.order.remove(&old.seq);
+            self.total_chunks = self.total_chunks.saturating_sub(old.chunks.len());
+        }
+    }
+
+    #[inline]
+    fn shrink_if_sparse(&mut self) {
+        if self.entries.capacity() > 4096
+            && self.entries.len().saturating_mul(4) < self.entries.capacity()
+        {
+            let target = self.entries.len().max(1024);
+            self.entries.shrink_to(target);
         }
     }
 
@@ -85,12 +107,39 @@ impl ReadPlanCache {
         if ino == 0 {
             self.clear_epoch = self.clear_epoch.wrapping_add(1);
             self.entries.clear();
+            self.entries.shrink_to(0);
             self.order.clear();
+            self.total_chunks = 0;
             return 0;
         }
         let slot = Self::epoch_slot(ino);
         self.ino_epochs[slot] = self.ino_epochs[slot].wrapping_add(1);
         self.remove_entry(ino);
+        self.entries.len()
+    }
+
+    fn prune_expired(&mut self, now: Instant) -> usize {
+        if self.entries.is_empty() {
+            self.shrink_if_sparse();
+            return 0;
+        }
+        if self.ttl.is_zero() {
+            self.entries.clear();
+            self.entries.shrink_to(0);
+            self.order.clear();
+            self.total_chunks = 0;
+            return 0;
+        }
+        let expired: Vec<u64> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| now.saturating_duration_since(e.fetched_at) > self.ttl)
+            .map(|(&ino, _)| ino)
+            .collect();
+        for ino in expired {
+            self.remove_entry(ino);
+        }
+        self.shrink_if_sparse();
         self.entries.len()
     }
 
@@ -184,7 +233,22 @@ impl ReadPlanCache {
         if self.ttl.is_zero() || plan.errno != 0 {
             return;
         }
-        self.ensure_capacity(plan.ino);
+        let range_chunks = if req.size > 0 && req.offset < plan.file_size {
+            let end = req
+                .offset
+                .saturating_add(req.size as u64)
+                .min(plan.file_size);
+            let start_chunk = req.offset / (CHUNK as u64);
+            let end_chunk = (end - 1) / (CHUNK as u64);
+            (end_chunk - start_chunk + 1) as usize
+        } else {
+            0
+        };
+        let incoming_chunks = plan.extents.len().max(range_chunks);
+        if incoming_chunks > MAX_CACHED_PLAN_CHUNKS {
+            return;
+        }
+        self.ensure_capacity(plan.ino, incoming_chunks, now);
         let entry = self.entries.entry(plan.ino).or_insert_with(|| {
             let seq = self.next_seq;
             self.next_seq = self.next_seq.wrapping_add(1);
@@ -197,7 +261,11 @@ impl ReadPlanCache {
                 chunks: HashMap::new(),
             }
         });
-        if entry.generation != plan.generation || entry.file_size != plan.file_size {
+        let before_chunks = entry.chunks.len();
+        if entry.generation != plan.generation
+            || entry.file_size != plan.file_size
+            || entry.chunks.len().saturating_add(incoming_chunks) > MAX_CACHED_PLAN_CHUNKS
+        {
             entry.chunks.clear();
             entry.generation = plan.generation;
             entry.file_size = plan.file_size;
@@ -239,6 +307,11 @@ impl ReadPlanCache {
                 });
             }
         }
+        let after_chunks = entry.chunks.len();
+        self.total_chunks = self
+            .total_chunks
+            .saturating_sub(before_chunks)
+            .saturating_add(after_chunks);
         self.touch(plan.ino);
     }
 
@@ -253,10 +326,11 @@ impl ReadPlanCache {
     ) {
         let slot = Self::epoch_slot(ino);
         self.ino_epochs[slot] = self.ino_epochs[slot].wrapping_add(1);
-        if self.ttl.is_zero() || chunks.is_empty() {
+        if self.ttl.is_zero() || chunks.is_empty() || chunks.len() > MAX_CACHED_PLAN_CHUNKS {
             return;
         }
-        self.ensure_capacity(ino);
+        let incoming_chunks = chunks.len();
+        self.ensure_capacity(ino, incoming_chunks, now);
         let entry = self.entries.entry(ino).or_insert_with(|| {
             let seq = self.next_seq;
             self.next_seq = self.next_seq.wrapping_add(1);
@@ -269,10 +343,13 @@ impl ReadPlanCache {
                 chunks: HashMap::new(),
             }
         });
+        let before_chunks = entry.chunks.len();
         let contiguous_gen =
             entry.generation.saturating_add(batch_gen_delta) == final_generation
                 || entry.generation == final_generation;
-        if !contiguous_gen {
+        if !contiguous_gen
+            || entry.chunks.len().saturating_add(incoming_chunks) > MAX_CACHED_PLAN_CHUNKS
+        {
             entry.chunks.clear();
         }
         entry.fetched_at = now;
@@ -289,18 +366,56 @@ impl ReadPlanCache {
                 },
             );
         }
+        let after_chunks = entry.chunks.len();
+        self.total_chunks = self
+            .total_chunks
+            .saturating_sub(before_chunks)
+            .saturating_add(after_chunks);
         self.touch(ino);
     }
 
-    fn ensure_capacity(&mut self, incoming_ino: u64) {
-        if self.entries.contains_key(&incoming_ino) {
-            return;
+    fn ensure_capacity(&mut self, incoming_ino: u64, incoming_chunks: usize, now: Instant) {
+        // Opportunistically expire a bounded slice of oldest TTL-expired entries first.
+        let mut swept = 0usize;
+        while swept < 64 {
+            let Some((&oldest_seq, &oldest_ino)) = self.order.first_key_value() else {
+                break;
+            };
+            let is_expired = self
+                .entries
+                .get(&oldest_ino)
+                .is_none_or(|e| now.saturating_duration_since(e.fetched_at) > self.ttl);
+            if !is_expired {
+                break;
+            }
+            self.order.remove(&oldest_seq);
+            if let Some(old) = self.entries.remove(&oldest_ino) {
+                self.total_chunks = self.total_chunks.saturating_sub(old.chunks.len());
+            }
+            swept += 1;
         }
-        while self.entries.len() >= MAX_CACHED_INODE_PLANS {
+        let is_new_ino = !self.entries.contains_key(&incoming_ino);
+        let mut evicted_any = swept > 0;
+        while (is_new_ino && self.entries.len() >= MAX_CACHED_INODE_PLANS)
+            || (!self.entries.is_empty()
+                && self.total_chunks.saturating_add(incoming_chunks) > MAX_CACHED_PLAN_CHUNKS)
+        {
             let Some((_, victim)) = self.order.pop_first() else {
                 break;
             };
-            self.entries.remove(&victim);
+            if victim == incoming_ino {
+                if let Some(old) = self.entries.remove(&victim) {
+                    self.total_chunks = self.total_chunks.saturating_sub(old.chunks.len());
+                }
+                break;
+            }
+            if let Some(old) = self.entries.remove(&victim) {
+                self.total_chunks = self.total_chunks.saturating_sub(old.chunks.len());
+                evicted_any = true;
+            }
+        }
+        if evicted_any {
+            self.shrink_if_sparse();
         }
     }
 }
@@ -325,8 +440,9 @@ impl MetaClient {
     ) -> Result<Self> {
         let http = reqwest::Client::builder()
             .tcp_nodelay(true)
-            .pool_max_idle_per_host(32)
-            .pool_idle_timeout(META_POOL_IDLE_TIMEOUT)
+            .tcp_keepalive(Some(META_TCP_KEEPALIVE))
+            .pool_max_idle_per_host(META_POOL_MAX_IDLE_PER_HOST)
+            .pool_idle_timeout(Some(META_POOL_IDLE_TIMEOUT))
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())
@@ -371,7 +487,7 @@ impl MetaClient {
 
     pub async fn get_layout(&self) -> Result<DirectStorageLayout> {
         let url = format!("{}{}", self.base_url, DIRECT_LAYOUT_PATH);
-        let max_attempts = META_TRANSPORT_RETRIES + 1;
+        let max_attempts = META_MAX_RETRIES + 1;
         let mut attempt = 0usize;
         loop {
             attempt += 1;
@@ -384,13 +500,23 @@ impl MetaClient {
             match res {
                 Ok(resp) => {
                     let status = resp.status();
-                    if is_retryable_http_status(status.as_u16()) && attempt < max_attempts {
+                    if is_retryable_http_status(status.as_u16(), true) && attempt < max_attempts {
                         drain_small_meta_body(resp).await;
                         tokio::time::sleep(meta_retry_delay(attempt)).await;
                         continue;
                     }
                     match resp.bytes().await {
-                        Ok(bytes) => return decode_json_response(status, &bytes),
+                        Ok(bytes) => match decode_json_response(status, &bytes) {
+                            Ok(val) => return Ok(val),
+                            Err(e)
+                                if attempt < max_attempts
+                                    && matches!(e.code, libc::EAGAIN | libc::EBUSY) =>
+                            {
+                                tokio::time::sleep(meta_retry_delay(attempt)).await;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        },
                         Err(e) if attempt < max_attempts => {
                             let _ = e;
                             tokio::time::sleep(meta_retry_delay(attempt)).await;
@@ -403,7 +529,7 @@ impl MetaClient {
                         }
                     }
                 }
-                Err(e) if attempt < max_attempts => {
+                Err(e) if attempt < max_attempts && is_retryable_idempotent_meta_err(&e) => {
                     tokio::time::sleep(meta_retry_delay(attempt)).await;
                     let _ = e;
                 }
@@ -670,6 +796,25 @@ impl MetaClient {
         self.cached_inodes_count.store(remaining, Ordering::Release);
     }
 
+    /// Periodic maintenance sweep: removes TTL-expired read-plan entries and shrinks sparse capacity.
+    pub fn prune_expired_read_plans(&self) {
+        let remaining = self
+            .read_plan_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prune_expired(Instant::now());
+        self.cached_inodes_count.store(remaining, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub fn read_plan_stats(&self) -> (usize, usize) {
+        let cache = self
+            .read_plan_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (cache.entries.len(), cache.total_chunks)
+    }
+
     /// Batch-invalidate cached read plans under a single mutex acquisition.
     pub fn invalidate_read_plan_batch(&self, inos: impl IntoIterator<Item = u64>) {
         let mut iter = inos.into_iter().peekable();
@@ -822,7 +967,7 @@ async fn post_json_http<Req: Serialize, Resp: DeserializeOwned>(
     body: &Req,
     retry_transport: bool,
 ) -> Result<Resp> {
-    let max_attempts = META_TRANSPORT_RETRIES + 1;
+    let max_attempts = META_MAX_RETRIES + 1;
     let mut attempt = 0usize;
     loop {
         attempt += 1;
@@ -838,13 +983,25 @@ async fn post_json_http<Req: Serialize, Resp: DeserializeOwned>(
         match res {
             Ok(resp) => {
                 let status = resp.status();
-                if is_retryable_http_status(status.as_u16()) && attempt < max_attempts {
+                if is_retryable_http_status(status.as_u16(), retry_transport)
+                    && attempt < max_attempts
+                {
                     drain_small_meta_body(resp).await;
                     tokio::time::sleep(meta_retry_delay(attempt)).await;
                     continue;
                 }
                 match resp.bytes().await {
-                    Ok(bytes) => return decode_json_response(status, &bytes),
+                    Ok(bytes) => match decode_json_response(status, &bytes) {
+                        Ok(val) => return Ok(val),
+                        Err(e)
+                            if attempt < max_attempts
+                                && matches!(e.code, libc::EAGAIN | libc::EBUSY) =>
+                        {
+                            tokio::time::sleep(meta_retry_delay(attempt)).await;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    },
                     Err(e) if retry_transport && attempt < max_attempts => {
                         let _ = e;
                         tokio::time::sleep(meta_retry_delay(attempt)).await;
@@ -859,7 +1016,8 @@ async fn post_json_http<Req: Serialize, Resp: DeserializeOwned>(
             }
             Err(e)
                 if attempt < max_attempts
-                    && (retry_transport || is_stale_keepalive_or_connect_err(&e)) =>
+                    && ((retry_transport && is_retryable_idempotent_meta_err(&e))
+                        || is_stale_keepalive_or_connect_err(&e)) =>
             {
                 tokio::time::sleep(meta_retry_delay(attempt)).await;
                 let _ = e;
@@ -875,14 +1033,29 @@ async fn post_json_http<Req: Serialize, Resp: DeserializeOwned>(
 }
 
 #[inline]
-fn is_retryable_http_status(status: u16) -> bool {
-    status == 429 || status == 503
+fn is_retryable_http_status(status: u16, idempotent: bool) -> bool {
+    if idempotent {
+        matches!(status, 429 | 502 | 503 | 504)
+    } else {
+        matches!(status, 429 | 503)
+    }
 }
 
 #[inline]
 fn meta_retry_delay(attempt: usize) -> Duration {
-    let shift = attempt.saturating_sub(1).min(3) as u32;
-    Duration::from_millis(50u64.saturating_mul(1u64 << shift).min(500))
+    let idx = attempt.saturating_sub(1).min(META_RETRY_BASE_MS.len() - 1);
+    let base_ms = META_RETRY_BASE_MS[idx];
+    let seq = META_RETRY_JITTER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u64, |d| d.subsec_nanos() as u64);
+    let mut x = seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ now_ns;
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    let max_jitter = (base_ms / 4).max(1);
+    let jitter_ms = x % (max_jitter + 1);
+    Duration::from_millis(base_ms.saturating_add(jitter_ms))
 }
 
 async fn drain_small_meta_body(resp: reqwest::Response) {
@@ -891,6 +1064,14 @@ async fn drain_small_meta_body(resp: reqwest::Response) {
         return;
     }
     let _ = tokio::time::timeout(Duration::from_secs(2), resp.bytes()).await;
+}
+
+fn is_retryable_idempotent_meta_err(err: &reqwest::Error) -> bool {
+    err.is_connect()
+        || err.is_timeout()
+        || err.is_request()
+        || err.is_body()
+        || is_stale_keepalive_or_connect_err(err)
 }
 
 fn is_stale_keepalive_or_connect_err(err: &reqwest::Error) -> bool {
@@ -904,8 +1085,21 @@ fn is_stale_keepalive_or_connect_err(err: &reqwest::Error) -> bool {
     while let Some(e) = src {
         if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
             if matches!(
+                io_err.raw_os_error(),
+                Some(
+                    libc::EADDRNOTAVAIL
+                        | libc::ECONNREFUSED
+                        | libc::EHOSTUNREACH
+                        | libc::ENETUNREACH
+                )
+            ) {
+                return true;
+            }
+            if matches!(
                 io_err.kind(),
-                std::io::ErrorKind::ConnectionReset
+                std::io::ErrorKind::AddrNotAvailable
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
                     | std::io::ErrorKind::BrokenPipe
                     | std::io::ErrorKind::UnexpectedEof
                     | std::io::ErrorKind::ConnectionAborted
@@ -915,7 +1109,10 @@ fn is_stale_keepalive_or_connect_err(err: &reqwest::Error) -> bool {
             }
         }
         let lower = e.to_string().to_ascii_lowercase();
-        if lower.contains("connection closed before message completed")
+        if lower.contains("cannot assign requested address")
+            || lower.contains("no route to host")
+            || lower.contains("connection refused")
+            || lower.contains("connection closed before message completed")
             || lower.contains("channel closed")
             || lower.contains("connection reset")
             || lower.contains("broken pipe")
@@ -989,4 +1186,275 @@ pub(crate) fn parse_error_response(status: u16, bytes: &[u8]) -> Error {
         code,
         format!("direct API HTTP {status}: {text}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn read_req_until_headers(sock: &mut tokio::net::TcpStream) -> Option<String> {
+        let mut buf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 2048];
+        let mut header_end = None;
+        while header_end.is_none() {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+            }
+        }
+        let he = header_end?;
+        let hdr_str = String::from_utf8_lossy(&buf[..he]).to_string();
+        let cl: usize = hdr_str
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < he + cl {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        Some(hdr_str)
+    }
+
+    #[tokio::test]
+    async fn meta_client_retries_502_503_504_eagain_and_pre_send_connect_errors() {
+        // Verify extended ~5s retry budget schedule.
+        assert_eq!(META_MAX_RETRIES, 6);
+        assert!(META_POOL_IDLE_TIMEOUT <= Duration::from_secs(10));
+        for attempt in 1..=META_MAX_RETRIES {
+            let base = META_RETRY_BASE_MS[attempt - 1];
+            let d = meta_retry_delay(attempt);
+            assert!(d >= Duration::from_millis(base));
+            assert!(d <= Duration::from_millis(base + (base / 4).max(1)));
+        }
+
+        // 1. Idempotent `check_digests`: transport drop -> 502 -> 504 -> 503 -> 200 OK (4 retries).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let check_attempts = Arc::new(AtomicU64::new(0));
+        let commit_attempts = Arc::new(AtomicU64::new(0));
+        let ca_srv = Arc::clone(&check_attempts);
+        let cma_srv = Arc::clone(&commit_attempts);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let ca = Arc::clone(&ca_srv);
+                let cma = Arc::clone(&cma_srv);
+                tokio::spawn(async move {
+                    let Some(hdrs) = read_req_until_headers(&mut sock).await else {
+                        return;
+                    };
+                    let path = hdrs
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    if path == DIRECT_CHECK_DIGESTS_PATH {
+                        let n = ca.fetch_add(1, Ordering::SeqCst) + 1;
+                        let resp = match n {
+                            1 => {
+                                // Abrupt TCP drop (transport error).
+                                drop(sock);
+                                return;
+                            }
+                            2 => "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad".to_owned(),
+                            3 => "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 3\r\nConnection: close\r\n\r\ntmo".to_owned(),
+                            4 => "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".to_owned(),
+                            _ => {
+                                let body = serde_json::to_string(&DirectCheckDigestsReply {
+                                    durable: vec!["d1".to_owned()],
+                                })
+                                .unwrap();
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if path == DIRECT_COMMIT_BATCH_PATH {
+                        let n = cma.fetch_add(1, Ordering::SeqCst) + 1;
+                        let resp = match n {
+                            1..=3 => {
+                                // 3 consecutive 503s exceed the legacy 2-retry / 150ms cap!
+                                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".to_owned()
+                            }
+                            4 => {
+                                let body = serde_json::json!({
+                                    "ok": false,
+                                    "error": {"code": libc::EAGAIN, "message": "try again"}
+                                })
+                                .to_string();
+                                format!(
+                                    "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                            _ => {
+                                let body = serde_json::to_string(&DirectCommitBatchReply {
+                                    packs_registered: 0,
+                                    durable_marked: 0,
+                                    committed: 0,
+                                    failed: 0,
+                                    results: Vec::new(),
+                                })
+                                .unwrap();
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let mc = MetaClient::new(
+            format!("http://{addr}"),
+            "tok".to_owned(),
+            1000,
+            Arc::new(Metrics::default()),
+        )
+        .unwrap();
+
+        let durable = mc
+            .check_digests(vec!["d1".to_owned()])
+            .await
+            .expect("check_digests must retry transport drop + 502 + 504 + 503");
+        assert_eq!(durable, vec!["d1".to_owned()]);
+        assert_eq!(check_attempts.load(Ordering::SeqCst), 5);
+
+        let empty_commit = DirectCommitBatchRequest {
+            mount_id: 1,
+            claim_epoch: 0,
+            lease_id: None,
+            packs: Vec::new(),
+            standalone_digests: Vec::new(),
+            writes: Vec::new(),
+        };
+        mc.commit_batch(&empty_commit)
+            .await
+            .expect("commit_batch must retry 3x 503 + EAGAIN within ~5s budget");
+        assert_eq!(commit_attempts.load(Ordering::SeqCst), 5);
+        srv.abort();
+
+        // 2. Pure pre-send connect error (`ECONNREFUSED`) on `commit_batch` retries and succeeds
+        //    once the target port starts listening!
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let delayed_addr = probe.local_addr().unwrap();
+        drop(probe);
+        let delayed_srv = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let l = TcpListener::bind(delayed_addr).await.unwrap();
+            let (mut sock, _) = l.accept().await.unwrap();
+            let _ = read_req_until_headers(&mut sock).await;
+            let body = serde_json::to_string(&DirectCommitBatchReply {
+                packs_registered: 0,
+                durable_marked: 0,
+                committed: 0,
+                failed: 0,
+                results: Vec::new(),
+            })
+            .unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let mc_conn = MetaClient::new(
+            format!("http://{delayed_addr}"),
+            "tok".to_owned(),
+            1000,
+            Arc::new(Metrics::default()),
+        )
+        .unwrap();
+        mc_conn
+            .commit_batch(&empty_commit)
+            .await
+            .expect("commit_batch must retry pure pre-send connect error and succeed");
+        delayed_srv.await.unwrap();
+    }
+
+    #[test]
+    fn read_plan_cache_caps_total_chunks_and_prunes_expired_entries() {
+        let mut cache = ReadPlanCache::new(Duration::from_secs(60));
+        let now = Instant::now();
+        // Insert 200 inodes x 1,000 chunks each (200,000 total > MAX_CACHED_PLAN_CHUNKS=131,072).
+        for ino in 1..=200u64 {
+            let chunks: Vec<(u64, usize, DirectObjectLoc)> = (0..1_000u64)
+                .map(|c| {
+                    (
+                        c,
+                        4096,
+                        DirectObjectLoc::Chunk {
+                            digest: format!("d-{ino}-{c}"),
+                        },
+                    )
+                })
+                .collect();
+            cache.record_committed(ino, 1_000 * 4096, 1, 1, chunks, now);
+            assert!(
+                cache.total_chunks <= MAX_CACHED_PLAN_CHUNKS,
+                "total_chunks {} exceeded MAX_CACHED_PLAN_CHUNKS={MAX_CACHED_PLAN_CHUNKS}",
+                cache.total_chunks
+            );
+            assert!(cache.entries.len() <= MAX_CACHED_INODE_PLANS);
+        }
+        let exact_sum: usize = cache.entries.values().map(|e| e.chunks.len()).sum();
+        assert_eq!(cache.total_chunks, exact_sum);
+        assert!(cache.entries.len() >= 100 && cache.entries.len() <= 131);
+
+        // TTL expiry pruning drops all stale entries and resets total_chunks to 0.
+        let future = now + Duration::from_secs(120);
+        let remaining = cache.prune_expired(future);
+        assert_eq!(remaining, 0);
+        assert_eq!(cache.entries.len(), 0);
+        assert_eq!(cache.total_chunks, 0);
+        assert!(cache.order.is_empty());
+
+        // MetaClient::prune_expired_read_plans also updates cached_inodes_count & shrinks.
+        let mc = MetaClient::new(
+            "http://127.0.0.1:1".to_owned(),
+            "tok".to_owned(),
+            10,
+            Arc::new(Metrics::default()),
+        )
+        .unwrap();
+        mc.record_committed_chunks(
+            777,
+            4096,
+            1,
+            1,
+            vec![(
+                0,
+                4096,
+                DirectObjectLoc::Chunk {
+                    digest: "abc".to_owned(),
+                },
+            )],
+        );
+        assert_eq!(mc.read_plan_stats(), (1, 1));
+        std::thread::sleep(Duration::from_millis(25));
+        mc.prune_expired_read_plans();
+        assert_eq!(mc.read_plan_stats(), (0, 0));
+    }
 }

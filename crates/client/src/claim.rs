@@ -119,6 +119,10 @@ impl ClaimState {
         self.0.epoch.load(Ordering::Acquire)
     }
 
+    pub fn set_epoch(&self, epoch: u64) {
+        self.0.epoch.store(epoch, Ordering::Release);
+    }
+
     pub fn ttl(&self) -> Duration {
         self.0.ttl
     }
@@ -251,19 +255,32 @@ impl ClaimLease {
             .max(Duration::from_millis(1))
     }
 
-    /// Renew and verify the epoch did not change. A changed epoch means the
-    /// authority fenced this client (a new writer owns the root).
+    /// Renew the claim lease.
+    ///
+    /// - Same epoch (`grant.epoch == self.epoch`): normal idempotent renewal.
+    /// - Strictly newer epoch (`grant.epoch > self.epoch`): the authority
+    ///   restarted and cleanly re-granted our exclusive claim (not an `EBUSY`
+    ///   conflict); advance `self.epoch` so the mount self-heals instead of
+    ///   bricking with `ESTALE`.
+    /// - Regressed epoch (`grant.epoch < self.epoch`): fail closed with
+    ///   `ESTALE` because a lower epoch cannot be a valid server-restart move.
     pub fn renew(&mut self) -> Result<()> {
         self.renew_at(Instant::now())
     }
 
     pub(crate) fn renew_at(&mut self, now: Instant) -> Result<()> {
         let grant = self.client.claim(self.ino, self.exclusive, self.mount)?;
-        if grant.epoch != self.epoch {
+        if grant.epoch < self.epoch {
             return Err(Error::new(
                 libc::ESTALE,
-                "claim epoch changed; this mount is fenced",
+                "claim epoch regressed; this mount is fenced",
             ));
+        }
+        if grant.epoch > self.epoch {
+            self.epoch = grant.epoch;
+        }
+        if grant.lease_seconds > 0 {
+            self.lease = Duration::from_secs(grant.lease_seconds as u64);
         }
         self.last_ok = now;
         Ok(())
@@ -329,7 +346,7 @@ pub struct ClaimGuard {
 impl ClaimGuard {
     pub fn start(lease: ClaimLease) -> Result<Self> {
         let state = ClaimState::new(lease.epoch(), lease.metadata_ttl());
-        let interval = CLAIM_RENEW_INTERVAL
+        let mut interval = CLAIM_RENEW_INTERVAL
             .min(lease.lease() / 4)
             .max(Duration::from_secs(1));
         let lease = Arc::new(Mutex::new(lease));
@@ -363,12 +380,25 @@ impl ClaimGuard {
                     let post_rpc = Instant::now();
                     let expired = lease.expired(post_rpc);
                     let remaining = lease.remaining(post_rpc);
+                    let renewed_epoch = lease.epoch();
+                    let renewed_interval = CLAIM_RENEW_INTERVAL
+                        .min(lease.lease() / 4)
+                        .max(Duration::from_secs(1));
                     let action = classify_renewal(&renewal, expired);
                     drop(lease);
                     match action {
                         RenewalAction::Healthy => {
+                            let prev_epoch = thread_state.epoch();
+                            if renewed_epoch != prev_epoch {
+                                thread_state.set_epoch(renewed_epoch);
+                                eprintln!(
+                                    "dtfs-client: claim epoch moved {prev_epoch} -> {renewed_epoch} \
+                                     (server restart / clean re-claim); keeping mount healthy"
+                                );
+                            }
                             logged_retry = false;
                             retry_backoff.reset();
+                            interval = renewed_interval;
                             next_sleep = interval;
                         }
                         RenewalAction::Retry(error) => {
@@ -769,6 +799,101 @@ mod tests {
             state.degraded(),
             "post-RPC expiry must immediately degrade the mount"
         );
+        drop(guard);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn claim_guard_advances_epoch_on_server_restart_and_degrades_only_on_ebusy_conflict() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        // Part 1: Server restarts and cleanly re-grants a strictly higher epoch (5 -> 12).
+        // ClaimGuard MUST advance `state.epoch()` to 12 and stay healthy (`!state.degraded()`).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_srv = seen.clone();
+        let server = std::thread::spawn(move || {
+            for step in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let mut b = [0u8; 1];
+                    if stream.read_exact(&mut b).is_err() {
+                        break;
+                    }
+                    head.push(b[0]);
+                }
+                let head_str = String::from_utf8_lossy(&head);
+                let len: usize = head_str
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length: ")
+                            .and_then(|v| v.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0u8; len];
+                let _ = stream.read_exact(&mut body);
+                seen_srv.fetch_add(1, Ordering::AcqRel);
+                let resp = match step {
+                    0 => r#"{"ok":true,"result":{"epoch":5,"lease_seconds":4,"granted_flags":1}}"#,
+                    // Server restarted cleanly: strictly higher epoch 12 granted to same mount.
+                    1 => r#"{"ok":true,"result":{"epoch":12,"lease_seconds":4,"granted_flags":1}}"#,
+                    // Subsequent renewal at epoch 12 fails with genuine EBUSY conflict.
+                    _ => r#"{"ok":false,"error":{"code":16,"message":"intersecting claim"}}"#,
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let client = Client::new(Config {
+            endpoints: vec![format!("http://{addr}")],
+            timeout: Duration::from_secs(2),
+            ..Config::default()
+        })
+        .unwrap();
+        let lease = ClaimLease::acquire(&client, 7, true, 0xABCD).unwrap();
+        assert_eq!(lease.epoch(), 5);
+        let guard = ClaimGuard::start(lease).unwrap();
+        let state = guard.state();
+
+        // Wait for step 1 (server-restart epoch move 5 -> 12) and assert mount stays healthy.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while state.epoch() != 12 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            state.epoch(),
+            12,
+            "ClaimGuard must advance epoch cleanly on server restart"
+        );
+        assert!(
+            !state.degraded(),
+            "clean server-restart epoch advance must NOT degrade the mount"
+        );
+
+        // Wait for step 2 (genuine EBUSY conflict) and assert mount degrades immediately.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !state.degraded() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            state.degraded(),
+            "genuine EBUSY conflict must immediately degrade the mount"
+        );
+        assert_eq!(state.epoch(), 12);
+        assert_eq!(seen.load(Ordering::Acquire), 3);
         drop(guard);
         server.join().unwrap();
     }

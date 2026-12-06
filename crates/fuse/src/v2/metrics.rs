@@ -46,6 +46,7 @@ pub struct FuseV2Metrics {
     pub notify_inval_total: AtomicU64,
     pub notify_inval_errors: AtomicU64,
     pub notify_inval_dropped: AtomicU64,
+    pub proactive_dentry_expires: AtomicU64,
 
     // Adaptive cross-client coherence (/api/v1/coherence/*)
     pub coherence_stream_connected: AtomicU64,
@@ -59,6 +60,20 @@ pub struct FuseV2Metrics {
     // Exclusive mount claim renewal / server-restart recovery
     pub claim_degraded: AtomicU64,
     pub claim_epoch_moves: AtomicU64,
+
+    // Close batcher / handle release retries & errors
+    pub close_retries_total: AtomicU64,
+    pub close_errors_total: AtomicU64,
+
+    // MetaCache & auxiliary tracking table sizes (refreshed by maintenance loop)
+    pub meta_cache_inodes: AtomicU64,
+    pub meta_cache_pinned_inodes: AtomicU64,
+    pub meta_cache_cold_inodes: AtomicU64,
+    pub meta_cache_barriers: AtomicU64,
+    pub meta_cache_complete_dirs: AtomicU64,
+    pub meta_cache_dir_entries: AtomicU64,
+    pub parent_map_entries: AtomicU64,
+    pub known_dirs_entries: AtomicU64,
 }
 
 impl Default for FuseV2Metrics {
@@ -100,6 +115,7 @@ impl FuseV2Metrics {
             notify_inval_total: AtomicU64::new(0),
             notify_inval_errors: AtomicU64::new(0),
             notify_inval_dropped: AtomicU64::new(0),
+            proactive_dentry_expires: AtomicU64::new(0),
             coherence_stream_connected: AtomicU64::new(0),
             coherence_lease_epoch: AtomicU64::new(0),
             coherence_mode_shared: AtomicU64::new(0),
@@ -109,6 +125,16 @@ impl FuseV2Metrics {
             coherence_resyncs_total: AtomicU64::new(0),
             claim_degraded: AtomicU64::new(0),
             claim_epoch_moves: AtomicU64::new(0),
+            close_retries_total: AtomicU64::new(0),
+            close_errors_total: AtomicU64::new(0),
+            meta_cache_inodes: AtomicU64::new(0),
+            meta_cache_pinned_inodes: AtomicU64::new(0),
+            meta_cache_cold_inodes: AtomicU64::new(0),
+            meta_cache_barriers: AtomicU64::new(0),
+            meta_cache_complete_dirs: AtomicU64::new(0),
+            meta_cache_dir_entries: AtomicU64::new(0),
+            parent_map_entries: AtomicU64::new(0),
+            known_dirs_entries: AtomicU64::new(0),
         }
     }
 
@@ -230,7 +256,7 @@ impl FuseV2Metrics {
             }
         }
 
-        let gauges: [(&str, &AtomicU64); 16] = [
+        let gauges: [(&str, &AtomicU64); 24] = [
             ("dtfs_fuse_kernel_minor", &self.fuse_kernel_minor),
             ("dtfs_fuse_negotiated_minor", &self.fuse_negotiated_minor),
             ("dtfs_fuse_cap_writeback", &self.fuse_cap_writeback),
@@ -250,13 +276,33 @@ impl FuseV2Metrics {
             ("dtfs_fuse_coherence_lease_epoch", &self.coherence_lease_epoch),
             ("dtfs_fuse_coherence_mode_shared", &self.coherence_mode_shared),
             ("dtfs_fuse_claim_degraded", &self.claim_degraded),
+            ("dtfs_fuse_meta_cache_inodes", &self.meta_cache_inodes),
+            (
+                "dtfs_fuse_meta_cache_pinned_inodes",
+                &self.meta_cache_pinned_inodes,
+            ),
+            (
+                "dtfs_fuse_meta_cache_cold_inodes",
+                &self.meta_cache_cold_inodes,
+            ),
+            ("dtfs_fuse_meta_cache_barriers", &self.meta_cache_barriers),
+            (
+                "dtfs_fuse_meta_cache_complete_dirs",
+                &self.meta_cache_complete_dirs,
+            ),
+            (
+                "dtfs_fuse_meta_cache_dir_entries",
+                &self.meta_cache_dir_entries,
+            ),
+            ("dtfs_fuse_parent_map_entries", &self.parent_map_entries),
+            ("dtfs_fuse_known_dirs_entries", &self.known_dirs_entries),
         ];
         for (name, atom) in gauges {
             let _ = writeln!(out, "# TYPE {} gauge", name);
             let _ = writeln!(out, "{} {}", name, atom.load(Ordering::Relaxed));
         }
 
-        let counters: [(&str, &AtomicU64); 20] = [
+        let counters: [(&str, &AtomicU64); 23] = [
             ("dtfs_fuse_passthrough_opens_total", &self.passthrough_opens),
             ("dtfs_fuse_passthrough_closes_total", &self.passthrough_closes),
             (
@@ -279,6 +325,10 @@ impl FuseV2Metrics {
             ("dtfs_fuse_notify_inval_errors_total", &self.notify_inval_errors),
             ("dtfs_fuse_notify_inval_dropped_total", &self.notify_inval_dropped),
             (
+                "dtfs_fuse_proactive_dentry_expires_total",
+                &self.proactive_dentry_expires,
+            ),
+            (
                 "dtfs_fuse_coherence_events_total",
                 &self.coherence_events_total,
             ),
@@ -295,6 +345,8 @@ impl FuseV2Metrics {
                 &self.coherence_resyncs_total,
             ),
             ("dtfs_fuse_claim_epoch_moves_total", &self.claim_epoch_moves),
+            ("dtfs_fuse_close_retries_total", &self.close_retries_total),
+            ("dtfs_fuse_close_errors_total", &self.close_errors_total),
         ];
         for (name, atom) in counters {
             let _ = writeln!(out, "# TYPE {} counter", name);

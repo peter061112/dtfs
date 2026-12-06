@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "dtfs-bpf-agent"
-version = "0.2.1"
+version = "0.2.1-rc1"
 dependencies = [
  "aya",
  "tiny_http",

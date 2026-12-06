@@ -798,6 +798,11 @@ pub(crate) fn root_generation(
             crate::checkpoint_codec::decode_v2(&bytes, read_limit)?;
         return Ok(manifest.generation);
     }
+    if crate::checkpoint_codec::is_v3(&bytes) {
+        let manifest: crate::checkpoint_segments::CheckpointManifestV3 =
+            crate::checkpoint_codec::decode_v3(&bytes, read_limit.max(16 << 20))?;
+        return Ok(manifest.generation);
+    }
     let head: RootHead = crate::checkpoint_codec::decode(&bytes, read_limit)?;
     Ok(head.tree.generation)
 }

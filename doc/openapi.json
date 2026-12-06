@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "DTFS HTTP API",
-    "version": "0.1.4"
+    "version": "0.2.1-rc1"
   },
   "paths": {
     "/api/v1/session": {

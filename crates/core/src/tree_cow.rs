@@ -50,6 +50,7 @@ fn node_digest(bytes: &[u8]) -> String {
 
 /// Minimal persistence abstraction; the production store writes to BOS and an
 /// LRU memory cache, the test store counts operations to prove O(depth) costs.
+#[allow(private_interfaces)]
 pub trait NodeStore {
     fn put(&mut self, node: &Node) -> Result<String>;
     fn get(&self, digest: &str) -> Result<Node>;
@@ -64,6 +65,7 @@ pub struct MemoryStore {
     writes: u64,
 }
 
+#[allow(private_interfaces)]
 impl NodeStore for MemoryStore {
     fn put(&mut self, node: &Node) -> Result<String> {
         let bytes = node.encode()?;

@@ -34,7 +34,8 @@ use dtfs_core::{
         DIRECT_S3_STAGE_ABORT_PATH, DIRECT_S3_STAGE_APPEND_PATH, DIRECT_S3_STAGE_BEGIN_PATH,
         DIRECT_S3_STAGE_PUBLISH_PATH, DIRECT_S3_STAT_PATH, DIRECT_UPLOAD_LEASE_PATH,
     },
-    model::Kind,
+    fs::HotOrColdInode,
+    model::{Inode, Kind},
     now_ns, Error, Result,
 };
 use http::{header, Method, StatusCode};
@@ -60,9 +61,9 @@ use tokio_stream::wrappers::ReceiverStream;
 /// Maximum JSON request body for `/api/v1/coherence/*` control endpoints (256 KiB).
 pub const COHERENCE_CONTROL_MAX_BODY: usize = 256 * 1024;
 /// Event ring buffer capacity for `GET /api/v1/coherence/events` & initial catch-up.
-pub const COHERENCE_RING_CAP: usize = 65_536;
+pub const COHERENCE_RING_CAP: usize = 262_144;
 /// Live broadcast channel capacity for `GET /api/v1/coherence/stream`.
-pub const COHERENCE_BROADCAST_CAP: usize = 65_536;
+pub const COHERENCE_BROADCAST_CAP: usize = 262_144;
 /// Default recall timeout (`1500 ms`; hard upper cap `10000 ms`).
 pub const DEFAULT_RECALL_TIMEOUT_MS: u64 = 1_500;
 pub const MAX_RECALL_TIMEOUT_MS: u64 = 10_000;
@@ -74,16 +75,40 @@ pub const DEFAULT_REPROMOTE_COOLDOWN_MS: u64 = 5_000;
 const ANONYMOUS_POLL_ACTIVE_WINDOW_NS: u64 = 10_000_000_000;
 const LEASE_TTL_MIN_SECS: u64 = 15;
 const LEASE_TTL_MAX_SECS: u64 = 300;
-const MAX_SESSIONS: usize = 4_096;
-const MAX_FENCED_EPOCHS: usize = 4_096;
+const MAX_SESSIONS: usize = 16_384;
+const MAX_FENCED_EPOCHS: usize = 16_384;
 const MAX_POLL_BATCH: usize = 1_024;
 const MAX_TOCTOU_RETRIES: usize = 16;
+const MAX_PENDING_EXPIRED_MOUNTS: usize = MAX_SESSIONS * 2;
+const MAX_ANCESTRY_DEPTH: usize = 4_096;
 /// Bounded per-session relevant-sequence history used to prove whether any
 /// session-relevant event was actually lost across a ring or broadcast lag.
 const SESSION_RELEVANT_CAP: usize = 4_096;
 const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const STREAM_CHANNEL_CAP: usize = 32;
+
+/// Local cache of cold inodes resolved off-lock via `PageStore` point-reads
+/// during a single Phase 2 ancestry walk: `ino -> (page_id, digest, Option<Arc<Inode>>)`.
+///
+/// Keying and verifying `(page_id, digest)` guarantees freshness if a cold page
+/// is concurrently promoted, mutated, checkpointed, and re-evicted with a new
+/// digest between retries.
+type ColdInodeCache = HashMap<u64, (u64, String, Option<Arc<Inode>>)>;
+
+/// Cold inode miss requiring a zero-lock off-lock point-read `(page_id, digest, ino)`.
+type ColdInodeMiss = (u64, String, u64);
+
+enum ResolvedAncestryInode {
+    Present(Arc<Inode>),
+    Missing,
+    ColdMiss,
+}
+
+enum ColdAncestryOutcome<T> {
+    Ready(T),
+    ColdMisses(Vec<ColdInodeMiss>),
+}
 
 /// Bounded waiter permit pool for legacy synchronous HTTP/native recall waits,
 /// ensuring at least half of the sync worker pool stays free for `ack` and
@@ -246,6 +271,12 @@ struct CoherenceSession {
     /// Other live `mount_id`s whose `root_ino` intersects this session's
     /// `root_ino` (computed in `register_or_renew_lease` Phase 2 under `fs.read()`).
     overlapping_mounts: HashSet<u64>,
+    /// `inner.sessions_version` when this session's `overlapping_mounts` was
+    /// last computed; paired with `overlap_dirty` to allow O(1) routine heartbeats.
+    last_overlap_version: u64,
+    /// Set to `true` when another session's insert/root-change/release/expiry
+    /// mutated this session's `overlapping_mounts` (or on fail-closed churn).
+    overlap_dirty: bool,
     /// Set to `true` if this mount ever accessed an inode intersecting another
     /// registered session, disabling disjoint-origin mutation elision for it.
     touched_foreign_subtree: bool,
@@ -289,6 +320,15 @@ impl CoherenceSession {
 
 struct CoherenceInner {
     sessions: HashMap<u64, CoherenceSession>,
+    /// Secondary index mapping `root_ino -> set of mount_ids` rooted at that inode.
+    sessions_by_root: HashMap<u64, HashSet<u64>>,
+    /// Subset of `mount_id`s rooted at filesystem root (`root_ino == 1`).
+    root_mount_ids: HashSet<u64>,
+    /// Expired `mount_id`s queued by lazy or periodic expiration until drained
+    /// by `CoherenceHub::expire_sessions()` so `reap_grpc_handles` never misses
+    /// a lazily-expired session.
+    pending_expired_mounts: Vec<u64>,
+    pending_expired_set: HashSet<u64>,
     /// Monotonically incremented on every session insert, removal, `root_ino`
     /// change, overlap change, mode transition, or recall initiation to prevent
     /// TOCTOU races across the Phase 1 -> `fs.read()` -> Phase 3 lock-order split.
@@ -301,12 +341,78 @@ struct CoherenceInner {
     stream_subscriber_mounts: HashMap<u64, usize>,
 }
 
-#[derive(Clone, Copy)]
-struct SessionSnap {
-    mount_id: u64,
-    root_ino: u64,
-    mode: CoherenceMode,
-    wants_single_writer: bool,
+impl CoherenceInner {
+    fn index_insert(&mut self, mount_id: u64, root_ino: u64) {
+        self.sessions_by_root
+            .entry(root_ino)
+            .or_default()
+            .insert(mount_id);
+        if root_ino == 1 {
+            self.root_mount_ids.insert(mount_id);
+        }
+    }
+
+    fn index_remove(&mut self, mount_id: u64, root_ino: u64) {
+        if let Some(set) = self.sessions_by_root.get_mut(&root_ino) {
+            set.remove(&mount_id);
+            if set.is_empty() {
+                self.sessions_by_root.remove(&root_ino);
+            }
+        }
+        if root_ino == 1 {
+            self.root_mount_ids.remove(&mount_id);
+        }
+    }
+
+    fn index_move(&mut self, mount_id: u64, old_root: u64, new_root: u64) {
+        if old_root != new_root {
+            self.index_remove(mount_id, old_root);
+            self.index_insert(mount_id, new_root);
+        }
+    }
+
+    fn queue_expired_mount(&mut self, mount_id: u64) {
+        if mount_id == 0 {
+            return;
+        }
+        if self.pending_expired_set.insert(mount_id) {
+            if self.pending_expired_mounts.len() >= MAX_PENDING_EXPIRED_MOUNTS {
+                if let Some(evicted) = self.pending_expired_mounts.first().copied() {
+                    self.pending_expired_mounts.remove(0);
+                    self.pending_expired_set.remove(&evicted);
+                }
+            }
+            self.pending_expired_mounts.push(mount_id);
+        }
+    }
+
+    fn clear_pending_expired_mount(&mut self, mount_id: u64) {
+        if self.pending_expired_set.remove(&mount_id) {
+            self.pending_expired_mounts.retain(|&m| m != mount_id);
+        }
+    }
+
+    fn drain_pending_expired_mounts(&mut self) -> Vec<u64> {
+        self.pending_expired_set.clear();
+        std::mem::take(&mut self.pending_expired_mounts)
+    }
+
+    /// Snapshot compact root-inode index excluding `exclude_mount_id` (if != 0).
+    fn snapshot_roots_excluding(&self, exclude_mount_id: u64) -> HashMap<u64, Vec<u64>> {
+        let mut by_root = HashMap::with_capacity(self.sessions_by_root.len());
+        for (&root_ino, mids) in &self.sessions_by_root {
+            let mut list = Vec::with_capacity(mids.len());
+            for &mid in mids {
+                if exclude_mount_id == 0 || mid != exclude_mount_id {
+                    list.push(mid);
+                }
+            }
+            if !list.is_empty() {
+                by_root.insert(root_ino, list);
+            }
+        }
+        by_root
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -326,16 +432,22 @@ struct SessionMeta {
 
 struct SessionTableSnapshot {
     version: u64,
-    /// Active `SingleWriter` sessions plus non-root `SharedCoherent` idle
-    /// re-promotion candidates checked during Phase 2 ancestry tests.
-    candidates: Vec<CandidateSession>,
+    /// Root-inode indexed lookup of active `SingleWriter` sessions plus
+    /// non-root `SharedCoherent` idle re-promotion candidates, enabling
+    /// O(depth) ancestry matching during Phase 2.
+    candidates_by_root: HashMap<u64, Vec<CandidateSession>>,
+    /// Candidates rooted at filesystem root (`root_ino == 1`) for O(1) check.
+    root_candidates: Vec<CandidateSession>,
+    /// O(1) candidate count & sole-mount shortcuts (avoiding O(M) Phase 1 scan).
+    candidate_count: usize,
+    sw_candidate_count: usize,
+    sole_candidate_mount_id: u64,
+    sole_sw_candidate_mount_id: u64,
     /// All live sessions sorted by `mount_id` for O(log N) lock-free lookups.
     sessions: Vec<SessionMeta>,
     /// Sorted `mount_id`s of registered sessions disjoint from every other
     /// registered session (`overlapping_mounts.is_empty() && !touched_foreign_subtree`).
     disjoint_elidable_mounts: Vec<u64>,
-    /// Earliest session lease expiry across all live sessions (`None` if empty).
-    earliest_expiry: Option<Instant>,
     /// Precomputed: `true` iff every pair of live sessions has disjoint subtrees.
     all_sessions_disjoint: bool,
 }
@@ -344,12 +456,27 @@ impl SessionTableSnapshot {
     fn empty() -> Self {
         Self {
             version: 0,
-            candidates: Vec::new(),
+            candidates_by_root: HashMap::new(),
+            root_candidates: Vec::new(),
+            candidate_count: 0,
+            sw_candidate_count: 0,
+            sole_candidate_mount_id: 0,
+            sole_sw_candidate_mount_id: 0,
             sessions: Vec::new(),
             disjoint_elidable_mounts: Vec::new(),
-            earliest_expiry: None,
             all_sessions_disjoint: true,
         }
+    }
+
+    #[inline]
+    fn has_other_candidates(&self, caller_mount_id: u64) -> (bool, bool) {
+        let has_other = self.candidate_count > 1
+            || (self.candidate_count == 1
+                && (caller_mount_id == 0 || self.sole_candidate_mount_id != caller_mount_id));
+        let has_sw = self.sw_candidate_count > 1
+            || (self.sw_candidate_count == 1
+                && (caller_mount_id == 0 || self.sole_sw_candidate_mount_id != caller_mount_id));
+        (has_other, has_sw)
     }
 
     #[inline]
@@ -366,6 +493,17 @@ pub(crate) struct PendingRecallWait {
     target_epoch: u64,
     deadline: Instant,
     signal: Arc<RecallSignal>,
+}
+
+#[cfg(test)]
+impl PendingRecallWait {
+    pub(crate) fn mount_id(&self) -> u64 {
+        self.mount_id
+    }
+
+    pub(crate) fn target_epoch(&self) -> u64 {
+        self.target_epoch
+    }
 }
 
 /// RAII guard tracking an active NDJSON coherence stream subscriber.
@@ -414,8 +552,18 @@ pub struct CoherenceHub {
     /// Fast-path atomic count of non-root `SharedCoherent` sessions that want
     /// `SingleWriter` and have no active recall (eligible for idle re-promotion).
     shared_repromote_candidates: AtomicU64,
+    /// Fast-path atomic count of `SharedCoherent` sessions that want
+    /// `SingleWriter`, have no active recall, and have `overlapping_mounts.is_empty()`.
+    /// Enables the 1s `try_repromote_idle` timer to return in ~2ns when 0.
+    repromotable_shared_sessions: AtomicU64,
     /// Fast-path atomic count of all live coherence sessions (`sessions.len()`).
     active_sessions: AtomicU64,
+    /// Monotonic origin timestamp for compact atomic `earliest_expiry_ms`.
+    created_at: Instant,
+    /// Earliest session lease expiry in ms since `created_at` (`u64::MAX` if no sessions).
+    /// Stored atomically outside `SessionTableSnapshot` so refreshing expiry after
+    /// O(1) heartbeats never rebuilds the snapshot.
+    earliest_expiry_ms: AtomicU64,
     /// Mount ID of the sole live session when `sessions.len() == 1`, else `0`.
     sole_session_mount_id: AtomicU64,
     /// Earliest wall-clock timestamp (ns) when a sole `SharedCoherent` session
@@ -438,6 +586,10 @@ pub struct CoherenceHub {
     session_snapshot: std::sync::RwLock<Arc<SessionTableSnapshot>>,
     #[cfg(test)]
     phase3_locks_total: AtomicU64,
+    #[cfg(test)]
+    heartbeat_fast_paths_total: AtomicU64,
+    #[cfg(test)]
+    snapshot_rebuilds_total: AtomicU64,
     /// Last timestamp (ns) when a stateless (`mount_id == 0`) observer polled
     /// `/api/v1/coherence/events`. Kept at `0` when no anonymous poller is active.
     last_anonymous_poll_ns: AtomicU64,
@@ -463,6 +615,9 @@ pub struct CoherenceHub {
     tx: broadcast::Sender<CoherenceEvent>,
     /// Actual bound `ip:port` of `coherence_listen`, if started.
     listen_addr: std::sync::OnceLock<String>,
+    /// Optional off-lock cold-page loader installed by `State` so ancestry walks
+    /// fault cold parent pages without holding `fs` or `coherence.inner`.
+    page_store: std::sync::OnceLock<Arc<crate::page_store::PageStore>>,
     /// Protected state — NEVER hold across `fs.read()` or `fs.lock()`!
     inner: Mutex<CoherenceInner>,
 }
@@ -499,7 +654,10 @@ impl CoherenceHub {
             active_single_writers: AtomicU64::new(0),
             active_root_sessions: AtomicU64::new(0),
             shared_repromote_candidates: AtomicU64::new(0),
+            repromotable_shared_sessions: AtomicU64::new(0),
             active_sessions: AtomicU64::new(0),
+            created_at: Instant::now(),
+            earliest_expiry_ms: AtomicU64::new(u64::MAX),
             sole_session_mount_id: AtomicU64::new(0),
             sole_repromote_eligible_at_ns: AtomicU64::new(u64::MAX),
             anonymous_stream_subscribers: AtomicU64::new(0),
@@ -509,6 +667,10 @@ impl CoherenceHub {
             session_snapshot: std::sync::RwLock::new(Arc::new(SessionTableSnapshot::empty())),
             #[cfg(test)]
             phase3_locks_total: AtomicU64::new(0),
+            #[cfg(test)]
+            heartbeat_fast_paths_total: AtomicU64::new(0),
+            #[cfg(test)]
+            snapshot_rebuilds_total: AtomicU64::new(0),
             last_anonymous_poll_ns: AtomicU64::new(0),
             last_other_activity_ns: AtomicU64::new(0),
             current_seq: AtomicU64::new(0),
@@ -523,8 +685,13 @@ impl CoherenceHub {
             repromote_cooldown,
             tx,
             listen_addr: std::sync::OnceLock::new(),
+            page_store: std::sync::OnceLock::new(),
             inner: Mutex::new(CoherenceInner {
                 sessions: HashMap::new(),
+                sessions_by_root: HashMap::new(),
+                root_mount_ids: HashSet::new(),
+                pending_expired_mounts: Vec::new(),
+                pending_expired_set: HashSet::new(),
                 sessions_version: 0,
                 ring: VecDeque::with_capacity(256),
                 seq: 0,
@@ -547,8 +714,97 @@ impl CoherenceHub {
         self.active_single_writers.load(Ordering::Acquire)
     }
 
+    #[allow(dead_code)]
     pub fn active_root_sessions(&self) -> u64 {
         self.active_root_sessions.load(Ordering::Acquire)
+    }
+
+    pub fn set_page_store(&self, page_store: Arc<crate::page_store::PageStore>) {
+        let _ = self.page_store.set(page_store);
+    }
+
+    fn dedup_cold_misses(misses: &mut Vec<ColdInodeMiss>) {
+        misses.sort_unstable_by_key(|(pid, _, ino)| (*pid, *ino));
+        misses.dedup_by_key(|(pid, _, ino)| (*pid, *ino));
+    }
+
+    fn cold_misses_to_page_fault(misses: &[ColdInodeMiss]) -> Error {
+        let mut pages: Vec<(u64, String)> = misses
+            .iter()
+            .map(|(pid, dig, _)| (*pid, dig.clone()))
+            .collect();
+        pages.sort_by_key(|(pid, _)| *pid);
+        pages.dedup_by_key(|(pid, _)| *pid);
+        Error::page_fault_batch(pages)
+    }
+
+    /// Resolve `ino` for read-only ancestry/path traversal WITHOUT promoting
+    /// any evicted 4,096-inode cold page into `Fs::tree.inodes`.
+    ///
+    /// - Hot inode -> `Present(node)`
+    /// - Missing inode -> `Missing`
+    /// - Cold inode:
+    ///   1. Reuses `cold_cache` when `(page_id, digest)` matches.
+    ///   2. Otherwise, if `inline_raw_store` is `Some(ps)`, probes `RawPageCache`
+    ///      inline (~1 µs, zero disk/BOS I/O) and caches the decoded inode.
+    ///   3. On raw-LRU miss (or `inline_raw_store.is_none()`), appends
+    ///      `(page_id, digest, ino)` to `cold_misses` and returns `ColdMiss`.
+    fn lookup_ancestry_inode(
+        fs: &dtfs_core::fs::Fs,
+        ino: u64,
+        cold_cache: &mut ColdInodeCache,
+        inline_raw_store: Option<&crate::page_store::PageStore>,
+        cold_misses: &mut Vec<ColdInodeMiss>,
+    ) -> Result<ResolvedAncestryInode> {
+        match fs.inode_or_cold_ref(ino) {
+            HotOrColdInode::Hot(node) => Ok(ResolvedAncestryInode::Present(node)),
+            HotOrColdInode::Missing => Ok(ResolvedAncestryInode::Missing),
+            HotOrColdInode::Cold { page_id, digest } => {
+                if let Some((cached_pid, cached_dig, cached_node)) = cold_cache.get(&ino) {
+                    if *cached_pid == page_id && *cached_dig == digest {
+                        return Ok(match cached_node {
+                            Some(node) => ResolvedAncestryInode::Present(Arc::clone(node)),
+                            None => ResolvedAncestryInode::Missing,
+                        });
+                    }
+                }
+                if let Some(ps) = inline_raw_store {
+                    if let Some(decoded) = ps.try_read_cold_inode_raw_hit(page_id, &digest, ino)? {
+                        cold_cache.insert(ino, (page_id, digest, decoded.clone()));
+                        return Ok(match decoded {
+                            Some(node) => ResolvedAncestryInode::Present(node),
+                            None => ResolvedAncestryInode::Missing,
+                        });
+                    }
+                }
+                cold_misses.push((page_id, digest, ino));
+                Ok(ResolvedAncestryInode::ColdMiss)
+            }
+        }
+    }
+
+    /// Populate `cold_cache` strictly OFF-LOCK using zero-lock single-inode or
+    /// batch cold point-reads (NEVER `resolve_cold_page_faults_with`).
+    fn populate_cold_cache(
+        ps: &crate::page_store::PageStore,
+        cold_cache: &mut ColdInodeCache,
+        misses: &[ColdInodeMiss],
+    ) -> Result<()> {
+        if misses.is_empty() {
+            return Ok(());
+        }
+        if misses.len() == 1 {
+            let (pid, ref dig, ino) = misses[0];
+            let decoded = ps.read_cold_inode(pid, dig, ino)?;
+            cold_cache.insert(ino, (pid, dig.clone(), decoded));
+            return Ok(());
+        }
+        let decoded = ps.read_cold_inodes_batch(misses)?;
+        for (pid, dig, ino) in misses {
+            let opt = decoded.get(ino).cloned().unwrap_or(None);
+            cold_cache.insert(*ino, (*pid, dig.clone(), opt));
+        }
+        Ok(())
     }
 
     /// Lock-free check for whether an incoming access needs subtree recall or
@@ -613,9 +869,36 @@ impl CoherenceHub {
         self.load_session_snapshot().all_sessions_disjoint
     }
 
+    #[inline]
+    fn instant_to_ms(&self, t: Instant) -> u64 {
+        t.saturating_duration_since(self.created_at)
+            .as_millis()
+            .min(u64::MAX as u128 - 1) as u64
+    }
+
+    fn refresh_earliest_expiry_locked(&self, inner: &CoherenceInner) {
+        let min_ms = inner
+            .sessions
+            .values()
+            .map(|s| self.instant_to_ms(s.last_seen + s.lease_ttl))
+            .min()
+            .unwrap_or(u64::MAX);
+        self.earliest_expiry_ms.store(min_ms, Ordering::Release);
+    }
+
     #[cfg(test)]
     pub fn phase3_locks_total(&self) -> u64 {
         self.phase3_locks_total.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn heartbeat_fast_paths_total(&self) -> u64 {
+        self.heartbeat_fast_paths_total.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn snapshot_rebuilds_total(&self) -> u64 {
+        self.snapshot_rebuilds_total.load(Ordering::Relaxed)
     }
 
     pub fn set_listen_addr(&self, addr: String) {
@@ -666,72 +949,250 @@ impl CoherenceHub {
             || (tree_wide && fs.is_ancestor(check_ino, session_root_ino))
     }
 
+    /// Cold-safe ancestry check under `&Fs`: returns `Err(Error::page_fault)`
+    /// whenever `fs.has_cold_pages()` is true and any hop hits a cold page,
+    /// preventing silent `false` results on evicted parents.
+    fn is_ancestor_checked(
+        fs: &dtfs_core::fs::Fs,
+        ancestor: u64,
+        descendant: u64,
+    ) -> Result<bool> {
+        if !fs.has_cold_pages() {
+            return Ok(fs.is_ancestor(ancestor, descendant));
+        }
+        if ancestor == descendant {
+            return Ok(true);
+        }
+        let mut at = descendant;
+        for _ in 0..MAX_ANCESTRY_DEPTH {
+            let node = match fs.inode(at) {
+                Ok(n) => n,
+                Err(err) if err.is_page_fault() => return Err(err),
+                Err(_) => return Ok(false),
+            };
+            if node.parent == 0 || node.parent == at {
+                return Ok(false);
+            }
+            at = node.parent;
+            if at == ancestor {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Zero-promotion cold-safe ancestry check under `&Fs`: resolves cold hops
+    /// via `cold_cache` / `inline_raw_store`, recording misses in `cold_misses`
+    /// without faulting 4,096-inode pages into `Fs::tree.inodes`.
+    fn is_ancestor_with_cold(
+        fs: &dtfs_core::fs::Fs,
+        ancestor: u64,
+        descendant: u64,
+        cold_cache: &mut ColdInodeCache,
+        inline_raw_store: Option<&crate::page_store::PageStore>,
+        cold_misses: &mut Vec<ColdInodeMiss>,
+    ) -> Result<bool> {
+        if !fs.has_cold_pages() {
+            return Ok(fs.is_ancestor(ancestor, descendant));
+        }
+        if ancestor == descendant {
+            return Ok(true);
+        }
+        let mut at = descendant;
+        for _ in 0..MAX_ANCESTRY_DEPTH {
+            match Self::lookup_ancestry_inode(fs, at, cold_cache, inline_raw_store, cold_misses)? {
+                ResolvedAncestryInode::Present(node) => {
+                    if node.parent == 0 || node.parent == at {
+                        return Ok(false);
+                    }
+                    at = node.parent;
+                    if at == ancestor {
+                        return Ok(true);
+                    }
+                }
+                ResolvedAncestryInode::Missing | ResolvedAncestryInode::ColdMiss => {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Hot-only ancestry check for `should_deliver_stream_event`: returns `None`
+    /// when a cold page prevents proving disjointness so the caller fails closed
+    /// (delivers the event).
+    fn subtree_intersects_hot_only(
+        fs: &dtfs_core::fs::Fs,
+        session_root_ino: u64,
+        check_ino: u64,
+        tree_wide: bool,
+    ) -> Option<bool> {
+        if !fs.has_cold_pages() {
+            return Some(Self::subtree_intersects(
+                fs,
+                session_root_ino,
+                check_ino,
+                tree_wide,
+            ));
+        }
+        let a = Self::is_ancestor_checked(fs, session_root_ino, check_ino).ok()?;
+        if a {
+            return Some(true);
+        }
+        if tree_wide {
+            return Self::is_ancestor_checked(fs, check_ino, session_root_ino).ok();
+        }
+        Some(false)
+    }
+
     /// Resolve the deepest existing ancestor inode of `path` under a brief
     /// `fs.read()` (called ONLY when `coherence.inner` is NOT held!).
+    #[allow(dead_code)]
     pub fn resolve_nearest_existing_ino(fs_cell: &FsCell, path: &str) -> u64 {
-        let Ok(fs) = fs_cell.read() else {
-            return 1;
-        };
-        let mut at = fs.tree().root;
+        Self::resolve_nearest_existing_ino_with(fs_cell, None, path)
+    }
+
+    /// Cold-page fault-safe variant of [`Self::resolve_nearest_existing_ino`]
+    /// using this hub's installed [`crate::page_store::PageStore`].
+    pub fn resolve_nearest_existing_ino_faultable(&self, fs_cell: &FsCell, path: &str) -> u64 {
+        Self::resolve_nearest_existing_ino_with(fs_cell, self.page_store.get().map(Arc::as_ref), path)
+    }
+
+    fn resolve_nearest_existing_ino_with(
+        fs_cell: &FsCell,
+        page_store: Option<&crate::page_store::PageStore>,
+        path: &str,
+    ) -> u64 {
         let trimmed = path.trim_end_matches('/');
-        if trimmed.is_empty() || trimmed == "/" {
-            return at;
-        }
-        for part in trimmed.trim_start_matches('/').split('/') {
-            if part.is_empty() || part == "." || part == ".." {
-                break;
-            }
-            let Ok(node) = fs.inode(at) else {
-                break;
+        let mut cold_cache = ColdInodeCache::new();
+        for _ in 0..=crate::page_store::MAX_PAGE_FAULT_RETRIES {
+            let outcome: std::result::Result<u64, Vec<ColdInodeMiss>> = {
+                let Ok(fs) = fs_cell.read() else {
+                    return 1;
+                };
+                let mut at = fs.tree().root;
+                if trimmed.is_empty() || trimmed == "/" {
+                    return at;
+                }
+                let mut cold_misses: Vec<ColdInodeMiss> = Vec::new();
+                for part in trimmed.trim_start_matches('/').split('/') {
+                    if part.is_empty() || part == "." || part == ".." {
+                        break;
+                    }
+                    let node = match Self::lookup_ancestry_inode(
+                        &*fs,
+                        at,
+                        &mut cold_cache,
+                        page_store,
+                        &mut cold_misses,
+                    ) {
+                        Ok(ResolvedAncestryInode::Present(n)) => n,
+                        Ok(ResolvedAncestryInode::Missing | ResolvedAncestryInode::ColdMiss) => {
+                            break;
+                        }
+                        Err(_) => return 1,
+                    };
+                    if node.stat.kind != Kind::Dir {
+                        break;
+                    }
+                    match node.children.get(part) {
+                        Some(&child) => at = child,
+                        None => break,
+                    }
+                }
+                if !cold_misses.is_empty() {
+                    Self::dedup_cold_misses(&mut cold_misses);
+                    Err(cold_misses)
+                } else {
+                    Ok(at)
+                }
             };
-            if node.stat.kind != Kind::Dir {
-                break;
-            }
-            match node.children.get(part) {
-                Some(&child) => at = child,
-                None => break,
+            match outcome {
+                Ok(ino) => return ino,
+                Err(misses) => {
+                    let Some(ps) = page_store else {
+                        return 1;
+                    };
+                    if Self::populate_cold_cache(ps, &mut cold_cache, &misses).is_err() {
+                        return 1;
+                    }
+                }
             }
         }
-        at
+        1
     }
 
     fn sync_gauges_locked(&self, inner: &CoherenceInner) {
+        #[cfg(test)]
+        self.snapshot_rebuilds_total.fetch_add(1, Ordering::Relaxed);
         let mut sw = 0u64;
-        let mut root_sessions = 0u64;
         let mut shared_repromote = 0u64;
-        let mut candidates = Vec::new();
+        let mut repromotable_shared = 0u64;
+        let mut candidates_by_root: HashMap<u64, Vec<CandidateSession>> = HashMap::new();
+        let mut root_candidates: Vec<CandidateSession> = Vec::new();
+        let mut candidate_count: usize = 0;
+        let mut sw_candidate_count: usize = 0;
+        let mut sole_candidate_mount_id: u64 = 0;
+        let mut sole_sw_candidate_mount_id: u64 = 0;
         let mut sessions = Vec::with_capacity(inner.sessions.len());
         let mut disjoint_elidable_mounts = Vec::new();
-        let mut earliest_expiry: Option<Instant> = None;
+        let mut earliest_expiry_ms: u64 = u64::MAX;
         let mut all_sessions_disjoint = true;
 
         for s in inner.sessions.values() {
+            let mut push_candidate = |cand: CandidateSession| {
+                candidate_count += 1;
+                sole_candidate_mount_id = if candidate_count == 1 {
+                    cand.mount_id
+                } else {
+                    0
+                };
+                if cand.is_single_writer {
+                    sw_candidate_count += 1;
+                    sole_sw_candidate_mount_id = if sw_candidate_count == 1 {
+                        cand.mount_id
+                    } else {
+                        0
+                    };
+                }
+                if cand.root_ino == 1 {
+                    root_candidates.push(cand);
+                } else {
+                    candidates_by_root
+                        .entry(cand.root_ino)
+                        .or_default()
+                        .push(cand);
+                }
+            };
             if s.mode == CoherenceMode::SingleWriter {
                 sw += 1;
-                candidates.push(CandidateSession {
+                push_candidate(CandidateSession {
                     mount_id: s.mount_id,
                     root_ino: s.root_ino,
                     is_single_writer: true,
                 });
             }
-            if s.root_ino == 1 {
-                root_sessions += 1;
-            } else if s.mode == CoherenceMode::SharedCoherent
+            if s.root_ino != 1
+                && s.mode == CoherenceMode::SharedCoherent
                 && s.wants_single_writer
                 && s.recall.is_none()
             {
                 shared_repromote += 1;
-                candidates.push(CandidateSession {
+                push_candidate(CandidateSession {
                     mount_id: s.mount_id,
                     root_ino: s.root_ino,
                     is_single_writer: false,
                 });
             }
-            let exp = s.last_seen + s.lease_ttl;
-            earliest_expiry = Some(match earliest_expiry {
-                Some(prev) => prev.min(exp),
-                None => exp,
-            });
+            if s.mode == CoherenceMode::SharedCoherent
+                && s.wants_single_writer
+                && s.recall.is_none()
+                && s.overlapping_mounts.is_empty()
+            {
+                repromotable_shared += 1;
+            }
+            let exp_ms = self.instant_to_ms(s.last_seen + s.lease_ttl);
+            earliest_expiry_ms = earliest_expiry_ms.min(exp_ms);
             if !s.overlapping_mounts.is_empty() {
                 all_sessions_disjoint = false;
             } else if !s.touched_foreign_subtree {
@@ -756,10 +1217,14 @@ impl CoherenceHub {
             .store(inner.sessions_version, Ordering::SeqCst);
         let snapshot = Arc::new(SessionTableSnapshot {
             version: inner.sessions_version,
-            candidates,
+            candidates_by_root,
+            root_candidates,
+            candidate_count,
+            sw_candidate_count,
+            sole_candidate_mount_id,
+            sole_sw_candidate_mount_id,
             sessions,
             disjoint_elidable_mounts,
-            earliest_expiry,
             all_sessions_disjoint,
         });
         match self.session_snapshot.write() {
@@ -767,11 +1232,16 @@ impl CoherenceHub {
             Err(poisoned) => *poisoned.into_inner() = snapshot,
         }
 
+        let root_sessions = inner.root_mount_ids.len() as u64;
+        self.earliest_expiry_ms
+            .store(earliest_expiry_ms, Ordering::Release);
         self.active_single_writers.store(sw, Ordering::Release);
         self.active_root_sessions
             .store(root_sessions, Ordering::Release);
         self.shared_repromote_candidates
             .store(shared_repromote, Ordering::Release);
+        self.repromotable_shared_sessions
+            .store(repromotable_shared, Ordering::Release);
         self.active_sessions
             .store(inner.sessions.len() as u64, Ordering::Release);
         self.sync_unregistered_stream_subscribers_locked(inner);
@@ -888,7 +1358,7 @@ impl CoherenceHub {
         seq
     }
 
-    fn expire_sessions_locked(&self, inner: &mut CoherenceInner, now: Instant) {
+    fn expire_sessions_locked(&self, inner: &mut CoherenceInner, now: Instant) -> Vec<u64> {
         let expired: Vec<u64> = inner
             .sessions
             .iter()
@@ -896,9 +1366,9 @@ impl CoherenceHub {
             .map(|(&mid, _)| mid)
             .collect();
         if expired.is_empty() {
-            return;
+            return expired;
         }
-        for mid in expired {
+        for &mid in &expired {
             let fence_epoch = inner.sessions.get(&mid).and_then(|s| {
                 (s.mode == CoherenceMode::SingleWriter || s.recall.is_some())
                     .then_some(s.lease_epoch)
@@ -907,27 +1377,61 @@ impl CoherenceHub {
                 self.record_fenced_locked(inner, mid, epoch);
             }
             if let Some(session) = inner.sessions.remove(&mid) {
+                inner.index_remove(mid, session.root_ino);
+                inner.queue_expired_mount(mid);
                 if let Some(recall) = session.recall {
                     recall.signal.mark_done();
                 }
-            }
-            for other in inner.sessions.values_mut() {
-                other.overlapping_mounts.remove(&mid);
+                for other_id in session.overlapping_mounts {
+                    if let Some(other) = inner.sessions.get_mut(&other_id) {
+                        if other.overlapping_mounts.remove(&mid) {
+                            other.overlap_dirty = true;
+                        }
+                    }
+                }
             }
         }
         inner.sessions_version = inner.sessions_version.wrapping_add(1);
         self.sync_gauges_locked(inner);
+        expired
     }
 
-    pub fn expire_sessions(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
-            let before = inner.sessions_version;
-            self.expire_sessions_locked(&mut inner, Instant::now());
-            if inner.sessions_version == before {
-                // Refresh `earliest_expiry` in `session_snapshot` when `last_seen`
-                // was extended by `poll_events`/`ack_recall` without changing version.
-                self.sync_gauges_locked(&inner);
-            }
+    /// Expire any timed-out coherence sessions and return ALL `mount_id`s that
+    /// expired since the last drain (including sessions lazily expired by
+    /// concurrent access/poll paths) so the background sweeper can reap their
+    /// `state.grpc_handles` without leaking file handles.
+    ///
+    /// Zero no-op overhead: when 0 sessions expired, does NOT call
+    /// `sync_gauges_locked()` or rebuild `SessionTableSnapshot`.
+    pub fn expire_sessions(&self) -> Vec<u64> {
+        let Ok(mut inner) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        let expired_now = self.expire_sessions_locked(&mut inner, now);
+        if expired_now.is_empty()
+            && !inner.sessions.is_empty()
+            && self.instant_to_ms(now) > self.earliest_expiry_ms.load(Ordering::Relaxed)
+        {
+            // Refresh atomic `earliest_expiry_ms` when `last_seen` was extended
+            // by O(1) fast-path heartbeats / `poll_events` / `ack_recall`,
+            // without rebuilding `SessionTableSnapshot`.
+            self.refresh_earliest_expiry_locked(&inner);
+        }
+        inner.drain_pending_expired_mounts()
+    }
+
+    /// Lazy expiry helper for access-check paths: expires stale sessions and
+    /// queues them in `pending_expired_mounts` WITHOUT draining the queue so
+    /// the background reaper still reaps their `grpc_handles`.
+    fn expire_sessions_lazy(&self) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        let expired_now = self.expire_sessions_locked(&mut inner, now);
+        if expired_now.is_empty() && !inner.sessions.is_empty() {
+            self.refresh_earliest_expiry_locked(&inner);
         }
     }
 
@@ -1070,39 +1574,485 @@ impl CoherenceHub {
     }
 
     fn snapshot_for_access_check(&self) -> Arc<SessionTableSnapshot> {
-        let snap = self.load_session_snapshot();
-        if snap
-            .earliest_expiry
-            .is_some_and(|exp| Instant::now() > exp)
-        {
-            self.expire_sessions();
-            return self.load_session_snapshot();
+        let exp_ms = self.earliest_expiry_ms.load(Ordering::Acquire);
+        if exp_ms != u64::MAX && self.instant_to_ms(Instant::now()) > exp_ms {
+            self.expire_sessions_lazy();
         }
-        snap
+        self.load_session_snapshot()
     }
 
-    fn find_intersecting_candidates(
+    /// O(depth) root-indexed candidate matching for a single target inode.
+    /// Walks UP from `check_ino` to filesystem root ONCE checking
+    /// `snap.candidates_by_root` at each hop. For `tree_wide == true`, checks
+    /// strict descendants ONLY when `check_ino` is a non-empty directory,
+    /// testing each unique registered candidate root at most once.
+    ///
+    /// Zero-promotion cold path: never faults 4,096-inode cold pages into
+    /// `Fs::tree.inodes`; resolves cold hops via `cold_cache` / inline
+    /// `RawPageCache`, returning `ColdAncestryOutcome::ColdMisses` on miss so
+    /// callers point-read only the needed cold inodes strictly off-lock.
+    fn find_intersecting_candidates_with_cold(
         fs: &dtfs_core::fs::Fs,
-        candidates: &[CandidateSession],
+        snap: &SessionTableSnapshot,
         caller_mount_id: u64,
         target_ino: u64,
         tree_wide: bool,
-    ) -> Vec<u64> {
-        let check_ino = if target_ino == 0 {
-            fs.tree().root
-        } else {
-            target_ino
-        };
+        cold_cache: &mut ColdInodeCache,
+        inline_raw_store: Option<&crate::page_store::PageStore>,
+    ) -> Result<ColdAncestryOutcome<Vec<u64>>> {
         let mut intersecting = Vec::new();
-        for cand in candidates {
-            if caller_mount_id != 0 && cand.mount_id == caller_mount_id {
-                continue;
+        let mut matched_set = HashSet::new();
+        let mut cold_misses = Vec::new();
+        Self::find_intersecting_candidates_into(
+            fs,
+            snap,
+            caller_mount_id,
+            target_ino,
+            tree_wide,
+            None,
+            &mut matched_set,
+            &mut intersecting,
+            cold_cache,
+            inline_raw_store,
+            &mut cold_misses,
+        )?;
+        if !cold_misses.is_empty() {
+            Self::dedup_cold_misses(&mut cold_misses);
+            return Ok(ColdAncestryOutcome::ColdMisses(cold_misses));
+        }
+        Ok(ColdAncestryOutcome::Ready(intersecting))
+    }
+
+    /// O(T + depth) root-indexed candidate matching across a deduplicated batch
+    /// of target inodes under ONE `fs.read()`, caching already-walked ancestor
+    /// inodes so 512 files in the same directory walk to `/` only once, and
+    /// collecting all cold-inode misses in ONE pass for parallel off-lock
+    /// `PageStore::read_cold_inodes_batch` point-reads.
+    fn find_intersecting_candidates_batch_with_cold(
+        fs: &dtfs_core::fs::Fs,
+        snap: &SessionTableSnapshot,
+        caller_mount_id: u64,
+        targets: &[u64],
+        tree_wide: bool,
+        cold_cache: &mut ColdInodeCache,
+        inline_raw_store: Option<&crate::page_store::PageStore>,
+    ) -> Result<ColdAncestryOutcome<Vec<u64>>> {
+        if targets.len() == 1 {
+            return Self::find_intersecting_candidates_with_cold(
+                fs,
+                snap,
+                caller_mount_id,
+                targets[0],
+                tree_wide,
+                cold_cache,
+                inline_raw_store,
+            );
+        }
+        let mut intersecting = Vec::new();
+        let mut matched_set = HashSet::new();
+        let mut visited_ancestors = HashSet::with_capacity(targets.len().min(64));
+        let mut cold_misses = Vec::new();
+        for &target_ino in targets {
+            Self::find_intersecting_candidates_into(
+                fs,
+                snap,
+                caller_mount_id,
+                target_ino,
+                tree_wide,
+                Some(&mut visited_ancestors),
+                &mut matched_set,
+                &mut intersecting,
+                cold_cache,
+                inline_raw_store,
+                &mut cold_misses,
+            )?;
+        }
+        if !cold_misses.is_empty() {
+            Self::dedup_cold_misses(&mut cold_misses);
+            return Ok(ColdAncestryOutcome::ColdMisses(cold_misses));
+        }
+        Ok(ColdAncestryOutcome::Ready(intersecting))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn find_intersecting_candidates_into(
+        fs: &dtfs_core::fs::Fs,
+        snap: &SessionTableSnapshot,
+        caller_mount_id: u64,
+        target_ino: u64,
+        tree_wide: bool,
+        mut visited_ancestors: Option<&mut HashSet<u64>>,
+        matched_set: &mut HashSet<u64>,
+        out: &mut Vec<u64>,
+        cold_cache: &mut ColdInodeCache,
+        inline_raw_store: Option<&crate::page_store::PageStore>,
+        cold_misses: &mut Vec<ColdInodeMiss>,
+    ) -> Result<()> {
+        let fs_root = fs.tree().root;
+        let check_ino = if target_ino == 0 { fs_root } else { target_ino };
+        let has_cold = fs.has_cold_pages();
+
+        // 1. Ancestor-of-target walk: O(depth) hops from `check_ino` up to `/`.
+        let mut at = check_ino;
+        for step in 0..=MAX_ANCESTRY_DEPTH {
+            if let Some(ref mut visited) = visited_ancestors {
+                if !visited.insert(at) {
+                    break;
+                }
             }
-            if Self::subtree_intersects(fs, cand.root_ino, check_ino, tree_wide) {
-                intersecting.push(cand.mount_id);
+            let cands: Option<&[CandidateSession]> = if at == 1 {
+                (!snap.root_candidates.is_empty()).then_some(snap.root_candidates.as_slice())
+            } else {
+                snap.candidates_by_root.get(&at).map(Vec::as_slice)
+            };
+            if let Some(cands) = cands {
+                for cand in cands {
+                    if (caller_mount_id == 0 || cand.mount_id != caller_mount_id)
+                        && matched_set.insert(cand.mount_id)
+                    {
+                        out.push(cand.mount_id);
+                    }
+                }
+            }
+            if step == MAX_ANCESTRY_DEPTH {
+                break;
+            }
+            let parent = if has_cold {
+                match Self::lookup_ancestry_inode(
+                    fs,
+                    at,
+                    cold_cache,
+                    inline_raw_store,
+                    cold_misses,
+                )? {
+                    ResolvedAncestryInode::Present(node)
+                        if node.parent != 0 && node.parent != at =>
+                    {
+                        Some(node.parent)
+                    }
+                    ResolvedAncestryInode::Present(_)
+                    | ResolvedAncestryInode::Missing
+                    | ResolvedAncestryInode::ColdMiss => None,
+                }
+            } else {
+                fs.parent_of(at)
+            };
+            let Some(parent) = parent else {
+                break;
+            };
+            at = parent;
+        }
+
+        // 2. Descendant-of-target check ONLY for `tree_wide == true` on a
+        //    non-empty directory (files and empty dirs cannot have descendants).
+        if tree_wide {
+            let check_is_nonempty_dir = if has_cold {
+                match Self::lookup_ancestry_inode(
+                    fs,
+                    check_ino,
+                    cold_cache,
+                    inline_raw_store,
+                    cold_misses,
+                )? {
+                    ResolvedAncestryInode::Present(node) => {
+                        node.stat.kind == Kind::Dir && !node.children.is_empty()
+                    }
+                    ResolvedAncestryInode::Missing | ResolvedAncestryInode::ColdMiss => false,
+                }
+            } else {
+                match fs.inode(check_ino) {
+                    Ok(node) => node.stat.kind == Kind::Dir && !node.children.is_empty(),
+                    Err(_) => false,
+                }
+            };
+            if check_is_nonempty_dir {
+                for (&cand_root, cands) in &snap.candidates_by_root {
+                    if cand_root == check_ino || cand_root == fs_root {
+                        continue;
+                    }
+                    let has_unmatched = cands.iter().any(|c| {
+                        (caller_mount_id == 0 || c.mount_id != caller_mount_id)
+                            && !matched_set.contains(&c.mount_id)
+                    });
+                    if !has_unmatched {
+                        continue;
+                    }
+                    if Self::is_ancestor_with_cold(
+                        fs,
+                        check_ino,
+                        cand_root,
+                        cold_cache,
+                        inline_raw_store,
+                        cold_misses,
+                    )? {
+                        for cand in cands {
+                            if (caller_mount_id == 0 || cand.mount_id != caller_mount_id)
+                                && matched_set.insert(cand.mount_id)
+                            {
+                                out.push(cand.mount_id);
+                            }
+                        }
+                    }
+                }
             }
         }
-        intersecting
+        Ok(())
+    }
+
+    /// Root-indexed bidirectional overlap lookup for `register_or_renew_lease`
+    /// and `try_repromote_idle` under `&Fs`, testing each unique `other_root`
+    /// at most once without promoting cold pages.
+    fn find_overlapping_mounts_by_root_with_cold(
+        fs: &dtfs_core::fs::Fs,
+        by_root: &HashMap<u64, Vec<u64>>,
+        exclude_mount_id: u64,
+        root_ino: u64,
+        cold_cache: &mut ColdInodeCache,
+        inline_raw_store: Option<&crate::page_store::PageStore>,
+    ) -> Result<ColdAncestryOutcome<Vec<u64>>> {
+        let fs_root = fs.tree().root;
+        let has_cold = fs.has_cold_pages();
+        let mut matched_set = HashSet::new();
+        let mut out = Vec::new();
+        let mut cold_misses = Vec::new();
+
+        // 1. Walk UP from `root_ino` checking `by_root` at each hop: O(depth).
+        let mut at = root_ino;
+        for step in 0..=MAX_ANCESTRY_DEPTH {
+            if let Some(mids) = by_root.get(&at) {
+                for &mid in mids {
+                    if (exclude_mount_id == 0 || mid != exclude_mount_id)
+                        && matched_set.insert(mid)
+                    {
+                        out.push(mid);
+                    }
+                }
+            }
+            if step == MAX_ANCESTRY_DEPTH {
+                break;
+            }
+            let parent = if has_cold {
+                match Self::lookup_ancestry_inode(
+                    fs,
+                    at,
+                    cold_cache,
+                    inline_raw_store,
+                    &mut cold_misses,
+                )? {
+                    ResolvedAncestryInode::Present(node)
+                        if node.parent != 0 && node.parent != at =>
+                    {
+                        Some(node.parent)
+                    }
+                    ResolvedAncestryInode::Present(_)
+                    | ResolvedAncestryInode::Missing
+                    | ResolvedAncestryInode::ColdMiss => None,
+                }
+            } else {
+                fs.parent_of(at)
+            };
+            let Some(parent) = parent else {
+                break;
+            };
+            at = parent;
+        }
+
+        // 2. Check strict descendants ONLY if `root_ino` is a non-empty directory.
+        let root_is_nonempty_dir = if has_cold {
+            match Self::lookup_ancestry_inode(
+                fs,
+                root_ino,
+                cold_cache,
+                inline_raw_store,
+                &mut cold_misses,
+            )? {
+                ResolvedAncestryInode::Present(node) => {
+                    node.stat.kind == Kind::Dir && !node.children.is_empty()
+                }
+                ResolvedAncestryInode::Missing | ResolvedAncestryInode::ColdMiss => false,
+            }
+        } else {
+            match fs.inode(root_ino) {
+                Ok(node) => node.stat.kind == Kind::Dir && !node.children.is_empty(),
+                Err(_) => false,
+            }
+        };
+        if root_is_nonempty_dir {
+            for (&other_root, mids) in by_root {
+                if other_root == root_ino || other_root == fs_root {
+                    continue;
+                }
+                let has_unmatched = mids.iter().any(|&mid| {
+                    (exclude_mount_id == 0 || mid != exclude_mount_id)
+                        && !matched_set.contains(&mid)
+                });
+                if !has_unmatched {
+                    continue;
+                }
+                if Self::is_ancestor_with_cold(
+                    fs,
+                    root_ino,
+                    other_root,
+                    cold_cache,
+                    inline_raw_store,
+                    &mut cold_misses,
+                )? {
+                    for &mid in mids {
+                        if (exclude_mount_id == 0 || mid != exclude_mount_id)
+                            && matched_set.insert(mid)
+                        {
+                            out.push(mid);
+                        }
+                    }
+                }
+            }
+        }
+        if !cold_misses.is_empty() {
+            Self::dedup_cold_misses(&mut cold_misses);
+            return Ok(ColdAncestryOutcome::ColdMisses(cold_misses));
+        }
+        Ok(ColdAncestryOutcome::Ready(out))
+    }
+
+    /// Batched point/child recall collection: acquires `fs.read()` ONCE across
+    /// all deduplicated `target_inos` (e.g. up to 512 writes in `commit-batch`).
+    pub(crate) fn collect_recalls_for_access_batch(
+        &self,
+        fs_cell: &FsCell,
+        caller_mount_id: u64,
+        target_inos: &[u64],
+    ) -> Result<Vec<PendingRecallWait>> {
+        self.note_external_activity(caller_mount_id);
+        if target_inos.is_empty() || !self.needs_access_check() {
+            return Ok(Vec::new());
+        }
+        if caller_mount_id != 0
+            && self.sole_session_mount_id.load(Ordering::Acquire) == caller_mount_id
+        {
+            return Ok(Vec::new());
+        }
+        let no_root_sessions = self.active_root_sessions.load(Ordering::Acquire) == 0;
+        let filtered: Vec<u64> = if no_root_sessions {
+            target_inos
+                .iter()
+                .copied()
+                .filter(|&ino| ino != 0 && ino != 1)
+                .collect()
+        } else {
+            target_inos.to_vec()
+        };
+        if filtered.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        for attempt in 0..MAX_TOCTOU_RETRIES {
+            let snap = self.snapshot_for_access_check();
+            let (has_other_candidates, has_sw_candidates) =
+                snap.has_other_candidates(caller_mount_id);
+            if !has_other_candidates {
+                if self.sessions_version.load(Ordering::SeqCst) == snap.version {
+                    return Ok(Vec::new());
+                }
+                if attempt + 1 < MAX_TOCTOU_RETRIES {
+                    std::thread::yield_now();
+                    continue;
+                }
+                return Ok(Vec::new());
+            }
+
+            let intersecting: Vec<u64> = {
+                let ps = self.page_store.get().map(Arc::as_ref);
+                let inline_ps = if filtered.len() == 1 { ps } else { None };
+                let mut cold_cache = ColdInodeCache::new();
+                let mut res = Err(Error::new(libc::EAGAIN, "coherence batch fault retry"));
+                for _ in 0..=crate::page_store::MAX_PAGE_FAULT_RETRIES {
+                    let phase2 = {
+                        let fs = fs_cell.read()?;
+                        Self::find_intersecting_candidates_batch_with_cold(
+                            &*fs,
+                            &snap,
+                            caller_mount_id,
+                            &filtered,
+                            false,
+                            &mut cold_cache,
+                            inline_ps,
+                        )?
+                    };
+                    match phase2 {
+                        ColdAncestryOutcome::Ready(list) => {
+                            res = Ok(list);
+                            break;
+                        }
+                        ColdAncestryOutcome::ColdMisses(misses) => {
+                            let Some(ps) = ps else {
+                                res = Err(Self::cold_misses_to_page_fault(&misses));
+                                break;
+                            };
+                            Self::populate_cold_cache(ps, &mut cold_cache, &misses)?;
+                        }
+                    }
+                }
+                res?
+            };
+
+            if intersecting.is_empty() {
+                if self.sessions_version.load(Ordering::SeqCst) == snap.version {
+                    return Ok(Vec::new());
+                }
+                if !has_sw_candidates {
+                    return Ok(Vec::new());
+                }
+                if attempt + 1 < MAX_TOCTOU_RETRIES {
+                    std::thread::yield_now();
+                    continue;
+                }
+                return Err(Error::new(
+                    libc::EAGAIN,
+                    "coherence session table changed during recall; retry",
+                ));
+            }
+
+            match self.commit_phase3_recalls(
+                snap.version,
+                has_sw_candidates,
+                caller_mount_id,
+                intersecting,
+                attempt,
+            )? {
+                Some(waits) => return Ok(waits),
+                None => {
+                    std::thread::yield_now();
+                    continue;
+                }
+            }
+        }
+        Err(Error::new(
+            libc::EAGAIN,
+            "coherence session table changed during recall; retry",
+        ))
+    }
+
+    /// Bounded synchronous batched recall enforcement for legacy sync HTTP
+    /// `listen` (`commit-batch`, `read-plan-batch`).
+    pub fn ensure_coherent_access_batch_blocking(
+        &self,
+        fs_cell: &FsCell,
+        caller_mount_id: u64,
+        target_inos: &[u64],
+        sync_gate: &SyncRecallGate,
+    ) -> Result<()> {
+        let waits = self.collect_recalls_for_access_batch(fs_cell, caller_mount_id, target_inos)?;
+        if waits.is_empty() {
+            return Ok(());
+        }
+        let _permit = sync_gate.acquire(self.recall_timeout)?;
+        for wait in waits {
+            let acked = wait.signal.wait_blocking(wait.deadline);
+            if !acked {
+                self.fence_timed_out_recall(wait.mount_id, wait.target_epoch);
+            }
+        }
+        Ok(())
     }
 
     fn commit_phase3_recalls(
@@ -1194,17 +2144,8 @@ impl CoherenceHub {
             // Phase 1 (lock-free): read read-mostly `SessionTableSnapshot` without
             // acquiring `self.inner.lock()`.
             let snap = self.snapshot_for_access_check();
-            let mut has_other_candidates = false;
-            let mut has_sw_candidates = false;
-            for cand in &snap.candidates {
-                if caller_mount_id != 0 && cand.mount_id == caller_mount_id {
-                    continue;
-                }
-                has_other_candidates = true;
-                if cand.is_single_writer {
-                    has_sw_candidates = true;
-                }
-            }
+            let (has_other_candidates, has_sw_candidates) =
+                snap.has_other_candidates(caller_mount_id);
             if !has_other_candidates {
                 if self.sessions_version.load(Ordering::SeqCst) == snap.version {
                     return Ok(Vec::new());
@@ -1216,16 +2157,41 @@ impl CoherenceHub {
                 return Ok(Vec::new());
             }
 
-            // Phase 2: brief `fs.read()` to find intersecting subtrees (coherence NOT held!).
+            // Phase 2: brief `fs.read()` to find intersecting subtrees in O(depth)
+            // (coherence NOT held!). Cold leaf/ancestor inodes are point-read
+            // off-lock via `PageStore` without promoting 4,096-inode pages.
             let intersecting: Vec<u64> = {
-                let fs = fs_cell.read()?;
-                Self::find_intersecting_candidates(
-                    &*fs,
-                    &snap.candidates,
-                    caller_mount_id,
-                    target_ino,
-                    tree_wide,
-                )
+                let ps = self.page_store.get().map(Arc::as_ref);
+                let mut cold_cache = ColdInodeCache::new();
+                let mut res = Err(Error::new(libc::EAGAIN, "coherence access fault retry"));
+                for _ in 0..=crate::page_store::MAX_PAGE_FAULT_RETRIES {
+                    let phase2 = {
+                        let fs = fs_cell.read()?;
+                        Self::find_intersecting_candidates_with_cold(
+                            &*fs,
+                            &snap,
+                            caller_mount_id,
+                            target_ino,
+                            tree_wide,
+                            &mut cold_cache,
+                            ps,
+                        )?
+                    };
+                    match phase2 {
+                        ColdAncestryOutcome::Ready(list) => {
+                            res = Ok(list);
+                            break;
+                        }
+                        ColdAncestryOutcome::ColdMisses(misses) => {
+                            let Some(ps) = ps else {
+                                res = Err(Self::cold_misses_to_page_fault(&misses));
+                                break;
+                            };
+                            Self::populate_cold_cache(ps, &mut cold_cache, &misses)?;
+                        }
+                    }
+                }
+                res?
             };
 
             // Phase 3 lock-free fast path: if nothing intersected AND
@@ -1279,17 +2245,8 @@ impl CoherenceHub {
         for attempt in 0..MAX_TOCTOU_RETRIES {
             // Phase 1 (lock-free): read `SessionTableSnapshot` without `inner.lock()`.
             let snap = self.snapshot_for_access_check();
-            let mut has_other_candidates = false;
-            let mut has_sw_candidates = false;
-            for cand in &snap.candidates {
-                if caller_mount_id != 0 && cand.mount_id == caller_mount_id {
-                    continue;
-                }
-                has_other_candidates = true;
-                if cand.is_single_writer {
-                    has_sw_candidates = true;
-                }
-            }
+            let (has_other_candidates, has_sw_candidates) =
+                snap.has_other_candidates(caller_mount_id);
             if !has_other_candidates {
                 if self.sessions_version.load(Ordering::SeqCst) == snap.version {
                     return Ok(Vec::new());
@@ -1301,36 +2258,120 @@ impl CoherenceHub {
                 return Ok(Vec::new());
             }
 
-            // Phase 2 (zero `block_in_place`): inline `fs_cell.try_read()`, falling
-            // back to `tokio::task::spawn_blocking` ONLY on `WouldBlock`. Keep the
-            // `TryLockResult<FsReadGuard>` temporary strictly scoped before `.await`
-            // so the async future remains `Send`.
-            let try_res: Option<Vec<u64>> = match fs_cell.try_read() {
-                Ok(fs) => Some(Self::find_intersecting_candidates(
-                    &*fs,
-                    &snap.candidates,
-                    caller_mount_id,
-                    target_ino,
-                    tree_wide,
-                )),
+            // Phase 2 (zero `block_in_place`, zero full-page promotion):
+            // inline `fs_cell.try_read()` resolves hot inodes AND `RawPageCache`
+            // cold hits right inline (~1 µs), falling back to `spawn_blocking`
+            // strictly on `WouldBlock` or raw-cache miss to point-read only the
+            // needed cold inodes off-lock.
+            enum Phase2Try {
+                Ready(Vec<u64>),
+                Contended,
+                ColdMisses {
+                    misses: Vec<ColdInodeMiss>,
+                    cold_cache: ColdInodeCache,
+                },
+            }
+            let try_res: Phase2Try = match fs_cell.try_read() {
+                Ok(fs) => {
+                    let ps = self.page_store.get().map(Arc::as_ref);
+                    let mut cold_cache = ColdInodeCache::new();
+                    match Self::find_intersecting_candidates_with_cold(
+                        &*fs,
+                        &snap,
+                        caller_mount_id,
+                        target_ino,
+                        tree_wide,
+                        &mut cold_cache,
+                        ps,
+                    )? {
+                        ColdAncestryOutcome::Ready(list) => Phase2Try::Ready(list),
+                        ColdAncestryOutcome::ColdMisses(misses) => {
+                            if ps.is_none() {
+                                return Err(Self::cold_misses_to_page_fault(&misses));
+                            }
+                            Phase2Try::ColdMisses { misses, cold_cache }
+                        }
+                    }
+                }
                 Err(std::sync::TryLockError::Poisoned(_)) => {
                     return Err(Error::new(libc::EIO, "metadata lock poisoned"));
                 }
-                Err(std::sync::TryLockError::WouldBlock) => None,
+                Err(std::sync::TryLockError::WouldBlock) => Phase2Try::Contended,
             };
             let intersecting: Vec<u64> = match try_res {
-                Some(list) => list,
-                None => {
+                Phase2Try::Ready(list) => list,
+                Phase2Try::Contended => {
                     let fs_clone = fs_cell.clone();
                     let snap_clone = Arc::clone(&snap);
+                    let page_store = self.page_store.get().cloned();
                     tokio::task::spawn_blocking(move || -> Result<Vec<u64>> {
-                        let fs = fs_clone.read()?;
-                        Ok(Self::find_intersecting_candidates(
-                            &*fs,
-                            &snap_clone.candidates,
-                            caller_mount_id,
-                            target_ino,
-                            tree_wide,
+                        let mut cold_cache = ColdInodeCache::new();
+                        for _ in 0..=crate::page_store::MAX_PAGE_FAULT_RETRIES {
+                            let phase2 = {
+                                let fs = fs_clone.read()?;
+                                Self::find_intersecting_candidates_with_cold(
+                                    &*fs,
+                                    &snap_clone,
+                                    caller_mount_id,
+                                    target_ino,
+                                    tree_wide,
+                                    &mut cold_cache,
+                                    page_store.as_deref(),
+                                )?
+                            };
+                            match phase2 {
+                                ColdAncestryOutcome::Ready(list) => return Ok(list),
+                                ColdAncestryOutcome::ColdMisses(misses) => {
+                                    let Some(ps) = page_store.as_deref() else {
+                                        return Err(Self::cold_misses_to_page_fault(&misses));
+                                    };
+                                    Self::populate_cold_cache(ps, &mut cold_cache, &misses)?;
+                                }
+                            }
+                        }
+                        Err(Error::new(
+                            libc::EAGAIN,
+                            "coherence ancestry cold-page fault retries exceeded",
+                        ))
+                    })
+                    .await
+                    .map_err(|_| Error::new(libc::EIO, "coherence ancestry worker failed"))??
+                }
+                Phase2Try::ColdMisses {
+                    misses: initial_misses,
+                    mut cold_cache,
+                } => {
+                    let fs_clone = fs_cell.clone();
+                    let snap_clone = Arc::clone(&snap);
+                    let page_store = self.page_store.get().cloned();
+                    tokio::task::spawn_blocking(move || -> Result<Vec<u64>> {
+                        let Some(ps) = page_store.as_deref() else {
+                            return Err(Self::cold_misses_to_page_fault(&initial_misses));
+                        };
+                        Self::populate_cold_cache(ps, &mut cold_cache, &initial_misses)?;
+                        for _ in 0..=crate::page_store::MAX_PAGE_FAULT_RETRIES {
+                            let phase2 = {
+                                let fs = fs_clone.read()?;
+                                Self::find_intersecting_candidates_with_cold(
+                                    &*fs,
+                                    &snap_clone,
+                                    caller_mount_id,
+                                    target_ino,
+                                    tree_wide,
+                                    &mut cold_cache,
+                                    Some(ps),
+                                )?
+                            };
+                            match phase2 {
+                                ColdAncestryOutcome::Ready(list) => return Ok(list),
+                                ColdAncestryOutcome::ColdMisses(misses) => {
+                                    Self::populate_cold_cache(ps, &mut cold_cache, &misses)?;
+                                }
+                            }
+                        }
+                        Err(Error::new(
+                            libc::EAGAIN,
+                            "coherence ancestry cold-page fault retries exceeded",
                         ))
                     })
                     .await
@@ -1535,16 +2576,26 @@ impl CoherenceHub {
                     return Err(Error::new(libc::EACCES, "coherence lease owner mismatch"));
                 }
             }
+            let mut changed = false;
             if let Some(removed) = inner.sessions.remove(&req.mount_id) {
+                changed = true;
+                inner.index_remove(req.mount_id, removed.root_ino);
+                inner.clear_pending_expired_mount(req.mount_id);
                 inner.sessions_version = inner.sessions_version.wrapping_add(1);
                 if let Some(recall) = removed.recall {
                     recall.signal.mark_done();
                 }
-                for other in inner.sessions.values_mut() {
-                    other.overlapping_mounts.remove(&req.mount_id);
+                for other_id in removed.overlapping_mounts {
+                    if let Some(other) = inner.sessions.get_mut(&other_id) {
+                        if other.overlapping_mounts.remove(&req.mount_id) {
+                            other.overlap_dirty = true;
+                        }
+                    }
                 }
             }
-            self.sync_gauges_locked(&inner);
+            if changed {
+                self.sync_gauges_locked(&inner);
+            }
             return Ok(CoherenceLeaseReply {
                 mount_id: req.mount_id,
                 root_ino,
@@ -1573,47 +2624,132 @@ impl CoherenceHub {
 
         for attempt in 0..MAX_TOCTOU_RETRIES {
             let now = Instant::now();
-            // Phase 1: snapshot `sessions_version` and existing OTHER sessions under
+            // Phase 1: check O(1) routine heartbeat fast path, else snapshot
+            // `sessions_version` and compact root-indexed OTHER sessions under
             // coherence lock, then DROP it before touching `fs`.
-            let (snap_version, others): (u64, Vec<SessionSnap>) = {
+            let (snap_version, others_by_root): (u64, HashMap<u64, Vec<u64>>) = {
                 let mut inner = self
                     .inner
                     .lock()
                     .map_err(|_| Error::new(libc::EIO, "coherence lock poisoned"))?;
-                self.expire_sessions_locked(&mut inner, now);
-                if let Some(existing) = inner.sessions.get(&req.mount_id) {
+                if self.instant_to_ms(now) > self.earliest_expiry_ms.load(Ordering::Acquire) {
+                    self.expire_sessions_locked(&mut inner, now);
+                }
+                let seq_now = inner.seq;
+                let cur_version = inner.sessions_version;
+                if let Some(existing) = inner.sessions.get_mut(&req.mount_id) {
                     if uid != 0 && existing.uid != uid {
                         return Err(Error::new(libc::EACCES, "coherence lease owner mismatch"));
                     }
+                    // O(1) routine heartbeat fast path: same `(root_ino, wants_single_writer,
+                    // client_kind)`, no active recall, no overlap state change, and not
+                    // ready to re-promote -> bump `last_seen` with ZERO `fs.read()` and
+                    // ZERO `sync_gauges_locked()` / `SessionTableSnapshot` rebuild!
+                    let same_shape = existing.root_ino == root_ino
+                        && existing.wants_single_writer == req.wants_single_writer
+                        && existing.client_kind == req.client_kind
+                        && existing.recall.is_none()
+                        && (!existing.overlap_dirty || existing.last_overlap_version == cur_version);
+                    if same_shape {
+                        let ready_to_repromote = existing.mode == CoherenceMode::SharedCoherent
+                            && existing.wants_single_writer
+                            && existing.overlapping_mounts.is_empty()
+                            && {
+                                let now_wall = now_ns();
+                                let cooldown_ns = self.repromote_cooldown.as_nanos() as u64;
+                                let last_ext = self.last_other_activity_ns.load(Ordering::Relaxed);
+                                let ext_quiet = root_ino != 1
+                                    || last_ext == 0
+                                    || now_wall.saturating_sub(last_ext) >= cooldown_ns;
+                                ext_quiet
+                                    && (existing.last_conflict_ns == 0
+                                        || now_wall.saturating_sub(existing.last_conflict_ns)
+                                            >= cooldown_ns)
+                            };
+                        if !ready_to_repromote {
+                            existing.last_seen = now;
+                            if existing.lease_ttl != ttl {
+                                existing.lease_ttl = ttl;
+                                self.earliest_expiry_ms
+                                    .fetch_min(self.instant_to_ms(now + ttl), Ordering::Release);
+                            }
+                            #[cfg(test)]
+                            self.heartbeat_fast_paths_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            return Ok(CoherenceLeaseReply {
+                                mount_id: req.mount_id,
+                                root_ino,
+                                mode: existing.mode,
+                                lease_epoch: existing.lease_epoch,
+                                coherence_seq: seq_now,
+                                lease_ttl_secs: ttl_secs,
+                                recall_pending: false,
+                            });
+                        }
+                    }
                 }
                 let snap_version = inner.sessions_version;
-                let list = inner
-                    .sessions
-                    .values()
-                    .filter(|s| s.mount_id != req.mount_id)
-                    .map(|s| SessionSnap {
-                        mount_id: s.mount_id,
-                        root_ino: s.root_ino,
-                        mode: s.mode,
-                        wants_single_writer: s.wants_single_writer,
-                    })
-                    .collect();
-                (snap_version, list)
+                let by_root = inner.snapshot_roots_excluding(req.mount_id);
+                (snap_version, by_root)
             };
 
-            // Phase 2: validate `root_ino` exists and find intersecting sessions under brief `fs.read()`.
-            let intersecting_others: Vec<SessionSnap> = {
-                let fs = fs_cell.read()?;
-                // Validate root_ino exists if non-root (root 1 always exists).
-                if root_ino != fs.tree().root {
-                    let _ = fs.inode(root_ino)?;
+            // Phase 2: validate `root_ino` exists and find intersecting sessions
+            // using root-indexed O(depth) ancestry lookup under brief `fs.read()`.
+            // Cold root/ancestor inodes are point-read strictly off-lock (`inner` NOT held!).
+            let intersecting_others: Vec<u64> = {
+                let ps = self.page_store.get().map(Arc::as_ref);
+                let mut cold_cache = ColdInodeCache::new();
+                let mut res = Err(Error::new(libc::EAGAIN, "coherence lease fault retry"));
+                for _ in 0..=crate::page_store::MAX_PAGE_FAULT_RETRIES {
+                    let phase2: Result<ColdAncestryOutcome<Vec<u64>>> = (|| {
+                        let fs = fs_cell.read()?;
+                        // Validate root_ino exists if non-root (root 1 always exists).
+                        if root_ino != fs.tree().root {
+                            let mut root_misses = Vec::new();
+                            match Self::lookup_ancestry_inode(
+                                &*fs,
+                                root_ino,
+                                &mut cold_cache,
+                                ps,
+                                &mut root_misses,
+                            )? {
+                                ResolvedAncestryInode::Present(_) => {}
+                                ResolvedAncestryInode::Missing => {
+                                    return Err(Error::new(libc::ENOENT, "inode missing"));
+                                }
+                                ResolvedAncestryInode::ColdMiss => {
+                                    Self::dedup_cold_misses(&mut root_misses);
+                                    return Ok(ColdAncestryOutcome::ColdMisses(root_misses));
+                                }
+                            }
+                        }
+                        if others_by_root.is_empty() {
+                            return Ok(ColdAncestryOutcome::Ready(Vec::new()));
+                        }
+                        Self::find_overlapping_mounts_by_root_with_cold(
+                            &*fs,
+                            &others_by_root,
+                            req.mount_id,
+                            root_ino,
+                            &mut cold_cache,
+                            ps,
+                        )
+                    })();
+                    match phase2? {
+                        ColdAncestryOutcome::Ready(list) => {
+                            res = Ok(list);
+                            break;
+                        }
+                        ColdAncestryOutcome::ColdMisses(misses) => {
+                            let Some(ps) = ps else {
+                                res = Err(Self::cold_misses_to_page_fault(&misses));
+                                break;
+                            };
+                            Self::populate_cold_cache(ps, &mut cold_cache, &misses)?;
+                        }
+                    }
                 }
-                others
-                    .into_iter()
-                    .filter(|s| {
-                        fs.is_ancestor(s.root_ino, root_ino) || fs.is_ancestor(root_ino, s.root_ino)
-                    })
-                    .collect()
+                res?
             };
 
             // Phase 3: re-lock coherence (fs NOT held!), verify `sessions_version`, and commit.
@@ -1623,7 +2759,9 @@ impl CoherenceHub {
                 .inner
                 .lock()
                 .map_err(|_| Error::new(libc::EIO, "coherence lock poisoned"))?;
-            self.expire_sessions_locked(&mut inner, now);
+            if self.instant_to_ms(now) > self.earliest_expiry_ms.load(Ordering::Acquire) {
+                self.expire_sessions_locked(&mut inner, now);
+            }
 
             let version_stale = inner.sessions_version != snap_version;
             if version_stale && attempt + 1 < MAX_TOCTOU_RETRIES {
@@ -1639,6 +2777,12 @@ impl CoherenceHub {
             } else if inner.sessions.len() >= MAX_SESSIONS {
                 return Err(Error::new(libc::ENOSPC, "coherence session table full"));
             }
+
+            let prev_overlaps: HashSet<u64> = inner
+                .sessions
+                .get(&req.mount_id)
+                .map(|s| s.overlapping_mounts.clone())
+                .unwrap_or_default();
 
             // Recall any intersecting SingleWriter holders non-blockingly.
             // If TOCTOU retries were exhausted under heavy session churn, fall back
@@ -1662,26 +2806,34 @@ impl CoherenceHub {
                 // overlap with all other live sessions.
                 for (&other_id, other_sess) in inner.sessions.iter_mut() {
                     if other_id != req.mount_id {
-                        other_sess.overlapping_mounts.insert(req.mount_id);
+                        if other_sess.overlapping_mounts.insert(req.mount_id) {
+                            other_sess.overlap_dirty = true;
+                        }
                         my_overlaps.insert(other_id);
                     }
                 }
             } else {
-                for other in &intersecting_others {
-                    if inner.sessions.contains_key(&other.mount_id) {
+                for &other_id in &intersecting_others {
+                    if inner.sessions.contains_key(&other_id) {
                         has_live_intersection = true;
-                        my_overlaps.insert(other.mount_id);
-                        let _ = self.trigger_recall_locked(&mut inner, other.mount_id, now, now_wall);
+                        my_overlaps.insert(other_id);
+                        let _ = self.trigger_recall_locked(&mut inner, other_id, now, now_wall);
                     }
                 }
-                for (&other_id, other_sess) in inner.sessions.iter_mut() {
-                    if other_id == req.mount_id {
-                        continue;
+                for &other_id in &my_overlaps {
+                    if let Some(other_sess) = inner.sessions.get_mut(&other_id) {
+                        if other_sess.overlapping_mounts.insert(req.mount_id) {
+                            other_sess.overlap_dirty = true;
+                        }
                     }
-                    if my_overlaps.contains(&other_id) {
-                        other_sess.overlapping_mounts.insert(req.mount_id);
-                    } else {
-                        other_sess.overlapping_mounts.remove(&req.mount_id);
+                }
+                for &old_id in &prev_overlaps {
+                    if !my_overlaps.contains(&old_id) {
+                        if let Some(other_sess) = inner.sessions.get_mut(&old_id) {
+                            if other_sess.overlapping_mounts.remove(&req.mount_id) {
+                                other_sess.overlap_dirty = true;
+                            }
+                        }
                     }
                 }
             }
@@ -1697,6 +2849,8 @@ impl CoherenceHub {
             let mut promoted = false;
             let mut session_table_changed = false;
             let init_seq = inner.seq;
+            let mut moved_root: Option<(u64, u64)> = None;
+            let mut inserted_new = false;
             let (mode, lease_epoch, recall_pending) =
                 if let Some(existing) = inner.sessions.get_mut(&req.mount_id) {
                     let prev_root_ino = existing.root_ino;
@@ -1708,6 +2862,7 @@ impl CoherenceHub {
                     existing.lease_ttl = ttl;
                     existing.last_seen = now;
                     existing.overlapping_mounts = my_overlaps;
+                    existing.overlap_dirty = false;
 
                     if has_live_intersection {
                         existing.last_conflict_ns = now_wall;
@@ -1735,10 +2890,10 @@ impl CoherenceHub {
                         existing.lease_epoch = self.alloc_epoch();
                         promoted = true;
                     }
-                    if existing.root_ino != prev_root_ino
-                        || existing.mode != prev_mode
-                        || overlaps_changed
-                    {
+                    if existing.root_ino != prev_root_ino {
+                        moved_root = Some((prev_root_ino, existing.root_ino));
+                        session_table_changed = true;
+                    } else if existing.mode != prev_mode || overlaps_changed {
                         session_table_changed = true;
                     }
                     (
@@ -1770,18 +2925,32 @@ impl CoherenceHub {
                             fenced_below_epoch: 0,
                             recall: None,
                             overlapping_mounts: my_overlaps,
+                            last_overlap_version: 0,
+                            overlap_dirty: false,
                             touched_foreign_subtree: false,
                             last_relevant_seq: init_seq,
                             relevant_seqs: VecDeque::new(),
                             relevant_overflow_seq: 0,
                         },
                     );
+                    inserted_new = true;
                     session_table_changed = true;
                     (mode, lease_epoch, false)
                 };
 
+            if inserted_new {
+                inner.index_insert(req.mount_id, root_ino);
+                inner.clear_pending_expired_mount(req.mount_id);
+            } else if let Some((old_r, new_r)) = moved_root {
+                inner.index_move(req.mount_id, old_r, new_r);
+            }
+
             if session_table_changed {
                 inner.sessions_version = inner.sessions_version.wrapping_add(1);
+            }
+            let updated_version = inner.sessions_version;
+            if let Some(sess) = inner.sessions.get_mut(&req.mount_id) {
+                sess.last_overlap_version = updated_version;
             }
 
             if promoted {
@@ -1956,74 +3125,135 @@ impl CoherenceHub {
         }
     }
 
-    /// Lock-order-safe periodic / on-demand idle re-promotion check supporting
-    /// multiple sessions on disjoint subtrees as well as a sole remaining session.
+    /// Lock-order-safe periodic idle re-promotion check supporting multiple
+    /// sessions on disjoint subtrees as well as a sole remaining session.
+    ///
+    /// - Lock-free O(1) fast path (~2 ns, 0 `inner.lock()`, 0 `fs.read()`)
+    ///   when no `SharedCoherent` session has `wants_single_writer == true &&
+    ///   overlapping_mounts.is_empty()` and no session has reached expiry.
+    /// - Never runs an O(N^2) nested `fs.is_ancestor` loop across all sessions.
     pub fn try_repromote_idle(&self, fs_cell: &FsCell) {
+        let now_pre = Instant::now();
+        let exp_ms = self.earliest_expiry_ms.load(Ordering::Acquire);
+        let maybe_expired = exp_ms != u64::MAX && self.instant_to_ms(now_pre) > exp_ms;
+        if self.repromotable_shared_sessions.load(Ordering::Acquire) == 0 && !maybe_expired {
+            return;
+        }
         let cooldown_ns = self.repromote_cooldown.as_nanos() as u64;
         for attempt in 0..MAX_TOCTOU_RETRIES {
             let now = Instant::now();
             let now_wall = now_ns();
             let last_ext = self.last_other_activity_ns.load(Ordering::Relaxed);
 
-            // Phase 1: snapshot `sessions_version` and session roots under coherence lock.
-            let (snap_version, snaps): (u64, Vec<SessionSnap>) = {
+            // Phase 1: check ONLY `SharedCoherent` sessions whose
+            // `wants_single_writer == true && overlapping_mounts.is_empty()`
+            // and whose cooldown has elapsed.
+            let (snap_version, candidates, by_root): (
+                u64,
+                Vec<(u64, u64)>,
+                HashMap<u64, Vec<u64>>,
+            ) = {
                 let Ok(mut inner) = self.inner.lock() else {
                     return;
                 };
-                self.expire_sessions_locked(&mut inner, now);
+                if self.instant_to_ms(now) > self.earliest_expiry_ms.load(Ordering::Acquire) {
+                    self.expire_sessions_locked(&mut inner, now);
+                }
                 if inner.sessions.len() == 1 {
                     self.maybe_repromote_sole_locked(&mut inner, now_wall);
                     return;
                 }
-                let has_candidate = inner.sessions.values().any(|s| {
-                    let ext_quiet = s.root_ino != 1
-                        || last_ext == 0
-                        || now_wall.saturating_sub(last_ext) >= cooldown_ns;
-                    s.mode == CoherenceMode::SharedCoherent
-                        && s.wants_single_writer
-                        && s.recall.is_none()
-                        && ext_quiet
-                        && (s.last_conflict_ns == 0
-                            || now_wall.saturating_sub(s.last_conflict_ns) >= cooldown_ns)
-                });
-                if !has_candidate {
+                let candidates: Vec<(u64, u64)> = inner
+                    .sessions
+                    .values()
+                    .filter(|s| {
+                        let ext_quiet = s.root_ino != 1
+                            || last_ext == 0
+                            || now_wall.saturating_sub(last_ext) >= cooldown_ns;
+                        s.mode == CoherenceMode::SharedCoherent
+                            && s.wants_single_writer
+                            && s.recall.is_none()
+                            && s.overlapping_mounts.is_empty()
+                            && ext_quiet
+                            && (s.last_conflict_ns == 0
+                                || now_wall.saturating_sub(s.last_conflict_ns) >= cooldown_ns)
+                    })
+                    .map(|s| (s.mount_id, s.root_ino))
+                    .collect();
+                if candidates.is_empty() {
                     return;
                 }
                 let snap_version = inner.sessions_version;
-                let list = inner
-                    .sessions
-                    .values()
-                    .map(|s| SessionSnap {
-                        mount_id: s.mount_id,
-                        root_ino: s.root_ino,
-                        mode: s.mode,
-                        wants_single_writer: s.wants_single_writer,
-                    })
-                    .collect();
-                (snap_version, list)
+                let by_root = inner.snapshot_roots_excluding(0);
+                (snap_version, candidates, by_root)
             };
 
-            // Phase 2: determine disjoint candidates under brief `fs.read()`.
-            let eligible: Vec<u64> = {
-                let Ok(fs) = fs_cell.read() else {
+            // Phase 2: verify ONLY the cooldown-elapsed `overlapping_mounts.is_empty()`
+            // candidates against the root-indexed session table under brief `fs.read()`.
+            // Cold ancestor inodes are point-read off-lock (`inner` is NOT held).
+            let (eligible, newly_overlapping): (Vec<u64>, Vec<(u64, Vec<u64>)>) = {
+                let ps = self.page_store.get().map(Arc::as_ref);
+                let mut cold_cache = ColdInodeCache::new();
+                let mut resolved: Option<(Vec<u64>, Vec<(u64, Vec<u64>)>)> = None;
+                for _ in 0..=crate::page_store::MAX_PAGE_FAULT_RETRIES {
+                    let phase2: Result<ColdAncestryOutcome<(Vec<u64>, Vec<(u64, Vec<u64>)>)>> =
+                        (|| {
+                            let Ok(fs) = fs_cell.read() else {
+                                return Err(Error::new(libc::EIO, "metadata lock poisoned"));
+                            };
+                            let mut eligible = Vec::with_capacity(candidates.len());
+                            let mut newly_overlapping = Vec::new();
+                            let mut cold_misses: Vec<ColdInodeMiss> = Vec::new();
+                            for &(cand_mid, cand_root) in &candidates {
+                                match Self::find_overlapping_mounts_by_root_with_cold(
+                                    &*fs,
+                                    &by_root,
+                                    cand_mid,
+                                    cand_root,
+                                    &mut cold_cache,
+                                    ps,
+                                )? {
+                                    ColdAncestryOutcome::Ready(overlaps) => {
+                                        if overlaps.is_empty() {
+                                            eligible.push(cand_mid);
+                                        } else {
+                                            newly_overlapping.push((cand_mid, overlaps));
+                                        }
+                                    }
+                                    ColdAncestryOutcome::ColdMisses(misses) => {
+                                        cold_misses.extend(misses);
+                                    }
+                                }
+                            }
+                            if !cold_misses.is_empty() {
+                                Self::dedup_cold_misses(&mut cold_misses);
+                                Ok(ColdAncestryOutcome::ColdMisses(cold_misses))
+                            } else {
+                                Ok(ColdAncestryOutcome::Ready((eligible, newly_overlapping)))
+                            }
+                        })();
+                    match phase2 {
+                        Ok(ColdAncestryOutcome::Ready(pair)) => {
+                            resolved = Some(pair);
+                            break;
+                        }
+                        Ok(ColdAncestryOutcome::ColdMisses(misses)) => {
+                            let Some(ps) = ps else {
+                                return;
+                            };
+                            if Self::populate_cold_cache(ps, &mut cold_cache, &misses).is_err() {
+                                return;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+                let Some(pair) = resolved else {
                     return;
                 };
-                snaps
-                    .iter()
-                    .filter(|cand| {
-                        cand.mode == CoherenceMode::SharedCoherent && cand.wants_single_writer
-                    })
-                    .filter(|cand| {
-                        !snaps.iter().any(|other| {
-                            other.mount_id != cand.mount_id
-                                && (fs.is_ancestor(cand.root_ino, other.root_ino)
-                                    || fs.is_ancestor(other.root_ino, cand.root_ino))
-                        })
-                    })
-                    .map(|cand| cand.mount_id)
-                    .collect()
+                pair
             };
-            if eligible.is_empty() {
+            if eligible.is_empty() && newly_overlapping.is_empty() {
                 return;
             }
 
@@ -2033,7 +3263,9 @@ impl CoherenceHub {
             let Ok(mut inner) = self.inner.lock() else {
                 return;
             };
-            self.expire_sessions_locked(&mut inner, now);
+            if self.instant_to_ms(now) > self.earliest_expiry_ms.load(Ordering::Acquire) {
+                self.expire_sessions_locked(&mut inner, now);
+            }
             if inner.sessions_version != snap_version {
                 if attempt + 1 < MAX_TOCTOU_RETRIES {
                     drop(inner);
@@ -2042,6 +3274,25 @@ impl CoherenceHub {
                 }
                 // Retries exhausted: safely stay `SharedCoherent`.
                 return;
+            }
+            let mut changed = false;
+            for (cand_mid, overlaps) in newly_overlapping {
+                for other_id in overlaps {
+                    if inner.sessions.contains_key(&other_id) {
+                        if let Some(s) = inner.sessions.get_mut(&cand_mid) {
+                            if s.overlapping_mounts.insert(other_id) {
+                                s.overlap_dirty = true;
+                                changed = true;
+                            }
+                        }
+                        if let Some(other) = inner.sessions.get_mut(&other_id) {
+                            if other.overlapping_mounts.insert(cand_mid) {
+                                other.overlap_dirty = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
             }
             let last_ext_now = self.last_other_activity_ns.load(Ordering::Relaxed);
             let mut promoted = Vec::new();
@@ -2053,6 +3304,7 @@ impl CoherenceHub {
                     if s.mode == CoherenceMode::SharedCoherent
                         && s.wants_single_writer
                         && s.recall.is_none()
+                        && s.overlapping_mounts.is_empty()
                         && ext_quiet
                         && (s.last_conflict_ns == 0
                             || now_wall.saturating_sub(s.last_conflict_ns) >= cooldown_ns)
@@ -2061,12 +3313,14 @@ impl CoherenceHub {
                         s.mode = CoherenceMode::SingleWriter;
                         s.lease_epoch = new_epoch;
                         promoted.push((mid, s.root_ino, new_epoch));
+                        changed = true;
                     }
                 }
             }
-            if !promoted.is_empty() {
-                inner.sessions_version = inner.sessions_version.wrapping_add(1);
+            if !changed {
+                return;
             }
+            inner.sessions_version = inner.sessions_version.wrapping_add(1);
             for (mid, root_ino, new_epoch) in promoted {
                 self.repromotions_total.fetch_add(1, Ordering::Relaxed);
                 self.push_event_locked(
@@ -2371,20 +3625,53 @@ impl CoherenceHub {
             return true;
         };
         let root_ino = sub.root_ino;
-        let proven_disjoint = if ev.parent_ino != 0 {
+        let has_cold = fs.has_cold_pages();
+        let proven_disjoint = if !has_cold {
+            if ev.parent_ino != 0 {
+                fs.inode(ev.parent_ino).is_ok()
+                    && !Self::subtree_intersects(&*fs, root_ino, ev.parent_ino, true)
+                    && (ev.ino == 0
+                        || fs.inode(ev.ino).is_err()
+                        || !Self::subtree_intersects(&*fs, root_ino, ev.ino, true))
+                    && match ev.replaced_ino {
+                        None | Some(0) => true,
+                        Some(r) => {
+                            fs.inode(r).is_err()
+                                || !Self::subtree_intersects(&*fs, root_ino, r, true)
+                        }
+                    }
+            } else if ev.ino != 0 {
+                fs.inode(ev.ino).is_ok() && !Self::subtree_intersects(&*fs, root_ino, ev.ino, true)
+            } else {
+                false
+            }
+        } else if ev.parent_ino != 0 {
             fs.inode(ev.parent_ino).is_ok()
-                && !Self::subtree_intersects(&*fs, root_ino, ev.parent_ino, true)
+                && Self::subtree_intersects_hot_only(&*fs, root_ino, ev.parent_ino, true)
+                    == Some(false)
                 && (ev.ino == 0
-                    || fs.inode(ev.ino).is_err()
-                    || !Self::subtree_intersects(&*fs, root_ino, ev.ino, true))
+                    || match fs.inode(ev.ino) {
+                        Ok(_) => {
+                            Self::subtree_intersects_hot_only(&*fs, root_ino, ev.ino, true)
+                                == Some(false)
+                        }
+                        Err(err) if err.is_page_fault() => false,
+                        Err(_) => true,
+                    })
                 && match ev.replaced_ino {
                     None | Some(0) => true,
-                    Some(r) => {
-                        fs.inode(r).is_err() || !Self::subtree_intersects(&*fs, root_ino, r, true)
-                    }
+                    Some(r) => match fs.inode(r) {
+                        Ok(_) => {
+                            Self::subtree_intersects_hot_only(&*fs, root_ino, r, true)
+                                == Some(false)
+                        }
+                        Err(err) if err.is_page_fault() => false,
+                        Err(_) => true,
+                    },
                 }
         } else if ev.ino != 0 {
-            fs.inode(ev.ino).is_ok() && !Self::subtree_intersects(&*fs, root_ino, ev.ino, true)
+            fs.inode(ev.ino).is_ok()
+                && Self::subtree_intersects_hot_only(&*fs, root_ino, ev.ino, true) == Some(false)
         } else {
             false
         };
@@ -2730,9 +4017,10 @@ impl CoherenceHub {
         }
     }
 
+    /// Lock-free Prometheus metrics formatter: reads atomic counters/gauges
+    /// with 0 acquisitions of `self.inner.lock()` and 0 heap allocations.
     pub fn metrics(&self, out: &mut String) {
         use std::fmt::Write as _;
-        let st = self.status();
         let _ = writeln!(
             out,
             concat!(
@@ -2746,17 +4034,44 @@ impl CoherenceHub {
                 "dtfs_coherence_fenced_epochs {}\n",
                 "dtfs_coherence_fenced_rejects_total {}"
             ),
-            st.current_seq,
-            st.active_single_writers,
-            st.total_sessions,
-            st.recalls_total,
-            st.recall_timeouts_total,
-            st.repromotions_total,
+            self.current_seq.load(Ordering::Relaxed),
+            self.active_single_writers.load(Ordering::Relaxed),
+            self.active_sessions.load(Ordering::Relaxed),
+            self.recalls_total.load(Ordering::Relaxed),
+            self.recall_timeouts_total.load(Ordering::Relaxed),
+            self.repromotions_total.load(Ordering::Relaxed),
             self.events_emitted_total.load(Ordering::Relaxed),
             self.fenced_count.load(Ordering::Relaxed),
             self.fenced_rejects_total.load(Ordering::Relaxed),
         );
     }
+}
+
+/// Expire lapsed coherence sessions and reap any gRPC-plane file handles
+/// leased to those expired mounts (preventing permanent `grpc_handles` leaks
+/// and server `EMFILE` for non-exclusive and root mounts).
+pub(crate) fn reclaim_expired_sessions(state: &State) -> usize {
+    let expired = state.coherence.expire_sessions();
+    let mounts: std::collections::BTreeSet<u64> = expired
+        .iter()
+        .copied()
+        .filter(|&mount| mount != 0)
+        .collect();
+    if !mounts.is_empty() {
+        match crate::reap_grpc_handles(state, &mounts) {
+            Ok(closed) if closed > 0 => {
+                eprintln!(
+                    "dtfs coherence expiry gRPC handle reclaim: closed={closed} mounts={mounts:?}"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!(
+                "dtfs coherence expiry gRPC handle reclaim failed errno={} detail={}",
+                error.code, error.message
+            ),
+        }
+    }
+    expired.len()
 }
 
 // ============================================================================
@@ -2807,7 +4122,6 @@ pub(crate) fn handle_coherence_control(
         ("GET", COHERENCE_EVENTS_PATH) => {
             let mount_id = parse_query_u64(raw_query, "mount_id");
             let since_seq = parse_query_u64(raw_query, "since_seq");
-            state.coherence.try_repromote_idle(&state.fs);
             let reply = state
                 .coherence
                 .poll_events_for_uid(mount_id, since_seq, uid)?;
@@ -2825,9 +4139,23 @@ pub(crate) fn handle_coherence_control(
 // Dedicated Async Tokio + Hyper 0.14 Listener (`coherence_listen` — P0-1)
 // ============================================================================
 
+/// Blocking thread-pool ceiling for `coherence_listen`.
+pub const COHERENCE_MAX_BLOCKING_THREADS: usize = 256;
+/// Maximum blocking threads `/direct/*` and `/direct/s3/*` may consume
+/// simultaneously, permanently reserving `64` blocking threads (plus all async
+/// worker threads) for `/coherence/{ack,heartbeat,lease,events,stream,status}`.
+pub const COHERENCE_DIRECT_BLOCKING_PERMITS: usize = 192;
+
 /// Runtime stack budget accounted in `MemoryLedger::new` when `coherence_listen` is enabled:
-/// 2 async worker threads + 64 blocking pool ceiling + 1 supervisor thread.
-pub const COHERENCE_RUNTIME_THREADS: u64 = 2 + 64 + 1;
+/// up to 16 async worker threads + 256 blocking pool ceiling + 1 supervisor thread.
+pub const COHERENCE_RUNTIME_THREADS: u64 = 16 + COHERENCE_MAX_BLOCKING_THREADS as u64 + 1;
+
+pub(crate) fn runtime_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .clamp(4, 16)
+}
 
 /// Bind and spawn the dedicated async `coherence_listen` server thread.
 pub(crate) fn start(addr: &str, state: Arc<State>, max_connections: usize) -> Result<()> {
@@ -2848,8 +4176,8 @@ pub(crate) fn start(addr: &str, state: Arc<State>, max_connections: usize) -> Re
     state.coherence.set_listen_addr(bound_addr.clone());
     std_listener.set_nonblocking(true)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(64)
+        .worker_threads(runtime_worker_threads())
+        .max_blocking_threads(COHERENCE_MAX_BLOCKING_THREADS)
         .enable_all()
         .build()?;
     let addr_owned = bound_addr;
@@ -2876,25 +4204,32 @@ pub(crate) async fn serve_coherence_listener(
     max_connections: usize,
 ) {
     let conn_sem = Arc::new(Semaphore::new(max_connections.max(1)));
+    let direct_blocking_sem = Arc::new(Semaphore::new(COHERENCE_DIRECT_BLOCKING_PERMITS));
     loop {
         let Ok((stream, _peer)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(5)).await;
             continue;
         };
         let _ = stream.set_nodelay(true);
+        crate::set_tcp_keepalive(&stream, 30, 10, 3);
         let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
             drop(stream);
             continue;
         };
         let st = Arc::clone(&state);
+        let direct_sem = Arc::clone(&direct_blocking_sem);
         tokio::spawn(async move {
             let _permit = permit;
             let svc = service_fn(move |req: HyperRequest<Body>| {
                 let st = Arc::clone(&st);
-                async move { Ok::<_, Infallible>(dispatch_coherence_http(st, req).await) }
+                let direct_sem = Arc::clone(&direct_sem);
+                async move {
+                    Ok::<_, Infallible>(dispatch_coherence_http(st, req, direct_sem).await)
+                }
             });
             let mut http = Http::new();
-            http.http1_header_read_timeout(Duration::from_secs(30))
+            http.http1_keep_alive(true)
+                .http1_header_read_timeout(Duration::from_secs(60))
                 .http2_keep_alive_interval(Some(Duration::from_secs(30)))
                 .http2_keep_alive_timeout(Duration::from_secs(20));
             let _ = http.serve_connection(stream, svc).await;
@@ -2980,17 +4315,9 @@ async fn read_bounded_body(
     ))
 }
 
-#[derive(serde::Deserialize)]
-struct CommitBatchWriteInoHint {
-    ino: u64,
-}
-
-#[derive(serde::Deserialize)]
-struct CommitBatchCoherenceHint {
-    #[serde(default)]
-    mount_id: u64,
-    #[serde(default)]
-    writes: Vec<CommitBatchWriteInoHint>,
+enum DirectBatchStage<T> {
+    Done(Vec<u8>),
+    WaitRecall(T, Vec<PendingRecallWait>, BodyBudgetGuard),
 }
 
 async fn send_stream_chunk(
@@ -3162,6 +4489,7 @@ async fn handle_ndjson_stream(
 async fn dispatch_coherence_http(
     state: Arc<State>,
     req: HyperRequest<Body>,
+    direct_blocking_sem: Arc<Semaphore>,
 ) -> HyperResponse<Body> {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
@@ -3251,131 +4579,244 @@ async fn dispatch_coherence_http(
             .get("x-dtfs-coherence-epoch")
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(0);
-        // Offload JSON parsing + `fs.read()` recall collection onto `spawn_blocking`
-        // so the 2-thread Tokio worker pool NEVER blocks on `fs` or large 8 MiB parses,
-        // then await recall completion asynchronously via `tokio::sync::Notify`.
-        let body = if path == DIRECT_READ_PLAN_BATCH_PATH {
-            if !state.coherence.needs_access_check() {
-                state.coherence.note_external_activity(caller_mount);
-                body
-            } else {
-                let st = Arc::clone(&state);
-                let (body, waits) = match tokio::task::spawn_blocking(
-                    move || -> Result<(Vec<u8>, Vec<PendingRecallWait>)> {
-                        let mut waits = Vec::new();
-                        if let Ok(parsed) = serde_json::from_slice::<
-                            dtfs_core::direct::DirectReadPlanBatchRequest,
-                        >(&body)
-                        {
-                            let mut seen = HashSet::new();
-                            for item in &parsed.reads {
-                                if seen.insert(item.ino) {
-                                    let mut w = st.coherence.collect_recalls_for_access(
-                                        &st.fs,
-                                        caller_mount,
-                                        item.ino,
-                                    )?;
-                                    waits.append(&mut w);
-                                }
-                            }
-                            if seen.is_empty() {
-                                st.coherence.note_external_activity(caller_mount);
-                            }
-                        }
-                        Ok((body, waits))
-                    },
-                )
-                .await
-                {
-                    Ok(Ok(pair)) => pair,
-                    Ok(Err(err)) => return error_http_response(&state, err),
-                    Err(_) => {
-                        return error_http_response(
-                            &state,
-                            Error::new(libc::EIO, "coherence recall worker panicked"),
-                        )
+        // Offload JSON parsing + batched `fs.read()` recall collection onto
+        // `spawn_blocking` gated by `direct_blocking_sem` (192 permits), leaving
+        // at least 64 blocking threads + all async workers permanently reserved
+        // for `/coherence/{ack,heartbeat,lease,events,stream,status}`.
+        //
+        // Parse `commit-batch` / `read-plan-batch` JSON ONCE: when no recall
+        // wait is needed (the 99.9% fast path), execute the metadata op inline
+        // in the same blocking task; when recall waits exist, drop the blocking
+        // thread + semaphore permit while awaiting `tokio::sync::Notify`, then
+        // pass the already-parsed struct directly to `direct_api`.
+        if path == DIRECT_COMMIT_BATCH_PATH {
+            let permit = match Arc::clone(&direct_blocking_sem).acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => {
+                    return error_http_response(
+                        &state,
+                        Error::new(libc::EIO, "direct blocking gate closed"),
+                    )
+                }
+            };
+            let st = Arc::clone(&state);
+            let id = account.id.clone();
+            let stage = match tokio::task::spawn_blocking(
+                move || -> Result<DirectBatchStage<dtfs_core::direct::DirectCommitBatchRequest>> {
+                    let _permit = permit;
+                    if !st.direct.enabled {
+                        return Err(Error::new(
+                            libc::EOPNOTSUPP,
+                            "direct-bos API is disabled on this server",
+                        ));
                     }
-                };
-                state.coherence.await_recalls_async(waits).await;
-                body
-            }
-        } else if path == DIRECT_COMMIT_BATCH_PATH {
-            let need_precheck = state.coherence.needs_access_check()
-                || state.coherence.active_root_sessions() > 0
-                || (header_coherence_epoch != 0
-                    && state.coherence.fenced_count.load(Ordering::Acquire) > 0);
-            if need_precheck {
-                let st = Arc::clone(&state);
-                let (body, waits) = match tokio::task::spawn_blocking(
-                    move || -> Result<(Vec<u8>, Vec<PendingRecallWait>)> {
-                        let mut waits = Vec::new();
-                        if let Ok(parsed) =
-                            serde_json::from_slice::<CommitBatchCoherenceHint>(&body)
-                        {
-                            if header_coherence_epoch != 0 {
-                                st.coherence
-                                    .check_fenced_epoch(parsed.mount_id, header_coherence_epoch)?;
+                    let parsed: dtfs_core::direct::DirectCommitBatchRequest =
+                        match serde_json::from_slice(&body) {
+                            Ok(req) => req,
+                            Err(_) => {
+                                st.direct
+                                    .metrics
+                                    .commit_batches
+                                    .fetch_add(1, Ordering::Relaxed);
+                                st.direct
+                                    .metrics
+                                    .commit_errors
+                                    .fetch_add(1, Ordering::Relaxed);
+                                return Err(Error::new(
+                                    libc::EINVAL,
+                                    "invalid direct commit-batch JSON",
+                                ));
                             }
-                            if !st.coherence.needs_access_check() {
-                                st.coherence.note_external_activity(parsed.mount_id);
-                            } else {
-                                let mut seen = HashSet::new();
-                                for w in &parsed.writes {
-                                    if seen.insert(w.ino) {
-                                        let mut w_recalls = st
-                                            .coherence
-                                            .collect_recalls_for_access(
-                                                &st.fs,
-                                                parsed.mount_id,
-                                                w.ino,
-                                            )?;
-                                        waits.append(&mut w_recalls);
-                                    }
-                                }
-                                if seen.is_empty() {
-                                    st.coherence.note_external_activity(parsed.mount_id);
-                                }
-                            }
-                        }
-                        Ok((body, waits))
-                    },
-                )
-                .await
-                {
-                    Ok(Ok(pair)) => pair,
-                    Ok(Err(err)) => return error_http_response(&state, err),
-                    Err(_) => {
-                        return error_http_response(
-                            &state,
-                            Error::new(libc::EIO, "coherence recall worker panicked"),
-                        )
+                        };
+                    drop(body);
+                    if header_coherence_epoch != 0 {
+                        st.coherence
+                            .check_fenced_epoch(parsed.mount_id, header_coherence_epoch)?;
                     }
-                };
-                state.coherence.await_recalls_async(waits).await;
-                body
-            } else {
-                body
+                    let waits = if !st.coherence.needs_access_check() {
+                        st.coherence.note_external_activity(parsed.mount_id);
+                        Vec::new()
+                    } else {
+                        let mut targets: Vec<u64> =
+                            parsed.writes.iter().map(|w| w.ino).collect();
+                        targets.sort_unstable();
+                        targets.dedup();
+                        st.coherence.collect_recalls_for_access_batch(
+                            &st.fs,
+                            parsed.mount_id,
+                            &targets,
+                        )?
+                    };
+                    if waits.is_empty() {
+                        let _budget_guard = budget_guard;
+                        let bytes = st.direct.commit_batch_parsed(
+                            &st,
+                            &parsed,
+                            header_coherence_epoch,
+                            &id,
+                        )?;
+                        Ok(DirectBatchStage::Done(bytes))
+                    } else {
+                        Ok(DirectBatchStage::WaitRecall(parsed, waits, budget_guard))
+                    }
+                },
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(err)) => return error_http_response(&state, err),
+                Err(_) => {
+                    return error_http_response(
+                        &state,
+                        Error::new(libc::EIO, "direct commit-batch worker panicked"),
+                    )
+                }
+            };
+            return match stage {
+                DirectBatchStage::Done(bytes) => json_http_response(200, bytes, None),
+                DirectBatchStage::WaitRecall(parsed, waits, budget_guard) => {
+                    state.coherence.await_recalls_async(waits).await;
+                    let permit = match Arc::clone(&direct_blocking_sem).acquire_owned().await {
+                        Ok(p) => p,
+                        Err(_) => {
+                            return error_http_response(
+                                &state,
+                                Error::new(libc::EIO, "direct blocking gate closed"),
+                            )
+                        }
+                    };
+                    let st = Arc::clone(&state);
+                    let id = account.id.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        let _budget_guard = budget_guard;
+                        st.direct
+                            .commit_batch_parsed(&st, &parsed, header_coherence_epoch, &id)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(bytes)) => json_http_response(200, bytes, None),
+                        Ok(Err(err)) => error_http_response(&state, err),
+                        Err(_) => error_http_response(
+                            &state,
+                            Error::new(libc::EIO, "direct worker panicked"),
+                        ),
+                    }
+                }
+            };
+        }
+
+        if path == DIRECT_READ_PLAN_BATCH_PATH {
+            let permit = match Arc::clone(&direct_blocking_sem).acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => {
+                    return error_http_response(
+                        &state,
+                        Error::new(libc::EIO, "direct blocking gate closed"),
+                    )
+                }
+            };
+            let st = Arc::clone(&state);
+            let id = account.id.clone();
+            let stage = match tokio::task::spawn_blocking(
+                move || -> Result<DirectBatchStage<dtfs_core::direct::DirectReadPlanBatchRequest>> {
+                    let _permit = permit;
+                    if !st.direct.enabled {
+                        return Err(Error::new(
+                            libc::EOPNOTSUPP,
+                            "direct-bos API is disabled on this server",
+                        ));
+                    }
+                    let parsed: dtfs_core::direct::DirectReadPlanBatchRequest =
+                        serde_json::from_slice(&body).map_err(|_| {
+                            Error::new(libc::EINVAL, "invalid direct read-plan-batch JSON")
+                        })?;
+                    drop(body);
+                    let waits = if !st.coherence.needs_access_check() {
+                        st.coherence.note_external_activity(caller_mount);
+                        Vec::new()
+                    } else {
+                        let mut targets: Vec<u64> =
+                            parsed.reads.iter().map(|item| item.ino).collect();
+                        targets.sort_unstable();
+                        targets.dedup();
+                        st.coherence.collect_recalls_for_access_batch(
+                            &st.fs,
+                            caller_mount,
+                            &targets,
+                        )?
+                    };
+                    if waits.is_empty() {
+                        let _budget_guard = budget_guard;
+                        let bytes = st.direct.read_plan_batch_parsed(&st, &parsed, &id)?;
+                        Ok(DirectBatchStage::Done(bytes))
+                    } else {
+                        Ok(DirectBatchStage::WaitRecall(parsed, waits, budget_guard))
+                    }
+                },
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(err)) => return error_http_response(&state, err),
+                Err(_) => {
+                    return error_http_response(
+                        &state,
+                        Error::new(libc::EIO, "direct read-plan worker panicked"),
+                    )
+                }
+            };
+            return match stage {
+                DirectBatchStage::Done(bytes) => json_http_response(200, bytes, None),
+                DirectBatchStage::WaitRecall(parsed, waits, budget_guard) => {
+                    state.coherence.await_recalls_async(waits).await;
+                    let permit = match Arc::clone(&direct_blocking_sem).acquire_owned().await {
+                        Ok(p) => p,
+                        Err(_) => {
+                            return error_http_response(
+                                &state,
+                                Error::new(libc::EIO, "direct blocking gate closed"),
+                            )
+                        }
+                    };
+                    let st = Arc::clone(&state);
+                    let id = account.id.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        let _budget_guard = budget_guard;
+                        st.direct.read_plan_batch_parsed(&st, &parsed, &id)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(bytes)) => json_http_response(200, bytes, None),
+                        Ok(Err(err)) => error_http_response(&state, err),
+                        Err(_) => error_http_response(
+                            &state,
+                            Error::new(libc::EIO, "direct worker panicked"),
+                        ),
+                    }
+                }
+            };
+        }
+
+        let permit = match Arc::clone(&direct_blocking_sem).acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => {
+                return error_http_response(
+                    &state,
+                    Error::new(libc::EIO, "direct blocking gate closed"),
+                )
             }
-        } else {
-            body
         };
         let st = Arc::clone(&state);
         let id = account.id.clone();
         let path_owned = path.clone();
         let res = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let _budget_guard = budget_guard;
             match path_owned.as_str() {
                 DIRECT_CHECK_DIGESTS_PATH => st.direct.check_digests(&st.fs, &body),
                 DIRECT_UPLOAD_LEASE_PATH => st.direct.upload_lease_for_uid(id.uid, &body),
-                DIRECT_COMMIT_BATCH_PATH => {
-                    let parsed: dtfs_core::direct::DirectCommitBatchRequest =
-                        serde_json::from_slice(&body).map_err(|_| {
-                            Error::new(libc::EINVAL, "invalid direct commit-batch JSON")
-                        })?;
-                    st.direct
-                        .commit_batch_parsed(&st, &parsed, header_coherence_epoch, &id)
-                }
-                DIRECT_READ_PLAN_BATCH_PATH => st.direct.read_plan_batch(&st.fs, &body, &id),
                 _ => unreachable!(),
             }
         })
@@ -3396,21 +4837,32 @@ async fn dispatch_coherence_http(
                 Err(err) => return error_http_response(&state, err),
             };
         // Async coherence recall outside `fs.lock()` (0 OS threads blocked during wait,
-        // and JSON parsing + `fs.read()` run on `spawn_blocking`!).
+        // and JSON parsing + `fs.read()` gated by `direct_blocking_sem`).
         let body = match direct_s3_api::ensure_coherence_async(
             Arc::clone(&state),
             path.clone(),
             body,
+            Arc::clone(&direct_blocking_sem),
         )
         .await
         {
             Ok(b) => b,
             Err(err) => return error_http_response(&state, err),
         };
+        let permit = match Arc::clone(&direct_blocking_sem).acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => {
+                return error_http_response(
+                    &state,
+                    Error::new(libc::EIO, "direct s3 blocking gate closed"),
+                )
+            }
+        };
         let st = Arc::clone(&state);
         let id = account.id.clone();
         let path_owned = path.clone();
         let res = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let _budget_guard = budget_guard;
             direct_s3_api::dispatch_after_coherence(&st, &path_owned, &body, &id)
         })
@@ -5345,7 +6797,10 @@ mod tests {
         let mut buf = String::new();
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline && !saw_recall {
-            let chunk = tokio::time::timeout(Duration::from_millis(500), body.data())
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1));
+            let chunk = tokio::time::timeout(remaining, body.data())
                 .await
                 .expect("stream chunk timeout waiting for RecallToShared")
                 .expect("stream ended unexpectedly")
@@ -5376,5 +6831,607 @@ mod tests {
             }
         }
         assert!(saw_recall, "real RecallToShared for pvc_b must still be delivered");
+    }
+
+    #[test]
+    fn expired_coherence_session_reaps_grpc_handles_without_leak() {
+        let dir = TempDir::new("coherence-expiry-reap");
+        let limits = Limits::default();
+        let backend = Arc::new(FileBackend::new(dir.0.join("obj")).unwrap());
+        let chunks = Arc::new(
+            Chunks::new(
+                dir.0.join("cache"),
+                backend,
+                limits.hot_bytes,
+                limits.disk_bytes,
+            )
+            .unwrap(),
+        );
+        let mut fs = Fs::new(chunks, limits.clone()).unwrap();
+        let root = Identity::root();
+        let d_ino = fs.create("/work", Kind::Dir, 0o755, &root, None).unwrap().ino;
+        let f1 = fs
+            .create("/work/f1.bin", Kind::File, 0o644, &root, None)
+            .unwrap()
+            .ino;
+        let f2 = fs
+            .create("/work/f2.bin", Kind::File, 0o644, &root, None)
+            .unwrap()
+            .ino;
+        let f3 = fs
+            .create("/work/f3.bin", Kind::File, 0o644, &root, None)
+            .unwrap()
+            .ino;
+        let base_live = fs.handles_live();
+        let fh1 = fs.open(f1, libc::O_RDONLY, &root).unwrap();
+        let fh2 = fs.open(f2, libc::O_RDONLY, &root).unwrap();
+        let fh3 = fs.open(f3, libc::O_RDONLY, &root).unwrap();
+
+        let state = Arc::new(test_support::state(fs, &limits));
+        // Mount 9001: non-exclusive root mount (SharedCoherent, never held an exclusive claim!).
+        state
+            .coherence
+            .register_or_renew_lease(
+                &state.fs,
+                &CoherenceLeaseRequest {
+                    mount_id: 9001,
+                    root_ino: 1,
+                    client_kind: CoherenceClientKind::Fuse,
+                    wants_single_writer: false,
+                    lease_ttl_secs: 30,
+                    release: false,
+                },
+                0,
+            )
+            .unwrap();
+        // Mount 9002: subtree mount on `/work`.
+        state
+            .coherence
+            .register_or_renew_lease(
+                &state.fs,
+                &CoherenceLeaseRequest {
+                    mount_id: 9002,
+                    root_ino: d_ino,
+                    client_kind: CoherenceClientKind::Fuse,
+                    wants_single_writer: true,
+                    lease_ttl_secs: 30,
+                    release: false,
+                },
+                0,
+            )
+            .unwrap();
+        {
+            let mut handles = state.grpc_handles.lock().unwrap();
+            handles.insert(fh1, (9001, root.clone()));
+            handles.insert(fh2, (9001, root.clone()));
+            handles.insert(fh3, (9002, root.clone()));
+        }
+        assert_eq!(state.fs.read().unwrap().handles_live(), base_live + 3);
+
+        // Case A: Direct expiry of non-exclusive root mount 9001 reaps fh1 & fh2, leaving 9002 intact.
+        {
+            let mut inner = state.coherence.inner.lock().unwrap();
+            inner.sessions.get_mut(&9001).unwrap().last_seen =
+                Instant::now() - Duration::from_secs(120);
+        }
+        let expired_a = reclaim_expired_sessions(&state);
+        assert_eq!(expired_a, 1);
+        assert_eq!(state.fs.read().unwrap().handles_live(), base_live + 1);
+        {
+            let handles = state.grpc_handles.lock().unwrap();
+            assert!(!handles.contains_key(&fh1));
+            assert!(!handles.contains_key(&fh2));
+            assert!(handles.contains_key(&fh3));
+        }
+
+        // Case B: Lazy expiry during `poll_events` queues 9002 in `pending_expired_mounts`
+        // so the subsequent `reclaim_expired_sessions` still reaps fh3 with ZERO handle leaks!
+        {
+            let mut inner = state.coherence.inner.lock().unwrap();
+            inner.sessions.get_mut(&9002).unwrap().last_seen =
+                Instant::now() - Duration::from_secs(120);
+        }
+        let _ = state.coherence.poll_events(0, 0);
+        assert_eq!(
+            state.coherence.active_sessions.load(Ordering::Acquire),
+            0,
+            "mount 9002 already lazily expired by poll_events"
+        );
+        let expired_b = reclaim_expired_sessions(&state);
+        assert_eq!(expired_b, 1);
+        assert_eq!(state.fs.read().unwrap().handles_live(), base_live);
+        assert_eq!(state.grpc_handles.lock().unwrap().len(), 0);
+
+        // No-op `expire_sessions()` returns empty and performs ZERO snapshot rebuilds.
+        let rebuilds_before = state.coherence.snapshot_rebuilds_total();
+        assert!(state.coherence.expire_sessions().is_empty());
+        assert_eq!(state.coherence.snapshot_rebuilds_total(), rebuilds_before);
+    }
+
+    #[test]
+    fn massive_1000_mounts_heartbeat_fast_path_and_recall_isolation() {
+        let dir = TempDir::new("massive-1000-mounts");
+        let limits = Limits::default();
+        let backend = Arc::new(FileBackend::new(dir.0.join("obj")).unwrap());
+        let chunks = Arc::new(
+            Chunks::new(
+                dir.0.join("cache"),
+                backend,
+                limits.hot_bytes,
+                limits.disk_bytes,
+            )
+            .unwrap(),
+        );
+        let mut fs = Fs::new(chunks, limits).unwrap();
+        let root = Identity::root();
+        let _csidata = fs
+            .create("/.csidata", Kind::Dir, 0o755, &root, None)
+            .unwrap()
+            .ino;
+
+        const MOUNTS: usize = 1_000;
+        let mut pvc_inos = Vec::with_capacity(MOUNTS);
+        let mut sub_inos = Vec::with_capacity(MOUNTS);
+        let mut file_inos = Vec::with_capacity(MOUNTS);
+        for i in 0..MOUNTS {
+            let pvc = fs
+                .create(&format!("/.csidata/pvc-{i:04}"), Kind::Dir, 0o755, &root, None)
+                .unwrap()
+                .ino;
+            let sub = fs
+                .create(
+                    &format!("/.csidata/pvc-{i:04}/sub"),
+                    Kind::Dir,
+                    0o755,
+                    &root,
+                    None,
+                )
+                .unwrap()
+                .ino;
+            let file = fs
+                .create(
+                    &format!("/.csidata/pvc-{i:04}/sub/a.txt"),
+                    Kind::File,
+                    0o644,
+                    &root,
+                    None,
+                )
+                .unwrap()
+                .ino;
+            pvc_inos.push(pvc);
+            sub_inos.push(sub);
+            file_inos.push(file);
+        }
+        let fs_cell = Arc::new(FsCell::new(fs));
+        let hub = Arc::new(CoherenceHub::with_timeouts(
+            Duration::from_millis(500),
+            Duration::from_millis(5_000),
+        ));
+
+        // 1. Register 1,000 disjoint PVC mounts -> all 1,000 immediately get SingleWriter.
+        for i in 0..MOUNTS {
+            let mid = (i + 1) as u64;
+            let lease = hub
+                .register_or_renew_lease(
+                    &fs_cell,
+                    &CoherenceLeaseRequest {
+                        mount_id: mid,
+                        root_ino: pvc_inos[i],
+                        client_kind: CoherenceClientKind::Fuse,
+                        wants_single_writer: true,
+                        lease_ttl_secs: 60,
+                        release: false,
+                    },
+                    1000,
+                )
+                .unwrap();
+            assert_eq!(lease.mode, CoherenceMode::SingleWriter);
+        }
+        assert_eq!(hub.active_single_writers(), MOUNTS as u64);
+        assert!(hub.all_sessions_disjoint());
+
+        // 2. Routine heartbeats take the O(1) fast path with ZERO `fs.read()` and
+        //    ZERO `sync_gauges_locked()` / snapshot rebuilds!
+        //    Holding exclusive `fs_cell.lock()` here proves no heartbeat ever touches `fs`!
+        let rebuilds_before = hub.snapshot_rebuilds_total();
+        let fast_before = hub.heartbeat_fast_paths_total();
+        {
+            let _exclusive_fs_guard = fs_cell.lock().unwrap();
+            let t0 = Instant::now();
+            for i in 0..MOUNTS {
+                let mid = (i + 1) as u64;
+                let hb = hub
+                    .register_or_renew_lease(
+                        &fs_cell,
+                        &CoherenceLeaseRequest {
+                            mount_id: mid,
+                            root_ino: pvc_inos[i],
+                            client_kind: CoherenceClientKind::Fuse,
+                            wants_single_writer: true,
+                            lease_ttl_secs: 60,
+                            release: false,
+                        },
+                        1000,
+                    )
+                    .unwrap();
+                assert_eq!(hb.mode, CoherenceMode::SingleWriter);
+                assert!(!hb.recall_pending);
+            }
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "1,000 routine heartbeats must be sub-millisecond each, total took {elapsed:?}"
+            );
+            // Periodic `try_repromote_idle()` with 1,000 SingleWriters ALSO never touches `fs`!
+            hub.try_repromote_idle(&fs_cell);
+            // No-op `expire_sessions()` performs ZERO snapshot rebuilds!
+            assert!(hub.expire_sessions().is_empty());
+        }
+        assert_eq!(
+            hub.heartbeat_fast_paths_total(),
+            fast_before + MOUNTS as u64,
+            "all 1,000 routine heartbeats must hit the O(1) fast path"
+        );
+        assert_eq!(
+            hub.snapshot_rebuilds_total(),
+            rebuilds_before,
+            "routine heartbeats and no-op expire_sessions must do 0 snapshot rebuilds"
+        );
+
+        // 3. Lock-free `metrics()`: holding `hub.inner.lock()` proves 0 inner lock acquisitions!
+        {
+            let _inner_guard = hub.inner.lock().unwrap();
+            let mut text = String::new();
+            hub.metrics(&mut text);
+            assert!(text.contains("dtfs_coherence_sessions_active 1000\n"));
+            assert!(text.contains("dtfs_coherence_active_single_writers 1000\n"));
+        }
+
+        // 4. O(depth) recall isolation across 1,000 mounts:
+        //    - Disjoint access on own PVC triggers 0 recalls and 0 Phase 3 locks.
+        let p3_before = hub.phase3_locks_total();
+        for i in [0, 42, 500, 999] {
+            let waits = hub
+                .collect_recalls_for_access(&fs_cell, (i + 1) as u64, file_inos[i])
+                .unwrap();
+            assert!(waits.is_empty());
+        }
+        assert_eq!(hub.phase3_locks_total(), p3_before);
+
+        //    - Cross-PVC access on pvc-0042 recalls ONLY mount 43, never the other 999!
+        let waits = hub
+            .collect_recalls_for_access(&fs_cell, 1, file_inos[42])
+            .unwrap();
+        assert_eq!(waits.len(), 1);
+        assert_eq!(waits[0].mount_id, 43);
+        hub.ack_recall(43, 1000, waits[0].target_epoch, true)
+            .unwrap();
+        assert_eq!(hub.active_single_writers(), (MOUNTS - 1) as u64);
+
+        //    - Overlapping nested mount on `pvc-0099/sub` recalls ONLY mount 100, and
+        //      the 998 unrelated disjoint mounts STILL hit the O(1) heartbeat fast path!
+        let nested = hub
+            .register_or_renew_lease(
+                &fs_cell,
+                &CoherenceLeaseRequest {
+                    mount_id: 2001,
+                    root_ino: sub_inos[99],
+                    client_kind: CoherenceClientKind::Fuse,
+                    wants_single_writer: true,
+                    lease_ttl_secs: 60,
+                    release: false,
+                },
+                1000,
+            )
+            .unwrap();
+        assert_eq!(nested.mode, CoherenceMode::SharedCoherent);
+        let evs_100 = hub.poll_events(100, 0);
+        assert!(evs_100
+            .events
+            .iter()
+            .any(|e| e.kind == CoherenceEventKind::RecallToShared && e.target_mount_id == 100));
+
+        let fast_after_nested = hub.heartbeat_fast_paths_total();
+        {
+            let _exclusive_fs_guard = fs_cell.lock().unwrap();
+            let hb_disjoint = hub
+                .register_or_renew_lease(
+                    &fs_cell,
+                    &CoherenceLeaseRequest {
+                        mount_id: 501,
+                        root_ino: pvc_inos[500],
+                        client_kind: CoherenceClientKind::Fuse,
+                        wants_single_writer: true,
+                        lease_ttl_secs: 60,
+                        release: false,
+                    },
+                    1000,
+                )
+                .unwrap();
+            assert_eq!(hb_disjoint.mode, CoherenceMode::SingleWriter);
+        }
+        assert_eq!(hub.heartbeat_fast_paths_total(), fast_after_nested + 1);
+    }
+
+    #[tokio::test]
+    async fn commit_batch_single_parse_batched_recall_and_http_keepalive() {
+        use dtfs_core::{
+            direct::{
+                DirectCommitBatchReply, DirectCommitBatchRequest, DirectMtimeMode,
+                DirectStorageLayout, DirectWriteCommit, DIRECT_MAX_PACK_BYTES,
+                DIRECT_MIN_GC_GRACE_SECS,
+            },
+            model::CHUNK,
+            storage::digest,
+        };
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let dir = TempDir::new("commit-batch-recall");
+        let limits = Limits::default();
+        let backend = Arc::new(FileBackend::new(dir.0.join("obj")).unwrap());
+        let chunks = Arc::new(
+            Chunks::new(
+                dir.0.join("cache"),
+                backend,
+                limits.hot_bytes,
+                limits.disk_bytes,
+            )
+            .unwrap(),
+        );
+        let mut fs = Fs::new(chunks, limits.clone()).unwrap();
+        let root = Identity::root();
+        let _csidata = fs
+            .create("/.csidata", Kind::Dir, 0o755, &root, None)
+            .unwrap()
+            .ino;
+        let pvc_a = fs
+            .create("/.csidata/pvc-a", Kind::Dir, 0o755, &root, None)
+            .unwrap()
+            .ino;
+        let pvc_b = fs
+            .create("/.csidata/pvc-b", Kind::Dir, 0o755, &root, None)
+            .unwrap()
+            .ino;
+        let mut files_a = Vec::with_capacity(32);
+        for i in 0..32 {
+            let ino = fs
+                .create(
+                    &format!("/.csidata/pvc-a/f{i:02}.bin"),
+                    Kind::File,
+                    0o644,
+                    &root,
+                    None,
+                )
+                .unwrap()
+                .ino;
+            files_a.push(ino);
+        }
+        let _file_b = fs
+            .create("/.csidata/pvc-b/other.bin", Kind::File, 0o644, &root, None)
+            .unwrap()
+            .ino;
+
+        let mut state = test_support::state(fs, &limits);
+        state.coherence = Arc::new(CoherenceHub::with_timeouts(
+            Duration::from_millis(800),
+            Duration::from_millis(5_000),
+        ));
+        state.direct = direct_api::DirectApi::new(
+            true,
+            true,
+            DirectStorageLayout {
+                layout_epoch: 1,
+                chunk_bytes: CHUNK,
+                max_pack_bytes: DIRECT_MAX_PACK_BYTES,
+                gc_grace_seconds: DIRECT_MIN_GC_GRACE_SECS,
+                metadata_only: true,
+                targets: Vec::new(),
+                local_backend: None,
+            },
+        );
+        state.accounts.push(crate::Account {
+            username: "root".into(),
+            password: "pw".into(),
+            token: Some("root-tok".into()),
+            s3_secret: None,
+            id: Identity::root(),
+        });
+        let state = Arc::new(state);
+
+        // Register mount 601 (pvc-a) and mount 602 (pvc-b) as disjoint SingleWriters.
+        for (mid, rino) in [(601, pvc_a), (602, pvc_b)] {
+            let rep = state
+                .coherence
+                .register_or_renew_lease(
+                    &state.fs,
+                    &CoherenceLeaseRequest {
+                        mount_id: mid,
+                        root_ino: rino,
+                        client_kind: CoherenceClientKind::Fuse,
+                        wants_single_writer: true,
+                        lease_ttl_secs: 60,
+                        release: false,
+                    },
+                    0,
+                )
+                .unwrap();
+            assert_eq!(rep.mode, CoherenceMode::SingleWriter);
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_state = Arc::clone(&state);
+        let server = tokio::spawn(async move {
+            serve_coherence_listener(listener, server_state, 64).await;
+        });
+
+        // Build a commit-batch with 64 writes (2 chunks each across 32 files in pvc-a) from mount 0.
+        let d = digest(b"batched-direct-write-payload");
+        let mut writes = Vec::with_capacity(64);
+        for &ino in &files_a {
+            for ci in 0..2u64 {
+                writes.push(DirectWriteCommit {
+                    ino,
+                    chunk_index: ci,
+                    chunk_len: 28,
+                    file_size: (ci + 1) * CHUNK as u64,
+                    exact_size: false,
+                    digest: d.clone(),
+                    mtime_mode: DirectMtimeMode::Now,
+                    mtime_ns: 0,
+                });
+            }
+        }
+        let commit_body = serde_json::to_vec(&DirectCommitBatchRequest {
+            mount_id: 0,
+            claim_epoch: 0,
+            lease_id: None,
+            packs: vec![],
+            standalone_digests: vec![d.clone()],
+            writes,
+        })
+        .unwrap();
+
+        // Launch commit-batch concurrently -> must batch all 64 writes into ONE recall on mount 601!
+        let commit_task = tokio::spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let head = format!(
+                "POST {DIRECT_COMMIT_BATCH_PATH} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer root-tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                commit_body.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&commit_body).await.unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let status: u16 = std::str::from_utf8(&raw[..split])
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (status, raw[split + 4..].to_vec())
+        });
+
+        // Poll mount 601 for RecallToShared and ACK over the SAME coherence_listen port!
+        let mut recall_epoch = 0;
+        for _ in 0..100 {
+            let evs = state.coherence.poll_events(601, 0);
+            if let Some(r) = evs
+                .events
+                .iter()
+                .find(|e| e.kind == CoherenceEventKind::RecallToShared)
+            {
+                recall_epoch = r.lease_epoch;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_ne!(recall_epoch, 0, "mount 601 must be recalled by commit-batch");
+        assert_eq!(
+            state.coherence.status().recalls_total,
+            1,
+            "64 writes across 32 files in pvc-a must trigger exactly 1 batched recall"
+        );
+        // Disjoint mount 602 on pvc-b must remain untouched SingleWriter!
+        let st_mid = state.coherence.status();
+        let sess_602 = st_mid.sessions.iter().find(|s| s.mount_id == 602).unwrap();
+        assert_eq!(sess_602.mode, CoherenceMode::SingleWriter);
+        assert!(!sess_602.recall_pending);
+
+        let ack_body = serde_json::to_vec(&CoherenceAckRequest {
+            mount_id: 601,
+            lease_epoch: recall_epoch,
+            flushed: true,
+        })
+        .unwrap();
+        let mut ack_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let ack_head = format!(
+            "POST {COHERENCE_ACK_PATH} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer root-tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            ack_body.len()
+        );
+        ack_stream.write_all(ack_head.as_bytes()).await.unwrap();
+        ack_stream.write_all(&ack_body).await.unwrap();
+        let mut ack_raw = Vec::new();
+        ack_stream.read_to_end(&mut ack_raw).await.unwrap();
+        assert!(std::str::from_utf8(&ack_raw).unwrap().starts_with("HTTP/1.1 200"));
+
+        let (commit_status, commit_resp) = commit_task.await.unwrap();
+        assert_eq!(commit_status, 200);
+        let commit_reply: DirectCommitBatchReply = serde_json::from_slice(&commit_resp).unwrap();
+        assert_eq!(commit_reply.committed, 64);
+        assert_eq!(commit_reply.failed, 0);
+
+        // Verify HTTP/1.1 keep-alive connection reuse: send 3 requests on ONE TCP connection!
+        let ka_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (ka_read, mut ka_write) = ka_stream.into_split();
+        let mut ka_reader = BufReader::new(ka_read);
+        let hb_body = serde_json::to_vec(&CoherenceLeaseRequest {
+            mount_id: 602,
+            root_ino: pvc_b,
+            client_kind: CoherenceClientKind::Fuse,
+            wants_single_writer: true,
+            lease_ttl_secs: 60,
+            release: false,
+        })
+        .unwrap();
+        let invalid_commit = b"{not-valid-json".to_vec();
+        let batches_before = state.direct.metrics.commit_batches.load(Ordering::Relaxed);
+        let errors_before = state.direct.metrics.commit_errors.load(Ordering::Relaxed);
+
+        let ka_requests: [(&str, &str, &[u8], u16); 3] = [
+            ("POST", COHERENCE_HEARTBEAT_PATH, &hb_body, 200),
+            ("POST", DIRECT_COMMIT_BATCH_PATH, &invalid_commit, 400),
+            ("GET", COHERENCE_STATUS_PATH, b"", 200),
+        ];
+        for (method, path, body, expected_status) in ka_requests {
+            let head = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer root-tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                body.len()
+            );
+            ka_write.write_all(head.as_bytes()).await.unwrap();
+            if !body.is_empty() {
+                ka_write.write_all(body).await.unwrap();
+            }
+            let mut status_line = String::new();
+            ka_reader.read_line(&mut status_line).await.unwrap();
+            let status: u16 = status_line
+                .split_whitespace()
+                .nth(1)
+                .expect("HTTP status")
+                .parse()
+                .unwrap();
+            assert_eq!(status, expected_status, "keep-alive {method} {path}");
+            let mut content_len: usize = 0;
+            loop {
+                let mut hdr = String::new();
+                ka_reader.read_line(&mut hdr).await.unwrap();
+                if hdr == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = hdr.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut resp_body = vec![0u8; content_len];
+            ka_reader.read_exact(&mut resp_body).await.unwrap();
+        }
+        assert_eq!(
+            state.direct.metrics.commit_batches.load(Ordering::Relaxed),
+            batches_before + 1,
+            "invalid commit-batch JSON must be parsed and counted exactly once"
+        );
+        assert_eq!(
+            state.direct.metrics.commit_errors.load(Ordering::Relaxed),
+            errors_before + 1
+        );
+
+        server.abort();
     }
 }

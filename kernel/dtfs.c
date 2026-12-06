@@ -23407,4 +23407,4 @@ module_exit(dtfs_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("DTFS contributors");
 MODULE_DESCRIPTION("DTFS native TCP filesystem; dedicated-node validation required");
-MODULE_VERSION("0.2.1");
+MODULE_VERSION("0.2.1-rc1");

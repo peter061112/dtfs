@@ -1,6 +1,6 @@
 [package]
 name = "dtfs-bpf-agent"
-version = "0.2.1"
+version = "0.2.1-rc1"
 edition = "2021"
 license = "Apache-2.0"
 

@@ -65,6 +65,10 @@ impl Args {
                 words = vec!["help".into()];
                 break;
             }
+            if arg == "--version" || arg == "-V" {
+                words = vec!["version".into()];
+                break;
+            }
             if let Some(option) = arg.strip_prefix("--") {
                 let (key, inline) = match option.split_once('=') {
                     Some((key, value)) => (key, Some(value.to_owned())),
@@ -1564,6 +1568,10 @@ fn run(args: Args) -> Result<()> {
     let command = args.words.first().map(String::as_str).unwrap_or("help");
     if command == "help" {
         print!("{USAGE}");
+        return Ok(());
+    }
+    if command == "version" {
+        println!("dtfs {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     let driver = args.opt("driver", "fuse");

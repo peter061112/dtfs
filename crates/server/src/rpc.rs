@@ -1,7 +1,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use dtfs_core::{
     fs::{Fs, RemoveTreeProgress},
-    model::{Acl, Identity, Kind, Stat},
+    model::{Acl, Identity, Inode, Kind, Stat},
     Error, Result,
 };
 use serde_json::{json, Value};
@@ -34,11 +34,9 @@ pub fn stat(fs: &Fs, args: &Value, id: &Identity) -> Result<Stat> {
     fs.stat(inode(fs, args, id, false)?)
 }
 
-/// Read only already-stored xattr bytes under `&Fs` without ever triggering
-/// server-side BOS data reads (`compute_lazy_sha256_digest`). Used for
-/// non-digest xattrs and for `user.sha256` when `metadata_only=true`.
-pub(crate) fn stored_xattr(fs: &Fs, ino: u64, name: &str, id: &Identity) -> Result<Vec<u8>> {
-    let n = fs.inode(ino)?;
+/// Read only already-stored xattr bytes from an already-resolved `Inode`
+/// (hot in RAM or point-read off-lock from a cold page).
+pub(crate) fn stored_xattr_from_inode(n: &Inode, name: &str, id: &Identity) -> Result<Vec<u8>> {
     if id.uid != n.stat.uid {
         n.acl.check(id, 4)?;
     }
@@ -46,6 +44,13 @@ pub(crate) fn stored_xattr(fs: &Fs, ino: u64, name: &str, id: &Identity) -> Resu
         .get(name)
         .cloned()
         .ok_or_else(|| Error::new(libc::ENODATA, "attribute missing"))
+}
+
+/// Read only already-stored xattr bytes under `&Fs` without ever triggering
+/// server-side BOS data reads (`compute_lazy_sha256_digest`). Used for
+/// non-digest xattrs and for `user.sha256` when `metadata_only=true`.
+pub(crate) fn stored_xattr(fs: &Fs, ino: u64, name: &str, id: &Identity) -> Result<Vec<u8>> {
+    stored_xattr_from_inode(fs.inode(ino)?, name, id)
 }
 
 pub(crate) fn stored_xattr_get(fs: &Fs, args: &Value, id: &Identity) -> Result<Value> {
@@ -199,15 +204,12 @@ pub(crate) fn remove_tree_chunked(
 ) -> Result<Value> {
     reserved_root_guard("remove_tree", a)?;
     let path = string(a, "path")?;
-    let (root_ino, parent_ino, name) = {
-        let fs = state.fs.read()?;
-        fs.resolve_remove_tree(path, id)?
-    };
+    let (root_ino, parent_ino, name) =
+        state.fs_read_faultable(|fs| fs.resolve_remove_tree(path, id))?;
     loop {
-        let progress = {
-            let mut fs = state.fs.lock()?;
-            fs.remove_tree_chunk(root_ino, parent_ino, &name, REMOVE_TREE_CHUNK_OPS, id)?
-        };
+        let progress = state.fs_write_faultable(|fs| {
+            fs.remove_tree_chunk(root_ino, parent_ino, &name, REMOVE_TREE_CHUNK_OPS, id)
+        })?;
         match progress {
             RemoveTreeProgress::Done { .. } => return Ok(json!({})),
             RemoveTreeProgress::InProgress { .. } => {
@@ -436,7 +438,7 @@ pub fn dispatch_with(
   "fsync"=>{if let Some(fh)=a.get("fh").and_then(Value::as_u64).filter(|v|*v!=0){fs.handle_inode(fh,id,true).or_else(|_|fs.handle_inode(fh,id,false))?;}else{let i=inode(fs,a,id,false)?;fs.inode(i)?.acl.check(id,2).or_else(|_|fs.inode(i)?.acl.check(id,4))?;}fs.sync()?;Ok(json!({"durable":true,"generation":fs.durable_generation()}))},
   "clone"=>Ok(json!(fs.clone_tree(string(a,"source")?,string(a,"target")?,id)?)),
   "snapshot"=>{let s=fs.snapshot_deferred(string(a,"path")?,string(a,"name")?,id)?;Ok(json!({"name":s.name,"path":s.path,"created_ns":s.created_ns,"durable":true}))},
-  "snapshots"=>Ok(Value::Array(fs.snapshots.values().filter(|s|s.tree.inodes.get(&s.root).is_some_and(|n|n.acl.check(id,4).is_ok())).map(|s|snapshot_entry(fs,s)).collect())),
+  "snapshots"=>Ok(Value::Array(fs.snapshots.values().filter(|s|s.tree.inodes.get(&s.root).map_or_else(||id.uid==0&&s.tree.inodes.cold_page_digest(s.root>>dtfs_core::model::INODE_PAGE_SHIFT).is_some(),|n|n.acl.check(id,4).is_ok())).map(|s|snapshot_entry(fs,s)).collect())),
   "snapshot_delete"=>{drop(fs.delete_snapshot_deferred(string(a,"name")?,id)?);Ok(json!({}))},
   "acl_get"=>{let n=fs.inode(inode(fs,a,id,false)?)?;n.acl.check(id,4)?;Ok(json!(n.acl))},
   "acl_set"=>{let acl:Acl=serde_json::from_value(a.get("acl").cloned().ok_or_else(||Error::new(libc::EINVAL,"missing acl"))?)?;fs.set_acl(inode(fs,a,id,false)?,acl,id)?;Ok(json!({}))},

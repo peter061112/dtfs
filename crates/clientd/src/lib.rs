@@ -89,8 +89,12 @@ pub fn spawn_background_flusher(
     let flush_threshold = engine.flush_dirty_bytes();
     tokio::spawn(async move {
         let mut last_active_at = Instant::now();
+        let mut last_maintenance_at = Instant::now();
+        let mut last_malloc_trim_at = Instant::now();
         let mut pool_trimmed_since_active = true;
         let mut tasks: tokio::task::JoinSet<dtfs_core::Result<bool>> = tokio::task::JoinSet::new();
+        const BG_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(15);
+        const BG_MALLOC_TRIM_INTERVAL: Duration = Duration::from_secs(30);
 
         let spawn_one = |tasks: &mut tokio::task::JoinSet<dtfs_core::Result<bool>>,
                          eng: &Arc<write_buf::DataEngine>| {
@@ -101,6 +105,19 @@ pub fn spawn_background_flusher(
         loop {
             if *shutdown.borrow() {
                 break;
+            }
+            // Periodic memory-governance maintenance & throttled glibc heap trim even under
+            // continuous non-idle write traffic (prevents 8h+ arena fragmentation & stale queues).
+            let now_loop = Instant::now();
+            if now_loop.saturating_duration_since(last_maintenance_at) >= BG_MAINTENANCE_INTERVAL {
+                engine.run_maintenance();
+                last_maintenance_at = now_loop;
+                if now_loop.saturating_duration_since(last_malloc_trim_at)
+                    >= BG_MALLOC_TRIM_INTERVAL
+                {
+                    maybe_malloc_trim();
+                    last_malloc_trim_at = now_loop;
+                }
             }
             let sleep_dur = engine.bg_flush_sleep_hint(interval);
             if tasks.is_empty() {
@@ -127,6 +144,7 @@ pub fn spawn_background_flusher(
                             // once burst traffic drains cleanly.
                             engine.trim_buf_pool();
                             maybe_malloc_trim();
+                            last_malloc_trim_at = Instant::now();
                             pool_trimmed_since_active = true;
                         }
                     }

@@ -27,20 +27,22 @@ storage.
   remounts, and invalidated authoritatively by the server before any mutation
   acknowledgement—cutting cold-start read traffic by **97.3%** and beating even
   cold local NVMe `ext4` by up to **1.495x** on an 83,680-file Bazel workspace.
-- **Client-Direct Object Storage Bypass (`dtfs-clientd`) & Pure-Metadata Server**:
+- **Client-Direct Object Storage Bypass (`dtfs-clientd`) & 10B Cold-Metadata Pure-Metadata Server**:
   Splits data-plane I/O directly to S3-compatible multi-bucket object storage
   with zero-copy flush pools, fused pack hashing, client-side SHA-256
-  deduplication, CAS write admission, and pure-metadata server authority
-  (`metadata_only`, `direct_bos`) featuring COW `InodeMap`, 104B `InodeMeta`
-  RSS compaction, lock-free `CoherenceHub`, sub-10ms checkpoint locks, and
-  bounded chunked zombie reaping.
+  deduplication, CAS write admission, and a 10B-inode tiered cold-metadata
+  server (`DTFSC003`, 2-tier COW `InodeMap` + `ColdPageDirectory`, binary
+  `DTFSPG02`/`DTFSLZ02` V2 zero-lock single-inode point-read `RawPageCache`,
+  sharded `DTFSPR01` pack-ref blobs, lock-free `CoherenceHub`, sub-10ms
+  checkpoint locks, and bounded chunked zombie reaping).
 - **High-Performance Userspace FUSE v2 (`dtfs-fuse`)**:
   Linux 6.x userspace FUSE v2 client with `/dev/fuse` `io_uring` transport,
   `splice` zero-copy, embedded Direct-S3/BOS data plane, adaptive coherence
-  streaming with recall flush, inline sync fast-paths, `KILLPRIV_V2`, and
-  zero-JSON gRPC metadata—requiring no kernel headers or `.ko` module loading
-  while keeping v1 fallback profiles (`compatible`, `isolated-cache`,
-  `isolated-writeback`).
+  streaming with recall flush, inline sync fast-paths, `KILLPRIV_V2`,
+  zero-JSON gRPC metadata, and proactive kernel dentry eviction
+  (`DTFS_FUSE_MAX_PINNED_INODES`) for long-running memory stability—requiring
+  no kernel headers or `.ko` module loading while keeping v1 fallback profiles
+  (`compatible`, `isolated-cache`, `isolated-writeback`).
 - **Unified Standard S3 Gateway (`dtfs-s3`)**:
   S3-compatible gateway backed by the same DTFS namespace and Direct-S3 data
   plane with cross-client coherence across Kernel, FUSE v2, and S3 clients,

@@ -349,7 +349,7 @@ mod tests {
     fn the_kep_dialect_is_part_of_the_layout_identity() {
         let data = layout();
         let native = identity(data.clone()).unwrap();
-        let mut config: LayoutConfig = serde_json::from_value(data).unwrap();
+        let config: LayoutConfig = serde_json::from_value(data).unwrap();
         let kep = config
             .identity_bytes(Some(&KepDialect {
                 record_version: 1,
@@ -386,7 +386,7 @@ mod tests {
         zero_gran[4]["tree_gran"] = json!(0);
         assert!(parse_kep_tree_gran(&serde_json::to_vec(&zero_gran).unwrap()).is_err());
         // Initialization cannot proceed without a gran; no S3 call happens.
-        let mut config: LayoutConfig = serde_json::from_value(layout()).unwrap();
+        let config: LayoutConfig = serde_json::from_value(layout()).unwrap();
         let error = match config.open_kep(true, None) {
             Ok(_) => panic!("initialization without a gran must be refused"),
             Err(error) => error,

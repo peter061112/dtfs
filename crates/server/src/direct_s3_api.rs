@@ -8,7 +8,7 @@
 //! - Releases `UploadLease` IDs strictly AFTER dropping `fs.lock()`, and
 //! - Emits `CoherenceEvent`s on every namespace/metadata mutation.
 
-use crate::{admit_write, claim, coherence::CoherenceHub, direct_api, lock, rpc, State};
+use crate::{admit_write, direct_api, rpc, State};
 use dtfs_core::{
     direct::{
         DirectS3ActAs, DirectS3BucketInfo, DirectS3BucketOpReply, DirectS3BucketOpRequest,
@@ -171,7 +171,9 @@ fn extract_coherence_targets(state: &State, route: &str, body: &[u8]) -> (u64, V
     let mut seen = HashSet::new();
     let mut targets = Vec::new();
     for p in paths {
-        let ino = CoherenceHub::resolve_nearest_existing_ino(&state.fs, &p);
+        let ino = state
+            .coherence
+            .resolve_nearest_existing_ino_faultable(&state.fs, &p);
         if seen.insert(ino) {
             targets.push(ino);
         }
@@ -180,14 +182,15 @@ fn extract_coherence_targets(state: &State, route: &str, body: &[u8]) -> (u64, V
 }
 
 /// Async zero-blocking-thread recall before acquiring `fs` on `coherence_listen`.
-/// Offloads JSON parsing, path resolution (`fs.read()`), and recall collection
-/// (`collect_recalls_for_access`) onto `tokio::task::spawn_blocking` so the
-/// 2-thread Tokio worker pool never blocks on `fs` or large request bodies, then
-/// awaits `PendingRecallWait` signals asynchronously via `tokio::sync::Notify`.
+/// Offloads JSON parsing, path resolution (`fs.read()`), and batched recall
+/// collection (`collect_recalls_for_access_batch`) onto `tokio::task::spawn_blocking`
+/// gated by `direct_blocking_sem`, then releases the blocking thread & permit
+/// before awaiting `PendingRecallWait` signals asynchronously via `Notify`.
 pub async fn ensure_coherence_async(
     state: Arc<State>,
     route: String,
     body: Vec<u8>,
+    direct_blocking_sem: Arc<tokio::sync::Semaphore>,
 ) -> Result<Vec<u8>> {
     if state.coherence.active_single_writers() == 0 {
         state.coherence.note_external_activity(0);
@@ -199,17 +202,18 @@ pub async fn ensure_coherence_async(
     ) {
         return Ok(body);
     }
+    let permit = direct_blocking_sem
+        .acquire_owned()
+        .await
+        .map_err(|_| Error::new(libc::EIO, "direct s3 blocking gate closed"))?;
     let st = Arc::clone(&state);
     let (body, waits) = tokio::task::spawn_blocking(
         move || -> Result<(Vec<u8>, Vec<crate::coherence::PendingRecallWait>)> {
+            let _permit = permit;
             let (mount_id, targets) = extract_coherence_targets(&st, &route, &body);
-            let mut waits = Vec::new();
-            for ino in targets {
-                let mut w = st
-                    .coherence
-                    .collect_recalls_for_access(&st.fs, mount_id, ino)?;
-                waits.append(&mut w);
-            }
+            let waits = st
+                .coherence
+                .collect_recalls_for_access_batch(&st.fs, mount_id, &targets)?;
             Ok((body, waits))
         },
     )
@@ -226,33 +230,36 @@ pub fn ensure_coherence_blocking(state: &State, route: &str, body: &[u8]) -> Res
         return Ok(());
     }
     let (mount_id, targets) = extract_coherence_targets(state, route, body);
-    for ino in targets {
-        state.coherence.ensure_coherent_access_blocking(
-            &state.fs,
-            mount_id,
-            ino,
-            &state.sync_recall_gate,
-        )?;
-    }
-    Ok(())
+    state.coherence.ensure_coherent_access_batch_blocking(
+        &state.fs,
+        mount_id,
+        &targets,
+        &state.sync_recall_gate,
+    )
 }
 
-fn nearest_existing_targets(fs: &Fs, path: &str, id: &Identity) -> Vec<u64> {
+fn nearest_existing_targets(fs: &Fs, path: &str, id: &Identity) -> Result<Vec<u64>> {
     let mut targets = Vec::new();
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() || trimmed == "/" {
         targets.push(fs.tree().root);
-        return targets;
+        return Ok(targets);
     }
-    if let Ok(ino) = fs.resolve(trimmed, id) {
-        targets.push(ino);
+    match fs.resolve(trimmed, id) {
+        Ok(ino) => targets.push(ino),
+        Err(err) if err.is_page_fault() => return Err(err),
+        Err(_) => {}
     }
     let mut cur = trimmed;
     while let Some((parent, _)) = cur.rsplit_once('/') {
         let p = if parent.is_empty() { "/" } else { parent };
-        if let Ok(ino) = fs.resolve(p, id) {
-            targets.push(ino);
-            break;
+        match fs.resolve(p, id) {
+            Ok(ino) => {
+                targets.push(ino);
+                break;
+            }
+            Err(err) if err.is_page_fault() => return Err(err),
+            Err(_) => {}
         }
         if parent.is_empty() {
             break;
@@ -264,7 +271,7 @@ fn nearest_existing_targets(fs: &Fs, path: &str, id: &Identity) -> Vec<u64> {
     }
     targets.sort_unstable();
     targets.dedup();
-    targets
+    Ok(targets)
 }
 
 fn enforce_strict_claims(
@@ -274,11 +281,7 @@ fn enforce_strict_claims(
     mount_id: u64,
     targets: &[u64],
 ) -> Result<()> {
-    let claims = lock(&state.claims)?;
-    if claims.enforcement() == claim::Enforcement::Strict && !claims.is_empty() {
-        claims.enforce_strict(fs, id.uid, mount_id, targets)?;
-    }
-    Ok(())
+    crate::transport_claim_gate_for(state, fs, id, mount_id, targets)
 }
 
 fn is_hidden_bucket_name(name: &str) -> bool {
@@ -370,11 +373,10 @@ fn handle_list_buckets(state: &State, body: &[u8], caller: &Identity) -> Result<
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or("/");
-    let buckets = {
-        let fs = state.fs.read()?;
+    let buckets = state.fs_read_faultable(|fs| {
         let root_ino = fs.resolve(root_path, &eff_id)?;
         let entries = fs.list(root_ino, &eff_id)?;
-        entries
+        Ok(entries
             .into_iter()
             .filter(|(name, stat)| stat.kind == Kind::Dir && !is_hidden_bucket_name(name))
             .map(|(name, stat)| DirectS3BucketInfo {
@@ -383,8 +385,8 @@ fn handle_list_buckets(state: &State, body: &[u8], caller: &Identity) -> Result<
                 ctime_ns: stat.ctime_ns,
                 mtime_ns: stat.mtime_ns,
             })
-            .collect()
-    };
+            .collect())
+    })?;
     let reply = DirectS3ListBucketsReply {
         buckets,
         coherence_seq: state.coherence.current_seq(),
@@ -397,19 +399,18 @@ fn handle_create_bucket(state: &State, body: &[u8], caller: &Identity) -> Result
         .map_err(|_| Error::new(libc::EINVAL, "invalid direct s3 create-bucket JSON"))?;
     let eff_id = resolve_s3_identity(caller, req.act_as.as_ref())?;
     let path = guard_bucket_path("bucket create", &req.path)?;
-    let (stat, parent_ino, new_gen, dir_gen, name) = {
-        let mut fs = state.fs.lock()?;
-        let targets = nearest_existing_targets(&fs, &path, &eff_id);
-        enforce_strict_claims(state, &fs, &eff_id, req.mount_id, &targets)?;
-        admit_write(state, &fs, "direct_s3_create_bucket", 0)?;
+    let (stat, parent_ino, new_gen, dir_gen, name) = state.fs_write_faultable(|fs| {
+        let targets = nearest_existing_targets(fs, &path, &eff_id)?;
+        enforce_strict_claims(state, fs, &eff_id, req.mount_id, &targets)?;
+        admit_write(state, fs, "direct_s3_create_bucket", 0)?;
         let stat = fs.create(&path, Kind::Dir, 0o755, &eff_id, None)?;
         let node = fs.inode(stat.ino)?;
         let parent_ino = node.parent;
         let new_gen = node.generation;
         let name = node.name.clone();
         let dir_gen = fs.inode(parent_ino).map(|p| p.generation).unwrap_or(0);
-        (stat, parent_ino, new_gen, dir_gen, name)
-    };
+        Ok((stat, parent_ino, new_gen, dir_gen, name))
+    })?;
     let seq = state.coherence.emit_entry_changed(
         req.mount_id,
         parent_ino,
@@ -431,11 +432,10 @@ fn handle_delete_bucket(state: &State, body: &[u8], caller: &Identity) -> Result
         .map_err(|_| Error::new(libc::EINVAL, "invalid direct s3 delete-bucket JSON"))?;
     let eff_id = resolve_s3_identity(caller, req.act_as.as_ref())?;
     let path = guard_bucket_path("bucket delete", &req.path)?;
-    let (parent_ino, ino, dir_gen, name) = {
-        let mut fs = state.fs.lock()?;
-        let targets = nearest_existing_targets(&fs, &path, &eff_id);
-        enforce_strict_claims(state, &fs, &eff_id, req.mount_id, &targets)?;
-        admit_write(state, &fs, "direct_s3_delete_bucket", 0)?;
+    let (parent_ino, ino, dir_gen, name) = state.fs_write_faultable(|fs| {
+        let targets = nearest_existing_targets(fs, &path, &eff_id)?;
+        enforce_strict_claims(state, fs, &eff_id, req.mount_id, &targets)?;
+        admit_write(state, fs, "direct_s3_delete_bucket", 0)?;
         let ino = fs.resolve(&path, &eff_id)?;
         let (parent_ino, name) = {
             let n = fs.inode(ino)?;
@@ -443,8 +443,8 @@ fn handle_delete_bucket(state: &State, body: &[u8], caller: &Identity) -> Result
         };
         fs.unlink(&path, true, &eff_id)?;
         let dir_gen = fs.inode(parent_ino).map(|p| p.generation).unwrap_or(0);
-        (parent_ino, ino, dir_gen, name)
-    };
+        Ok((parent_ino, ino, dir_gen, name))
+    })?;
     let seq = state.coherence.emit_entry_changed(
         req.mount_id,
         parent_ino,
@@ -465,10 +465,8 @@ fn handle_stat_path(state: &State, body: &[u8], caller: &Identity) -> Result<Vec
     let req: DirectS3StatPathRequest = serde_json::from_slice(body)
         .map_err(|_| Error::new(libc::EINVAL, "invalid direct s3 stat-path JSON"))?;
     let eff_id = resolve_s3_identity(caller, req.act_as.as_ref())?;
-    let mut reply = {
-        let fs = state.fs.read()?;
-        fs.resolve_s3_stat(&req.path, req.need_xattrs, &eff_id)?
-    };
+    let mut reply =
+        state.fs_read_faultable(|fs| fs.resolve_s3_stat(&req.path, req.need_xattrs, &eff_id))?;
     reply.coherence_seq = state.coherence.current_seq();
     serde_json::to_vec(&reply).map_err(Into::into)
 }
@@ -477,10 +475,8 @@ fn handle_list_objects(state: &State, body: &[u8], caller: &Identity) -> Result<
     let req: DirectS3ListObjectsRequest = serde_json::from_slice(body)
         .map_err(|_| Error::new(libc::EINVAL, "invalid direct s3 list-objects JSON"))?;
     let eff_id = resolve_s3_identity(caller, req.act_as.as_ref())?;
-    let (items, is_truncated, next_after) = {
-        let fs = state.fs.read()?;
-        fs.list_s3_prefix(&req, &eff_id)?
-    };
+    let (items, is_truncated, next_after) =
+        state.fs_read_faultable(|fs| fs.list_s3_prefix(&req, &eff_id))?;
     let reply = DirectS3ListObjectsReply {
         items,
         is_truncated,
@@ -495,15 +491,14 @@ fn handle_make_dir(state: &State, body: &[u8], caller: &Identity) -> Result<Vec<
         .map_err(|_| Error::new(libc::EINVAL, "invalid direct s3 make-dir JSON"))?;
     let eff_id = resolve_s3_identity(caller, req.act_as.as_ref())?;
     rpc::guard_reserved_root("direct s3 make-dir", &[&req.path])?;
-    let (stat, etag, parent_ino, dir_gen, name, new_gen) = {
-        let mut fs = state.fs.lock()?;
-        let targets = nearest_existing_targets(&fs, &req.path, &eff_id);
-        enforce_strict_claims(state, &fs, &eff_id, req.mount_id, &targets)?;
-        admit_write(state, &fs, "direct_s3_make_dir", 0)?;
+    let (stat, etag, parent_ino, dir_gen, name, new_gen) = state.fs_write_faultable(|fs| {
+        let targets = nearest_existing_targets(fs, &req.path, &eff_id)?;
+        enforce_strict_claims(state, fs, &eff_id, req.mount_id, &targets)?;
+        admit_write(state, fs, "direct_s3_make_dir", 0)?;
         let (stat, etag, parent_ino, dir_gen, name) = fs.make_dir_s3(&req, &eff_id)?;
         let new_gen = fs.inode(stat.ino).map(|n| n.generation).unwrap_or(0);
-        (stat, etag, parent_ino, dir_gen, name, new_gen)
-    };
+        Ok((stat, etag, parent_ino, dir_gen, name, new_gen))
+    })?;
     let seq = state.coherence.emit_entry_changed(
         req.mount_id,
         parent_ino,
@@ -527,13 +522,12 @@ fn handle_publish_object(state: &State, body: &[u8], caller: &Identity) -> Resul
     let eff_id = resolve_s3_identity(caller, req.act_as.as_ref())?;
     rpc::guard_reserved_root("direct s3 publish-object", &[&req.path])?;
 
-    let outcome = {
-        let mut fs = state.fs.lock()?;
-        let targets = nearest_existing_targets(&fs, &req.path, &eff_id);
-        enforce_strict_claims(state, &fs, &eff_id, req.mount_id, &targets)?;
-        admit_write(state, &fs, "direct_s3_publish_object", 0)?;
-        fs.publish_direct_object(&req, &eff_id)?
-    };
+    let outcome = state.fs_write_faultable(|fs| {
+        let targets = nearest_existing_targets(fs, &req.path, &eff_id)?;
+        enforce_strict_claims(state, fs, &eff_id, req.mount_id, &targets)?;
+        admit_write(state, fs, "direct_s3_publish_object", 0)?;
+        fs.publish_direct_object(&req, &eff_id)
+    })?;
     // Release upload leases strictly AFTER dropping `fs.lock()`, and ONLY when
     // the conditional publish succeeded (`precondition_status == 0`). On 412/304
     // precondition failure, keep `req.lease_ids` pinned so active multipart
@@ -571,13 +565,12 @@ fn handle_stage_begin(state: &State, body: &[u8], caller: &Identity) -> Result<V
         .map_err(|_| Error::new(libc::EINVAL, "invalid direct s3 stage-begin JSON"))?;
     let eff_id = resolve_s3_identity(caller, req.act_as.as_ref())?;
     rpc::guard_reserved_root("direct s3 stage-begin", &[&req.path])?;
-    let (ino, fh) = {
-        let mut fs = state.fs.lock()?;
-        let targets = nearest_existing_targets(&fs, &req.path, &eff_id);
-        enforce_strict_claims(state, &fs, &eff_id, req.mount_id, &targets)?;
-        admit_write(state, &fs, "direct_s3_stage_begin", 0)?;
-        fs.stage_begin_direct(&req.path, &eff_id)?
-    };
+    let (ino, fh) = state.fs_write_faultable(|fs| {
+        let targets = nearest_existing_targets(fs, &req.path, &eff_id)?;
+        enforce_strict_claims(state, fs, &eff_id, req.mount_id, &targets)?;
+        admit_write(state, fs, "direct_s3_stage_begin", 0)?;
+        fs.stage_begin_direct(&req.path, &eff_id)
+    })?;
     serde_json::to_vec(&DirectS3StageBeginReply { ino, fh }).map_err(Into::into)
 }
 
@@ -585,11 +578,10 @@ fn handle_stage_append(state: &State, body: &[u8], caller: &Identity) -> Result<
     let req: DirectS3StageAppendRequest = serde_json::from_slice(body)
         .map_err(|_| Error::new(libc::EINVAL, "invalid direct s3 stage-append JSON"))?;
     let eff_id = resolve_s3_identity(caller, req.act_as.as_ref())?;
-    let (appended_chunks, packs_registered) = {
-        let mut fs = state.fs.lock()?;
-        admit_write(state, &fs, "direct_s3_stage_append", req.ino)?;
-        fs.stage_append_direct(&req, &eff_id)?
-    };
+    let (appended_chunks, packs_registered) = state.fs_write_faultable(|fs| {
+        admit_write(state, fs, "direct_s3_stage_append", req.ino)?;
+        fs.stage_append_direct(&req, &eff_id)
+    })?;
     serde_json::to_vec(&DirectS3StageAppendReply {
         appended_chunks,
         packs_registered,
@@ -602,13 +594,12 @@ fn handle_stage_publish(state: &State, body: &[u8], caller: &Identity) -> Result
         .map_err(|_| Error::new(libc::EINVAL, "invalid direct s3 stage-publish JSON"))?;
     let eff_id = resolve_s3_identity(caller, req.act_as.as_ref())?;
     rpc::guard_reserved_root("direct s3 stage-publish", &[&req.path])?;
-    let outcome = {
-        let mut fs = state.fs.lock()?;
-        let targets = nearest_existing_targets(&fs, &req.path, &eff_id);
-        enforce_strict_claims(state, &fs, &eff_id, req.mount_id, &targets)?;
-        admit_write(state, &fs, "direct_s3_stage_publish", req.ino)?;
-        fs.stage_publish_direct(&req, &eff_id)?
-    };
+    let outcome = state.fs_write_faultable(|fs| {
+        let targets = nearest_existing_targets(fs, &req.path, &eff_id)?;
+        enforce_strict_claims(state, fs, &eff_id, req.mount_id, &targets)?;
+        admit_write(state, fs, "direct_s3_stage_publish", req.ino)?;
+        fs.stage_publish_direct(&req, &eff_id)
+    })?;
     // Release upload leases strictly AFTER dropping `fs.lock()`, and ONLY when
     // the conditional stage-publish succeeded (`precondition_status == 0`). On
     // 412/304 precondition failure, preserve `req.lease_ids` for active multipart parts.
@@ -644,10 +635,8 @@ fn handle_stage_abort(state: &State, body: &[u8], caller: &Identity) -> Result<V
     let req: DirectS3StageAbortRequest = serde_json::from_slice(body)
         .map_err(|_| Error::new(libc::EINVAL, "invalid direct s3 stage-abort JSON"))?;
     let eff_id = resolve_s3_identity(caller, req.act_as.as_ref())?;
-    let abort_res = {
-        let mut fs = state.fs.lock()?;
-        fs.stage_abort_direct(req.ino, req.fh, &eff_id)
-    };
+    let abort_res =
+        state.fs_write_faultable(|fs| fs.stage_abort_direct(req.ino, req.fh, &eff_id));
     for lease_id in &req.lease_ids {
         state.direct.leases.release(lease_id);
     }
@@ -660,13 +649,12 @@ fn handle_copy_object(state: &State, body: &[u8], caller: &Identity) -> Result<V
         .map_err(|_| Error::new(libc::EINVAL, "invalid direct s3 copy-object JSON"))?;
     let eff_id = resolve_s3_identity(caller, req.act_as.as_ref())?;
     rpc::guard_reserved_root("direct s3 copy-object", &[&req.target_path])?;
-    let outcome = {
-        let mut fs = state.fs.lock()?;
-        let targets = nearest_existing_targets(&fs, &req.target_path, &eff_id);
-        enforce_strict_claims(state, &fs, &eff_id, req.mount_id, &targets)?;
-        admit_write(state, &fs, "direct_s3_copy_object", 0)?;
-        fs.copy_direct_object(&req, &eff_id)?
-    };
+    let outcome = state.fs_write_faultable(|fs| {
+        let targets = nearest_existing_targets(fs, &req.target_path, &eff_id)?;
+        enforce_strict_claims(state, fs, &eff_id, req.mount_id, &targets)?;
+        admit_write(state, fs, "direct_s3_copy_object", 0)?;
+        fs.copy_direct_object(&req, &eff_id)
+    })?;
     let coherence_seq = if outcome.precondition_status == 0 {
         let ino = outcome.stat.as_ref().map(|s| s.ino).unwrap_or(0);
         state.coherence.emit_entry_changed(
@@ -697,13 +685,12 @@ fn handle_delete_object(state: &State, body: &[u8], caller: &Identity) -> Result
         .map_err(|_| Error::new(libc::EINVAL, "invalid direct s3 delete-object JSON"))?;
     let eff_id = resolve_s3_identity(caller, req.act_as.as_ref())?;
     rpc::guard_reserved_root("direct s3 delete-object", &[&req.path])?;
-    let (deleted, parent_ino, ino, dir_gen, name) = {
-        let mut fs = state.fs.lock()?;
-        let targets = nearest_existing_targets(&fs, &req.path, &eff_id);
-        enforce_strict_claims(state, &fs, &eff_id, req.mount_id, &targets)?;
-        admit_write(state, &fs, "direct_s3_delete_object", 0)?;
-        fs.delete_s3_object(&req.path, req.is_dir_marker, &eff_id)?
-    };
+    let (deleted, parent_ino, ino, dir_gen, name) = state.fs_write_faultable(|fs| {
+        let targets = nearest_existing_targets(fs, &req.path, &eff_id)?;
+        enforce_strict_claims(state, fs, &eff_id, req.mount_id, &targets)?;
+        admit_write(state, fs, "direct_s3_delete_object", 0)?;
+        fs.delete_s3_object(&req.path, req.is_dir_marker, &eff_id)
+    })?;
     let coherence_seq = if deleted {
         state.coherence.emit_entry_changed(
             req.mount_id,
@@ -739,51 +726,89 @@ fn handle_delete_objects(state: &State, body: &[u8], caller: &Identity) -> Resul
         return Err(Error::new(libc::EINVAL, "invalid delete-objects root_path"));
     }
 
-    let mut events_to_emit = Vec::new();
-    let results = {
-        let mut fs = state.fs.lock()?;
-        admit_write(state, &fs, "direct_s3_delete_objects", 0)?;
-        // Verify root exists as directory
-        let root_ino = fs.resolve(if root_trimmed.is_empty() { "/" } else { root_trimmed }, &eff_id)?;
+    // Verify root exists as directory and passes write admission before per-key deletes.
+    state.fs_write_faultable(|fs| {
+        admit_write(state, fs, "direct_s3_delete_objects", 0)?;
+        let root_ino = fs.resolve(
+            if root_trimmed.is_empty() {
+                "/"
+            } else {
+                root_trimmed
+            },
+            &eff_id,
+        )?;
         if fs.inode(root_ino)?.stat.kind != Kind::Dir {
-            return Err(Error::new(libc::ENOTDIR, "delete-objects root is not a directory"));
+            return Err(Error::new(
+                libc::ENOTDIR,
+                "delete-objects root is not a directory",
+            ));
         }
-        let mut results = Vec::with_capacity(req.keys.len());
-        for key in &req.keys {
-            let outcome: Result<()> = (|| {
-                let is_dir_marker = validate_delete_key(key)?;
-                let trimmed_key = key.strip_suffix('/').unwrap_or(key);
-                let full_path = if root_trimmed.is_empty() {
-                    format!("/{trimmed_key}")
-                } else {
-                    format!("{root_trimmed}/{trimmed_key}")
-                };
-                rpc::guard_reserved_root("direct s3 delete-objects", &[&full_path])?;
-                // Per-key strict claim check so a claim on a sibling subtree never blocks unrelated keys.
-                let targets = nearest_existing_targets(&fs, &full_path, &eff_id);
-                enforce_strict_claims(state, &fs, &eff_id, req.mount_id, &targets)?;
-                let (deleted, parent_ino, ino, dir_gen, name) =
-                    fs.delete_s3_object(&full_path, is_dir_marker, &eff_id)?;
-                if deleted {
-                    events_to_emit.push((parent_ino, ino, dir_gen, name));
+        Ok(())
+    })?;
+
+    let mut events_to_emit = Vec::new();
+    let mut results = Vec::with_capacity(req.keys.len());
+    let mut idx = 0usize;
+    let mut key_faults = 0usize;
+    while idx < req.keys.len() {
+        let mut pause_fault: Option<Vec<(u64, String)>> = None;
+        {
+            let mut fs = state.fs.lock()?;
+            while idx < req.keys.len() {
+                let key = &req.keys[idx];
+                let outcome: Result<()> = (|| {
+                    let is_dir_marker = validate_delete_key(key)?;
+                    let trimmed_key = key.strip_suffix('/').unwrap_or(key);
+                    let full_path = if root_trimmed.is_empty() {
+                        format!("/{trimmed_key}")
+                    } else {
+                        format!("{root_trimmed}/{trimmed_key}")
+                    };
+                    rpc::guard_reserved_root("direct s3 delete-objects", &[&full_path])?;
+                    // Per-key strict claim check so a claim on a sibling subtree never blocks unrelated keys.
+                    let targets = nearest_existing_targets(&fs, &full_path, &eff_id)?;
+                    enforce_strict_claims(state, &fs, &eff_id, req.mount_id, &targets)?;
+                    let (deleted, parent_ino, ino, dir_gen, name) =
+                        fs.delete_s3_object(&full_path, is_dir_marker, &eff_id)?;
+                    if deleted {
+                        events_to_emit.push((parent_ino, ino, dir_gen, name));
+                    }
+                    Ok(())
+                })();
+                match outcome {
+                    Ok(()) => {
+                        results.push(DirectS3DeleteResult {
+                            key: key.clone(),
+                            errno: 0,
+                            message: String::new(),
+                        });
+                        idx += 1;
+                        key_faults = 0;
+                    }
+                    Err(err)
+                        if err.is_page_fault()
+                            && key_faults < crate::page_store::MAX_PAGE_FAULT_RETRIES =>
+                    {
+                        pause_fault = Some(err.fault_pages().to_vec());
+                        break;
+                    }
+                    Err(err) => {
+                        results.push(DirectS3DeleteResult {
+                            key: key.clone(),
+                            errno: err.code,
+                            message: err.message,
+                        });
+                        idx += 1;
+                        key_faults = 0;
+                    }
                 }
-                Ok(())
-            })();
-            match outcome {
-                Ok(()) => results.push(DirectS3DeleteResult {
-                    key: key.clone(),
-                    errno: 0,
-                    message: String::new(),
-                }),
-                Err(err) => results.push(DirectS3DeleteResult {
-                    key: key.clone(),
-                    errno: err.code,
-                    message: err.message,
-                }),
             }
         }
-        results
-    };
+        if let Some(faults) = pause_fault {
+            key_faults += 1;
+            state.resolve_cold_page_faults(&faults)?;
+        }
+    }
 
     let mut coherence_seq = state.coherence.current_seq();
     for (parent_ino, ino, dir_gen, name) in events_to_emit {

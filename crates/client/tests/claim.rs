@@ -160,21 +160,57 @@ fn a_second_client_on_the_same_root_gets_ebusy() {
 }
 
 #[test]
-fn renewal_epoch_change_fences_the_mount() {
-    let fixture = Fixture::new(vec![("200 OK", grant(1, 4)), ("200 OK", grant(2, 4))]);
+fn renewal_epoch_advance_self_heals_and_regression_fences_the_mount() {
+    // Clean server restart grants a strictly newer epoch to this mount -> self-heals.
+    let fixture = Fixture::new(vec![
+        ("200 OK", grant(1, 4)),
+        ("200 OK", grant(5, 8)),
+        ("200 OK", grant(3, 8)),
+    ]);
     let client = fixture.client();
     let mut lease = ClaimLease::acquire(&client, 7, true, MOUNT).unwrap();
+    assert_eq!(lease.epoch(), 1);
+    lease
+        .renew()
+        .expect("strictly newer epoch on clean re-claim must self-heal");
+    assert_eq!(lease.epoch(), 5);
+    assert_eq!(lease.lease(), Duration::from_secs(8));
+
+    // Regressed epoch (< current) must still fence fail-closed with ESTALE.
     let error = lease.renew().unwrap_err();
     assert_eq!(error.code, libc::ESTALE);
+    assert_eq!(lease.epoch(), 5);
     fixture.worker.join().unwrap();
 }
 
 #[test]
-fn expired_unrenewed_claim_degrades_the_guard() {
-    // Renewal returns a different epoch => the guard marks the mount degraded
-    // instead of serving stale cached state.
-    let fixture = Fixture::new(vec![("200 OK", grant(1, 4)), ("200 OK", grant(2, 4))]);
-    let client = fixture.client();
+fn regressed_epoch_degrades_the_guard_while_server_restart_advances_epoch() {
+    // 1. Clean server restart returning a strictly higher epoch keeps the guard healthy
+    //    and advances ClaimState::epoch().
+    let restart_fixture = Fixture::new(vec![("200 OK", grant(1, 4)), ("200 OK", grant(9, 4))]);
+    let client = restart_fixture.client();
+    let lease = ClaimLease::acquire(&client, 7, true, MOUNT).unwrap();
+    let guard = ClaimGuard::start(lease).unwrap();
+    let state = guard.state();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while state.epoch() != 9 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        state.epoch(),
+        9,
+        "guard must advance epoch on clean server-restart re-grant"
+    );
+    assert!(
+        !state.degraded(),
+        "guard must remain healthy on clean server-restart epoch advance"
+    );
+    drop(guard);
+    restart_fixture.worker.join().unwrap();
+
+    // 2. Regressed epoch (< current) fences and degrades the guard immediately.
+    let regress_fixture = Fixture::new(vec![("200 OK", grant(5, 4)), ("200 OK", grant(2, 4))]);
+    let client = regress_fixture.client();
     let lease = ClaimLease::acquire(&client, 7, true, MOUNT).unwrap();
     let guard = ClaimGuard::start(lease).unwrap();
     let state = guard.state();
@@ -184,10 +220,10 @@ fn expired_unrenewed_claim_degrades_the_guard() {
     }
     assert!(
         state.degraded(),
-        "guard did not degrade after a fenced renewal"
+        "guard did not degrade after a regressed-epoch renewal"
     );
-    assert_eq!(guard.state().epoch(), 1);
-    fixture.worker.join().unwrap();
+    assert_eq!(guard.state().epoch(), 5);
+    regress_fixture.worker.join().unwrap();
 }
 
 #[test]

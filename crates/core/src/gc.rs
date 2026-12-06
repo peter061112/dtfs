@@ -115,6 +115,44 @@ pub fn metadata_root_closure(
             }
             break;
         }
+        if crate::checkpoint_codec::is_v3(&prefix) {
+            let v3_limit = read_limit.max(64 << 20);
+            let bytes = match backend.get(&key, v3_limit) {
+                Ok(bytes) => bytes,
+                Err(error) if error.code == libc::ENOENT => break,
+                Err(error) => return Err(error),
+            };
+            let manifest: crate::checkpoint_segments::CheckpointManifestV3 =
+                crate::checkpoint_codec::decode_v3(&bytes, v3_limit)?;
+            crate::checkpoint_segments::check_version_v3(manifest.v, manifest.minor, "manifest")?;
+            for dir_ref in &manifest.dir_blocks {
+                let dir_key = crate::page_codec::dir_block_object_key(&dir_ref.digest);
+                out.insert(dir_key.clone());
+                let dir_bytes = match backend.get(&dir_key, v3_limit) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.code == libc::ENOENT => continue,
+                    Err(error) => return Err(error),
+                };
+                let block: crate::checkpoint_segments::L1DirBlock =
+                    crate::checkpoint_codec::decode_v3(&dir_bytes, v3_limit)?;
+                for page_ref in block.pages.values() {
+                    out.insert(crate::page_codec::page_object_key(&page_ref.digest));
+                }
+                for pr_digest in block.pack_shards.values() {
+                    out.insert(crate::page_codec::pack_shard_object_key(pr_digest));
+                }
+            }
+            for snapshot in manifest.snapshots.values() {
+                if let crate::checkpoint_segments::SnapshotManifest::Segmented(snapshot) =
+                    snapshot
+                {
+                    for segment in &snapshot.inodes {
+                        out.insert(crate::checkpoint_segments::segment_key(&segment.digest));
+                    }
+                }
+            }
+            break;
+        }
         if !prefix.starts_with(crate::checkpoint_delta::MAGIC) {
             break;
         }

@@ -195,6 +195,12 @@ pub(super) fn handle(
         ));
     }
     let batch = Batch::parse(&request.body)?;
+    if !batch.items.is_empty() {
+        let mut inos: Vec<u64> = batch.items.iter().map(|item| item.inode).collect();
+        inos.sort_unstable();
+        inos.dedup();
+        state.prefetch_inodes_faultable(&inos)?;
+    }
     let _reservation = state.inflight.reserve(batch.reservation_bytes())?;
     let started = Instant::now();
     let depth = state.raw_read_inflight.fetch_add(1, Ordering::Relaxed) + 1;

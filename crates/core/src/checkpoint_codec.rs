@@ -12,6 +12,9 @@ const MAGIC: &[u8; 8] = b"DTFSZ001";
 /// Segmented checkpoint envelope (v2): manifest and `metadata/seg/<sha>`
 /// payloads share this magic so readers can branch before decoding.
 pub(crate) const MAGIC_V2: &[u8; 8] = b"DTFSC002";
+/// Paged two-tier cold-metadata checkpoint envelope (v3): manifest and L1
+/// directory blocks (`metadata/pd/<sha>`) share this magic.
+pub(crate) const MAGIC_V3: &[u8; 8] = b"DTFSC003";
 const HEADER_BYTES: usize = MAGIC.len() + 8;
 const IO_BYTES: usize = 32 * 1024;
 // Includes the codec's dictionary, Huffman tables and bounded I/O scratch.
@@ -26,10 +29,6 @@ struct Encoder {
 }
 
 impl Encoder {
-    fn new(limit: usize) -> io::Result<Self> {
-        Self::new_with_magic(MAGIC, limit)
-    }
-
     fn new_with_magic(magic: &[u8; 8], limit: usize) -> io::Result<Self> {
         let mut encoder = Self {
             state: Box::new(CompressorOxide::with_format_and_level(
@@ -177,6 +176,10 @@ pub(crate) fn encode_v2<T: Serialize + ?Sized>(value: &T, limit: usize) -> Resul
     encode_with_magic(MAGIC_V2, value, limit)
 }
 
+pub(crate) fn encode_v3<T: Serialize + ?Sized>(value: &T, limit: usize) -> Result<Vec<u8>> {
+    encode_with_magic(MAGIC_V3, value, limit)
+}
+
 fn encode_with_magic<T: Serialize + ?Sized>(
     magic: &[u8; 8],
     value: &T,
@@ -264,6 +267,9 @@ pub(crate) fn logical_size(bytes: &[u8]) -> Result<usize> {
     if let Some((length, _)) = zlib_header_with(MAGIC_V2, bytes)? {
         return Ok(length);
     }
+    if let Some((length, _)) = zlib_header_with(MAGIC_V3, bytes)? {
+        return Ok(length);
+    }
     Ok(bytes.len())
 }
 
@@ -271,18 +277,35 @@ pub(crate) fn is_v2(bytes: &[u8]) -> bool {
     bytes.starts_with(MAGIC_V2)
 }
 
+pub(crate) fn is_v3(bytes: &[u8]) -> bool {
+    bytes.starts_with(MAGIC_V3)
+}
+
 /// Decode a `DTFSC002` envelope. Unlike the v1 path there is no plain-JSON
 /// fallback: v2 payloads are always framed, and a missing magic is an error
 /// so callers branch on `is_v2` first.
 pub(crate) fn decode_v2<T: DeserializeOwned>(bytes: &[u8], limit: usize) -> Result<T> {
+    decode_with_magic(MAGIC_V2, bytes, limit)
+}
+
+/// Decode a `DTFSC003` paged cold-metadata manifest or L1 directory block.
+pub(crate) fn decode_v3<T: DeserializeOwned>(bytes: &[u8], limit: usize) -> Result<T> {
+    decode_with_magic(MAGIC_V3, bytes, limit)
+}
+
+fn decode_with_magic<T: DeserializeOwned>(
+    magic: &[u8; 8],
+    bytes: &[u8],
+    limit: usize,
+) -> Result<T> {
     if bytes.len() > limit {
         return Err(Error::new(
             libc::EFBIG,
             "checkpoint exceeds stored metadata budget",
         ));
     }
-    let Some((remaining, input)) = zlib_header_with(MAGIC_V2, bytes)? else {
-        return Err(Error::new(libc::EINVAL, "missing checkpoint v2 envelope"));
+    let Some((remaining, input)) = zlib_header_with(magic, bytes)? else {
+        return Err(Error::new(libc::EINVAL, "missing framed checkpoint envelope"));
     };
     if remaining > limit {
         return Err(Error::new(

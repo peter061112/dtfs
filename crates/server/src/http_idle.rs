@@ -24,7 +24,7 @@ use tokio::{
     time::{sleep, timeout, Instant},
 };
 
-const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
 const ADMISSION_RETRY: Duration = Duration::from_millis(5);
 pub(crate) const MAX_IDLE_CONNECTIONS: usize = 16384;

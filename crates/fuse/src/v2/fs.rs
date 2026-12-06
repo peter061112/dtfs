@@ -44,8 +44,8 @@ use super::dev_fuse::{
 use super::dtf1_client::Dtf1DataClient;
 use super::http_obs::{serve_http_obs, CapsSnapshot, HttpObsState};
 use super::meta_cache::{
-    CompactDirEntry, CompactStat, DirLookupResult, InodeMeta, MetaCache, MetaCacheConfig,
-    OpenIoMode, META_CACHE_SHARDS,
+    monotonic_now_us, CompactDirEntry, CompactStat, DirLookupResult, InodeMeta, MetaCache,
+    MetaCacheConfig, OpenIoMode, META_CACHE_SHARDS,
 };
 use super::metrics::FuseV2Metrics;
 use super::mount::{FuseMount, MountConfig};
@@ -64,7 +64,7 @@ use dtfs_clientd::write_buf::DataEngine;
 use dtfs_core::direct::DirectMtimeMode;
 use dtfs_core::model::{CHUNK, DIGEST_XATTR};
 use dtfs_core::{now_ns, Error, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
@@ -89,8 +89,50 @@ const CLAIM_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_COHERENCE_LEASE_TTL_SECS: u64 = 60;
 const SHARED_COHERENT_MAX_TTL: Duration = Duration::from_millis(50);
 const SINGLE_WRITER_MAX_TTL: Duration = Duration::from_secs(30);
-const CLOSE_BATCH_MAX_ITEMS: usize = 64;
+/// Frozen per-RPC item ceiling enforced by `dtfs-server` (`MetadataBatch`).
+const CLOSE_BATCH_MAX_ITEMS: usize = dtfs_client::MAX_BATCH_ITEMS;
+/// Queue depth threshold that triggers immediate close dispatch without waiting for the 2ms window.
+const CLOSE_BATCH_IMMEDIATE_FLUSH_ITEMS: usize = 64;
+/// Maximum concurrently in-flight `MetadataBatch(Close)` RPCs (up to 4 × 64 = 256 handles in flight).
+const CLOSE_BATCH_MAX_CONCURRENCY: usize = 4;
+/// Hard cap on queued handles in `CloseBatcher` before applying backpressure to callers.
+const CLOSE_BATCH_QUEUE_CAP: usize = 16_384;
 const CLOSE_BATCH_FLUSH_WINDOW: Duration = Duration::from_millis(2);
+const CLOSE_RETRY_MAX_ATTEMPTS: usize = 3;
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(15);
+/// Default soft ceiling on kernel-pinned inodes before proactive cold regular-file dentry
+/// reclaim (`FUSE_NOTIFY_INVAL_ENTRY`, `force_unhash = true`) bounds dcache + `MetaCache` RSS.
+pub const DEFAULT_MAX_PINNED_INODES: usize = 131_072;
+/// Environment variable overriding [`DEFAULT_MAX_PINNED_INODES`] (`0` disables proactive reclaim).
+pub const MAX_PINNED_INODES_ENV: &str = "DTFS_FUSE_MAX_PINNED_INODES";
+const PROACTIVE_RECLAIM_MIN_AGE: Duration = Duration::from_secs(30);
+const PROACTIVE_RECLAIM_MAX_PER_TICK: usize = 32_768;
+const PROACTIVE_RECLAIM_NOTIFY_CHUNK: usize = 512;
+const PROACTIVE_RECLAIM_ON_EVICT_BATCH: usize = 256;
+const HEAP_TRIM_INTERVAL: Duration = Duration::from_secs(30);
+
+fn default_max_pinned_inodes() -> usize {
+    match std::env::var(MAX_PINNED_INODES_ENV) {
+        Ok(raw) => raw
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(DEFAULT_MAX_PINNED_INODES),
+        Err(_) => DEFAULT_MAX_PINNED_INODES,
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+extern "C" {
+    fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+}
+
+#[inline]
+fn trim_glibc_heap_now() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
 /// Constant kernel `FuseEntryOut.generation` (DTFS never reuses inode numbers;
 /// changing `FuseEntryOut.generation` for a live inode causes Linux `fuse_iget`
 /// to mark the inode stale). Content version tracking lives in `MetaCache`.
@@ -161,6 +203,11 @@ pub struct FuseV2Config {
     pub max_inodes: usize,
     /// Maximum cached directory entries across the 64 `MetaCache` shards.
     pub max_dir_entries: usize,
+    /// Soft cap on kernel-pinned inodes before proactive cold regular-file dentry reclaim
+    /// runs (defaults to `DTFS_FUSE_MAX_PINNED_INODES` or `131_072`; `0` disables).
+    pub max_pinned_inodes: usize,
+    /// Minimum idle age before a closed, clean regular file is eligible for proactive dentry reclaim.
+    pub proactive_reclaim_min_age: Duration,
     /// Number of cloned `/dev/fuse` worker threads (default `available_parallelism().clamp(4, 16)`).
     pub fuse_workers: usize,
     /// Kernel `max_background` pending async FUSE requests (default 128).
@@ -216,6 +263,8 @@ impl Default for FuseV2Config {
             metadata_ttl: Duration::from_secs(1),
             max_inodes: 262_144,
             max_dir_entries: 524_288,
+            max_pinned_inodes: default_max_pinned_inodes(),
+            proactive_reclaim_min_age: PROACTIVE_RECLAIM_MIN_AGE,
             fuse_workers: workers,
             max_background: 128,
             congestion_threshold: 96,
@@ -338,33 +387,88 @@ struct DirHandle {
     cached_page: Arc<Mutex<Option<BufferedDirPage>>>,
 }
 
+#[inline]
+fn is_close_already_gone(code: i32) -> bool {
+    matches!(code, libc::ENOENT | libc::EBADF | libc::ESTALE)
+}
+
+#[inline]
+fn is_close_errno_retryable(code: i32) -> bool {
+    code == libc::EWOULDBLOCK
+        || matches!(
+            code,
+            libc::EAGAIN
+                | libc::EBUSY
+                | libc::EINTR
+                | libc::ETIMEDOUT
+                | libc::EHOSTUNREACH
+                | libc::ENETUNREACH
+                | libc::ECONNRESET
+                | libc::ECONNREFUSED
+                | libc::EPIPE
+                | libc::ENOTCONN
+        )
+}
+
+#[inline]
+fn close_retry_backoff(attempt: usize) -> Duration {
+    Duration::from_millis(20u64.saturating_mul(1u64 << attempt.min(4)))
+}
+
+/// Close a single server file handle with bounded transient-error retries (`EAGAIN`, `EBUSY`,
+/// `ETIMEDOUT`, `EHOSTUNREACH`, transport resets). Drops cleanly on `ENOENT`/`EBADF`/`ESTALE`
+/// (handle already closed on server) and increments `dtfs_fuse_close_errors_total` if exhausted.
+async fn close_single_with_retry(meta: &FuseClient, metrics: &FuseV2Metrics, fh: u64) {
+    if fh == 0 {
+        return;
+    }
+    for attempt in 0..CLOSE_RETRY_MAX_ATTEMPTS {
+        match meta.async_close(fh).await {
+            Ok(()) => return,
+            Err(e) if is_close_already_gone(e.code) => return,
+            Err(e) if is_close_errno_retryable(e.code) && attempt + 1 < CLOSE_RETRY_MAX_ATTEMPTS => {
+                metrics.close_retries_total.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(close_retry_backoff(attempt)).await;
+            }
+            Err(_) => {
+                metrics.close_errors_total.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+}
+
 struct CloseBatchState {
-    queue: Vec<u64>,
+    queue: VecDeque<u64>,
     inflight_batches: usize,
     drain_requested: bool,
     closed: bool,
 }
 
-/// Background coalescing close batcher that packs up to 64 `MetaOp::Close { fh }`
-/// operations (or a 2ms aggregation window) into a single `MetadataBatch` gRPC RPC.
+/// Background coalescing close batcher that packs up to `CLOSE_BATCH_MAX_ITEMS` (64, server
+/// protocol ceiling) `MetaOp::Close { fh }` operations per `MetadataBatch` gRPC RPC with up to
+/// `CLOSE_BATCH_MAX_CONCURRENCY` (4) concurrently in-flight RPCs, a hard `CLOSE_BATCH_QUEUE_CAP`
+/// (16,384) queue cap for backpressure, and bounded transient-error retries.
 struct CloseBatcher {
     meta: Arc<FuseClient>,
+    metrics: Arc<FuseV2Metrics>,
     state: Mutex<CloseBatchState>,
     active: AtomicBool,
-    /// Wakes the worker from idle when the first item arrives or drain/stop is requested.
+    /// Wakes the dispatcher from idle when work arrives or drain/stop is requested.
     wakeup: Notify,
-    /// Wakes the worker early out of the 2ms aggregation window ONLY when batch size hits
-    /// `CLOSE_BATCH_MAX_ITEMS` or `drain()` / `stop_and_drain()` is requested.
+    /// Wakes the dispatcher early out of the 2ms aggregation window when a full batch
+    /// arrives or `drain()` / `stop_and_drain()` is requested.
     flush_now: Notify,
     drained: Notify,
 }
 
 impl CloseBatcher {
-    fn new(meta: Arc<FuseClient>) -> Arc<Self> {
+    fn new(meta: Arc<FuseClient>, metrics: Arc<FuseV2Metrics>) -> Arc<Self> {
         Arc::new(Self {
             meta,
+            metrics,
             state: Mutex::new(CloseBatchState {
-                queue: Vec::new(),
+                queue: VecDeque::new(),
                 inflight_batches: 0,
                 drain_requested: false,
                 closed: false,
@@ -381,7 +485,18 @@ impl CloseBatcher {
         self.active.load(Ordering::Acquire)
     }
 
-    /// Idempotently start the single background worker task on `handle`.
+    #[inline]
+    fn has_capacity(&self, needed: usize) -> bool {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        !st.closed && st.queue.len().saturating_add(needed) <= CLOSE_BATCH_QUEUE_CAP
+    }
+
+    #[cfg(test)]
+    fn queue_len(&self) -> usize {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).queue.len()
+    }
+
+    /// Idempotently start the background dispatcher task on `handle`.
     fn start(self: &Arc<Self>, handle: &tokio::runtime::Handle) {
         if self.active.swap(true, Ordering::AcqRel) {
             return;
@@ -392,8 +507,8 @@ impl CloseBatcher {
         });
     }
 
-    /// Enqueue a `remote_fh` for batched closing. Returns `false` if the batcher is not active
-    /// or has already been stopped.
+    /// Enqueue a `remote_fh` for batched closing. Returns `false` if the batcher is not active,
+    /// has already been stopped, or has reached `CLOSE_BATCH_QUEUE_CAP` (backpressure).
     fn enqueue(&self, remote_fh: u64) -> bool {
         if remote_fh == 0 {
             return true;
@@ -401,18 +516,26 @@ impl CloseBatcher {
         if !self.is_active() {
             return false;
         }
-        let (wake_idle, wake_window) = {
+        let (accepted, wake_idle, wake_window) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if st.closed {
                 return false;
             }
-            let was_empty = st.queue.is_empty();
-            st.queue.push(remote_fh);
-            let len = st.queue.len();
-            (
-                was_empty || st.drain_requested,
-                len == CLOSE_BATCH_MAX_ITEMS || st.drain_requested,
-            )
+            if st.queue.len() >= CLOSE_BATCH_QUEUE_CAP {
+                (false, true, true)
+            } else {
+                let was_empty = st.queue.is_empty();
+                st.queue.push_back(remote_fh);
+                let len = st.queue.len();
+                let hit_batch = len >= CLOSE_BATCH_IMMEDIATE_FLUSH_ITEMS
+                    && (len == CLOSE_BATCH_IMMEDIATE_FLUSH_ITEMS
+                        || len % CLOSE_BATCH_MAX_ITEMS == 0);
+                (
+                    true,
+                    was_empty || st.drain_requested || hit_batch,
+                    hit_batch || st.drain_requested,
+                )
+            }
         };
         if wake_idle {
             self.wakeup.notify_one();
@@ -420,7 +543,7 @@ impl CloseBatcher {
         if wake_window {
             self.flush_now.notify_one();
         }
-        true
+        accepted
     }
 
     #[inline]
@@ -486,7 +609,45 @@ impl CloseBatcher {
     }
 
     async fn run_loop(self: Arc<Self>) {
+        let mut inflight: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+        let mut window_deadline: Option<tokio::time::Instant> = None;
+
         loop {
+            while inflight.try_join_next().is_some() {}
+
+            let mut dispatched = false;
+            loop {
+                let next_batch = {
+                    let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    if st.inflight_batches < CLOSE_BATCH_MAX_CONCURRENCY
+                        && !st.queue.is_empty()
+                        && (st.queue.len() >= CLOSE_BATCH_IMMEDIATE_FLUSH_ITEMS
+                            || st.drain_requested
+                            || st.closed)
+                    {
+                        let take = st.queue.len().min(CLOSE_BATCH_MAX_ITEMS);
+                        let batch: Vec<u64> = st.queue.drain(..take).collect();
+                        st.inflight_batches += 1;
+                        Some(batch)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(batch) = next_batch {
+                    window_deadline = None;
+                    let this = Arc::clone(&self);
+                    inflight.spawn(async move {
+                        this.flush_batch(batch).await;
+                    });
+                    dispatched = true;
+                } else {
+                    break;
+                }
+            }
+            if dispatched {
+                continue;
+            }
+
             let idle_wait = self.wakeup.notified();
             tokio::pin!(idle_wait);
             idle_wait.as_mut().enable();
@@ -495,73 +656,264 @@ impl CloseBatcher {
             tokio::pin!(window_wait);
             window_wait.as_mut().enable();
 
-            let (batch, should_wait_window, is_closed) = {
+            let (has_queued, has_inflight, is_closed, at_concurrency_cap) = {
                 let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                if !st.queue.is_empty()
-                    && (st.queue.len() >= CLOSE_BATCH_MAX_ITEMS || st.drain_requested || st.closed)
-                {
-                    let take = st.queue.len().min(CLOSE_BATCH_MAX_ITEMS);
-                    let batch: Vec<u64> = st.queue.drain(..take).collect();
-                    st.inflight_batches += 1;
-                    (Some(batch), false, st.closed)
-                } else if !st.queue.is_empty() {
-                    (None, true, st.closed)
-                } else {
-                    if st.inflight_batches == 0 && st.drain_requested {
+                if st.queue.is_empty() && st.inflight_batches == 0 {
+                    if st.drain_requested {
                         st.drain_requested = false;
                         self.drained.notify_waiters();
                     }
-                    (None, false, st.closed)
+                    if st.queue.capacity() > 1024 {
+                        st.queue.shrink_to(256);
+                    }
                 }
+                (
+                    !st.queue.is_empty(),
+                    st.inflight_batches > 0,
+                    st.closed,
+                    st.inflight_batches >= CLOSE_BATCH_MAX_CONCURRENCY,
+                )
             };
 
-            if let Some(batch) = batch {
-                self.flush_batch(batch).await;
-                continue;
-            }
-
-            if is_closed {
+            if is_closed && !has_queued && !has_inflight {
+                while inflight.join_next().await.is_some() {}
                 self.active.store(false, Ordering::Release);
                 self.drained.notify_waiters();
                 break;
             }
 
-            if should_wait_window {
-                let _ = tokio::time::timeout(CLOSE_BATCH_FLUSH_WINDOW, window_wait).await;
-                let batch = {
-                    let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                    if st.queue.is_empty() {
-                        None
-                    } else {
-                        let take = st.queue.len().min(CLOSE_BATCH_MAX_ITEMS);
-                        let batch: Vec<u64> = st.queue.drain(..take).collect();
-                        st.inflight_batches += 1;
-                        Some(batch)
+            if at_concurrency_cap {
+                if inflight.join_next().await.is_none() {
+                    idle_wait.await;
+                }
+            } else if has_queued {
+                let deadline = *window_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + CLOSE_BATCH_FLUSH_WINDOW);
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline) => {
+                        window_deadline = None;
+                        let batch = {
+                            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                            if st.queue.is_empty()
+                                || st.inflight_batches >= CLOSE_BATCH_MAX_CONCURRENCY
+                            {
+                                None
+                            } else {
+                                let take = st.queue.len().min(CLOSE_BATCH_MAX_ITEMS);
+                                let batch: Vec<u64> = st.queue.drain(..take).collect();
+                                st.inflight_batches += 1;
+                                Some(batch)
+                            }
+                        };
+                        if let Some(batch) = batch {
+                            let this = Arc::clone(&self);
+                            inflight.spawn(async move {
+                                this.flush_batch(batch).await;
+                            });
+                        }
                     }
-                };
-                if let Some(batch) = batch {
-                    self.flush_batch(batch).await;
+                    _ = window_wait => {}
+                    Some(_) = inflight.join_next(), if has_inflight => {}
+                }
+            } else if has_inflight {
+                window_deadline = None;
+                tokio::select! {
+                    _ = idle_wait => {}
+                    Some(_) = inflight.join_next() => {}
                 }
             } else {
+                window_deadline = None;
                 idle_wait.await;
             }
         }
     }
 
     async fn flush_batch(&self, fhs: Vec<u64>) {
-        if !fhs.is_empty() {
-            let ops: Vec<MetaOp> = fhs.iter().map(|&fh| MetaOp::Close { fh }).collect();
-            if self.meta.async_metadata_batch(ops).await.is_err() {
-                for fh in fhs {
-                    let _ = self.meta.async_close(fh).await;
+        struct InflightGuard<'a> {
+            batcher: &'a CloseBatcher,
+        }
+        impl Drop for InflightGuard<'_> {
+            fn drop(&mut self) {
+                let mut st = self
+                    .batcher
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                st.inflight_batches = st.inflight_batches.saturating_sub(1);
+                if st.queue.is_empty() && st.inflight_batches == 0 {
+                    st.drain_requested = false;
+                    self.batcher.drained.notify_waiters();
                 }
             }
         }
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        st.inflight_batches = st.inflight_batches.saturating_sub(1);
-        if st.queue.is_empty() && st.inflight_batches == 0 {
-            st.drain_requested = false;
-            self.drained.notify_waiters();
+        let _guard = InflightGuard { batcher: self };
+
+        let mut remaining = fhs;
+        let mut fallback_single = false;
+
+        for attempt in 0..CLOSE_RETRY_MAX_ATTEMPTS {
+            if remaining.is_empty() {
+                return;
+            }
+            let ops: Vec<MetaOp> = remaining.iter().map(|&fh| MetaOp::Close { fh }).collect();
+            match self.meta.async_metadata_batch(ops).await {
+                Ok(outcomes) => {
+                    let mut next_retry = Vec::new();
+                    for (fh, outcome) in remaining.into_iter().zip(outcomes) {
+                        if outcome.errno == 0 || is_close_already_gone(outcome.errno) {
+                            continue;
+                        }
+                        if is_close_errno_retryable(outcome.errno) {
+                            next_retry.push(fh);
+                        } else {
+                            self.metrics
+                                .close_errors_total
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    remaining = next_retry;
+                    if remaining.is_empty() {
+                        return;
+                    }
+                    if attempt + 1 < CLOSE_RETRY_MAX_ATTEMPTS {
+                        self.metrics
+                            .close_retries_total
+                            .fetch_add(remaining.len() as u64, Ordering::Relaxed);
+                        tokio::time::sleep(close_retry_backoff(attempt)).await;
+                    } else {
+                        self.metrics
+                            .close_errors_total
+                            .fetch_add(remaining.len() as u64, Ordering::Relaxed);
+                        return;
+                    }
+                }
+                Err(e) if is_close_already_gone(e.code) => {
+                    return;
+                }
+                Err(e) if is_close_errno_retryable(e.code) => {
+                    if attempt + 1 < CLOSE_RETRY_MAX_ATTEMPTS {
+                        self.metrics
+                            .close_retries_total
+                            .fetch_add(remaining.len() as u64, Ordering::Relaxed);
+                        tokio::time::sleep(close_retry_backoff(attempt)).await;
+                    } else {
+                        self.metrics
+                            .close_errors_total
+                            .fetch_add(remaining.len() as u64, Ordering::Relaxed);
+                        return;
+                    }
+                }
+                Err(_) => {
+                    fallback_single = true;
+                    break;
+                }
+            }
+        }
+
+        if fallback_single {
+            for fh in remaining {
+                close_single_with_retry(&self.meta, &self.metrics, fh).await;
+            }
+        }
+    }
+}
+
+/// Bounded per-shard directory inode tracking set with oldest-first 25% eviction.
+#[derive(Default)]
+struct BoundedDirSetShard {
+    entries: HashMap<u64, u64>,
+    next_seq: u64,
+}
+
+impl BoundedDirSetShard {
+    #[inline]
+    fn contains(&self, ino: &u64) -> bool {
+        self.entries.contains_key(ino)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn insert_bounded(&mut self, ino: u64, cap: usize) {
+        if self.entries.len() >= cap && !self.entries.contains_key(&ino) {
+            let target = ((cap * 3) / 4).min(cap.saturating_sub(1));
+            let mut candidates: Vec<(u64, u64)> =
+                self.entries.iter().map(|(&k, &seq)| (k, seq)).collect();
+            candidates.sort_unstable_by_key(|&(_, seq)| seq);
+            let to_drop = self.entries.len().saturating_sub(target);
+            for (old_ino, _) in candidates.into_iter().take(to_drop) {
+                self.entries.remove(&old_ino);
+            }
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.entries.insert(ino, self.next_seq);
+    }
+
+    #[inline]
+    fn remove(&mut self, ino: &u64) {
+        self.entries.remove(ino);
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn shrink_if_sparse(&mut self, cap: usize) {
+        let floor = cap.clamp(32, 256);
+        if self.entries.capacity() > floor * 2 && self.entries.len() * 4 < self.entries.capacity() {
+            self.entries.shrink_to(self.entries.len().max(floor));
+        }
+    }
+}
+
+/// Bounded per-shard `child_ino -> parent_ino` table with oldest-first 25% eviction.
+#[derive(Default)]
+struct BoundedParentMapShard {
+    entries: HashMap<u64, (u64, u64)>,
+    next_seq: u64,
+}
+
+impl BoundedParentMapShard {
+    #[inline]
+    fn get(&self, child_ino: &u64) -> Option<u64> {
+        self.entries.get(child_ino).map(|&(parent, _)| parent)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn insert_bounded(&mut self, child_ino: u64, parent_ino: u64, cap: usize) {
+        if self.entries.len() >= cap && !self.entries.contains_key(&child_ino) {
+            let target = ((cap * 3) / 4).min(cap.saturating_sub(1));
+            let mut candidates: Vec<(u64, u64)> = self
+                .entries
+                .iter()
+                .map(|(&k, &(_, seq))| (k, seq))
+                .collect();
+            candidates.sort_unstable_by_key(|&(_, seq)| seq);
+            let to_drop = self.entries.len().saturating_sub(target);
+            for (old_ino, _) in candidates.into_iter().take(to_drop) {
+                self.entries.remove(&old_ino);
+            }
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.entries.insert(child_ino, (parent_ino, self.next_seq));
+    }
+
+    #[inline]
+    fn remove(&mut self, child_ino: &u64) {
+        self.entries.remove(child_ino);
+    }
+
+    fn shrink_if_sparse(&mut self, cap: usize) {
+        let floor = cap.clamp(32, 256);
+        if self.entries.capacity() > floor * 2 && self.entries.len() * 4 < self.entries.capacity() {
+            self.entries.shrink_to(self.entries.len().max(floor));
         }
     }
 }
@@ -583,6 +935,11 @@ enum NotifyCmd {
     InvalInodeBatch {
         notifier: FuseNotifier,
         fuse_inos: Vec<u64>,
+    },
+    InvalEntryBatch {
+        notifier: FuseNotifier,
+        entries: Vec<(u64, Vec<u8>)>,
+        force_unhash: bool,
     },
 }
 
@@ -636,6 +993,24 @@ impl NotifyDispatcher {
                             } => {
                                 for fuse_ino in fuse_inos {
                                     if let Err(e) = notifier.inval_inode(fuse_ino, 0, 0) {
+                                        if matches!(
+                                            e.raw_os_error(),
+                                            Some(libc::ENODEV | libc::ESHUTDOWN)
+                                        ) {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            NotifyCmd::InvalEntryBatch {
+                                notifier,
+                                entries,
+                                force_unhash,
+                            } => {
+                                for (parent_fuse_ino, name) in entries {
+                                    if let Err(e) =
+                                        notifier.inval_entry(parent_fuse_ino, &name, force_unhash)
+                                    {
                                         if matches!(
                                             e.raw_os_error(),
                                             Some(libc::ENODEV | libc::ESHUTDOWN)
@@ -730,8 +1105,9 @@ pub struct DtfsFuseV2 {
     next_fh: AtomicU64,
     handles: [RwLock<HashMap<u64, OpenHandle>>; META_CACHE_SHARDS],
     dir_handles: [RwLock<HashMap<u64, DirHandle>>; META_CACHE_SHARDS],
-    known_dirs: [RwLock<HashSet<u64>>; META_CACHE_SHARDS],
-    parent_map: [RwLock<HashMap<u64, u64>>; META_CACHE_SHARDS],
+    aux_cap_per_shard: usize,
+    known_dirs: [RwLock<BoundedDirSetShard>; META_CACHE_SHARDS],
+    parent_map: [RwLock<BoundedParentMapShard>; META_CACHE_SHARDS],
     /// Lazily opened server pin handles (`remote_ino -> pin_remote_fh`) for files opened
     /// via zero-RPC `try_open_sync` that are unlinked/overwritten or recalled to `SharedCoherent`.
     pinned_remote_fhs: [RwLock<HashMap<u64, u64>>; META_CACHE_SHARDS],
@@ -741,6 +1117,30 @@ pub struct DtfsFuseV2 {
     unlinked_tmpfiles: RwLock<HashSet<u64>>,
     /// Exact count of `unlinked_tmpfiles` enabling zero-lock skip on normal `link`/`release`.
     unlinked_tmpfiles_count: AtomicUsize,
+    /// Monotonic logical happens-before sequence counter bumped on every local inode mutation
+    /// (immune to client/server clock skew). Paired with `MetaCache::recent_local_mutations`
+    /// to reject stale in-flight read-only metadata RPCs (`ListCookie`, `Stat`, `Lookup`).
+    local_mutation_seq: AtomicU64,
+    /// Monotonic microsecond timestamp of the last `libc::malloc_trim(0)` invocation.
+    last_heap_trim_us: AtomicU64,
+}
+
+/// Cancel-safe RAII guard covering an async local inode mutation or flush barrier.
+/// Bumps `local_mutation_seq` both before AND after the mutation while marking the inode
+/// as having an in-flight local mutation in between so no concurrent read-only metadata RPC
+/// can ever clobber `MetaCache` across the dirty->clean transition window.
+struct LocalInodeMutationGuard<'a> {
+    fs: &'a DtfsFuseV2,
+    remote_ino: u64,
+}
+
+impl Drop for LocalInodeMutationGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.fs.note_local_inode_mutation(self.remote_ino);
+        self.fs
+            .meta_cache
+            .end_inflight_local_mutation(self.remote_ino);
+    }
 }
 
 impl Drop for DtfsFuseV2 {
@@ -762,8 +1162,10 @@ impl DtfsFuseV2 {
         claim_degraded: Arc<AtomicBool>,
         init_tx: Option<oneshot::Sender<NegotiatedCaps>>,
     ) -> Self {
+        let max_inodes = cfg.max_inodes.max(256);
+        let aux_cap_per_shard = max_inodes.div_ceil(META_CACHE_SHARDS).max(16);
         let meta_cache = Arc::new(MetaCache::new(MetaCacheConfig {
-            max_inodes: cfg.max_inodes.max(256),
+            max_inodes,
             max_dir_entries: cfg.max_dir_entries.max(512),
             default_ttl: cfg.metadata_ttl,
             ..MetaCacheConfig::default()
@@ -773,7 +1175,7 @@ impl DtfsFuseV2 {
             u64::from(initial_mode == CoherenceMode::SharedCoherent),
             Ordering::Relaxed,
         );
-        let close_batcher = CloseBatcher::new(Arc::clone(&meta));
+        let close_batcher = CloseBatcher::new(Arc::clone(&meta), Arc::clone(&metrics));
         let meta_batcher = AsyncMetaBatcher::with_default_inflight(Arc::clone(&meta));
         Self {
             cfg,
@@ -802,12 +1204,15 @@ impl DtfsFuseV2 {
             next_fh: AtomicU64::new(1),
             handles: std::array::from_fn(|_| RwLock::new(HashMap::new())),
             dir_handles: std::array::from_fn(|_| RwLock::new(HashMap::new())),
-            known_dirs: std::array::from_fn(|_| RwLock::new(HashSet::new())),
-            parent_map: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            aux_cap_per_shard,
+            known_dirs: std::array::from_fn(|_| RwLock::new(BoundedDirSetShard::default())),
+            parent_map: std::array::from_fn(|_| RwLock::new(BoundedParentMapShard::default())),
             pinned_remote_fhs: std::array::from_fn(|_| RwLock::new(HashMap::new())),
             close_batcher,
             unlinked_tmpfiles: RwLock::new(HashSet::new()),
             unlinked_tmpfiles_count: AtomicUsize::new(0),
+            local_mutation_seq: AtomicU64::new(1),
+            last_heap_trim_us: AtomicU64::new(monotonic_now_us()),
         }
     }
 
@@ -1144,7 +1549,7 @@ impl DtfsFuseV2 {
                 break;
             }
             let g = shard.read().unwrap_or_else(|p| p.into_inner());
-            for &dir_ino in g.iter() {
+            for &dir_ino in g.entries.keys() {
                 if to_notify.len() >= FULL_RESYNC_KERNEL_INVAL_CAP {
                     break;
                 }
@@ -1175,20 +1580,192 @@ impl DtfsFuseV2 {
     /// Invalidate all clean cached inode metadata and directory caches without
     /// disturbing open file handles, per-inode barriers, or dirty writeback state.
     pub fn clear_clean_meta(&self) {
-        self.meta_cache.clear_all_complete_dirs();
+        self.meta_cache.clear_all_dirs();
         self.meta_cache.clear_all_no_security_xattrs();
-        self.meta_cache.clear_all_negatives();
         self.meta_cache
             .invalidate_clean_inodes(|ino| !self.data_plane.has_dirty_inode(ino));
         for shard in &self.known_dirs {
-            let dirs: Vec<u64> = {
-                let mut g = shard.write().unwrap_or_else(|p| p.into_inner());
-                g.drain().collect()
+            shard
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+        }
+    }
+
+    /// Throttled Linux-glibc `malloc_trim(0)` returning freed heap arena pages back to the OS
+    /// at most once every 30s. MUST be called strictly outside all mutex/RwLock guards.
+    fn maybe_trim_heap(&self) {
+        let now_us = monotonic_now_us();
+        let interval_us = HEAP_TRIM_INTERVAL.as_micros() as u64;
+        let last = self.last_heap_trim_us.load(Ordering::Relaxed);
+        if now_us.saturating_sub(last) < interval_us {
+            return;
+        }
+        if self
+            .last_heap_trim_us
+            .compare_exchange(last, now_us, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            trim_glibc_heap_now();
+        }
+    }
+
+    /// Proactively ask the Linux kernel to unhash & `FUSE_FORGET` cold, closed, clean,
+    /// single-link regular-file dentries whenever `pinned_inodes > cfg.max_pinned_inodes`.
+    /// Dispatches non-blocking chunks over `dtfs-fuse-notify` (`force_unhash = true`).
+    pub fn maybe_reclaim_cold_dentries(&self, max_batch: usize) -> usize {
+        if self.cfg.max_pinned_inodes == 0 || max_batch == 0 {
+            return 0;
+        }
+        let Some(notifier) = self.notifier() else {
+            return 0;
+        };
+        let candidates = self.meta_cache.collect_proactive_dentry_reclaims(
+            self.remote_root_ino,
+            self.cfg.max_pinned_inodes,
+            self.cfg.proactive_reclaim_min_age,
+            max_batch,
+            |ino| self.data_plane.has_dirty_inode(ino),
+        );
+        if candidates.is_empty() {
+            return 0;
+        }
+        let mut batch: Vec<(u64, Vec<u8>)> =
+            Vec::with_capacity(candidates.len().min(PROACTIVE_RECLAIM_NOTIFY_CHUNK));
+        let mut dispatched = 0usize;
+        for cand in candidates {
+            let Some(parent_fuse) = self.to_fuse_ino(cand.parent_ino) else {
+                continue;
             };
-            for dir_ino in dirs {
-                self.meta_cache.invalidate_dir(dir_ino);
+            batch.push((parent_fuse, cand.name.into_string().into_bytes()));
+            dispatched += 1;
+            if batch.len() >= PROACTIVE_RECLAIM_NOTIFY_CHUNK {
+                let chunk = std::mem::replace(
+                    &mut batch,
+                    Vec::with_capacity(PROACTIVE_RECLAIM_NOTIFY_CHUNK),
+                );
+                self.notify_worker.send(
+                    NotifyCmd::InvalEntryBatch {
+                        notifier: notifier.clone(),
+                        entries: chunk,
+                        force_unhash: true,
+                    },
+                    &self.metrics,
+                );
             }
         }
+        if !batch.is_empty() {
+            self.notify_worker.send(
+                NotifyCmd::InvalEntryBatch {
+                    notifier,
+                    entries: batch,
+                    force_unhash: true,
+                },
+                &self.metrics,
+            );
+        }
+        if dispatched > 0 {
+            self.metrics
+                .proactive_dentry_expires
+                .fetch_add(dispatched as u64, Ordering::Relaxed);
+        }
+        dispatched
+    }
+
+    /// Periodic maintenance pass: compacts flushed `InodeCold` allocations, prunes dead
+    /// weak barriers, sweeps expired directory caches, shrinks sparse shard hash maps,
+    /// runs embedded/external data-plane maintenance, triggers proactive cold-file dentry
+    /// reclaim above `cfg.max_pinned_inodes`, refreshes Prometheus cache-size gauges, and
+    /// performs a throttled Linux-glibc `malloc_trim(0)` strictly outside all locks.
+    pub fn run_maintenance(&self) {
+        let report = self
+            .meta_cache
+            .run_maintenance(|ino| self.data_plane.has_dirty_inode(ino));
+        for ev_ino in report.evicted_inodes {
+            self.prune_forgotten_inode(ev_ino);
+        }
+
+        let mut known_dirs_entries = 0usize;
+        for shard in &self.known_dirs {
+            let mut g = shard.write().unwrap_or_else(|p| p.into_inner());
+            g.shrink_if_sparse(self.aux_cap_per_shard);
+            known_dirs_entries += g.len();
+        }
+
+        let mut parent_map_entries = 0usize;
+        for shard in &self.parent_map {
+            let mut g = shard.write().unwrap_or_else(|p| p.into_inner());
+            g.shrink_if_sparse(self.aux_cap_per_shard);
+            parent_map_entries += g.len();
+        }
+
+        for shard in &self.handles {
+            let mut g = shard.write().unwrap_or_else(|p| p.into_inner());
+            if g.capacity() > 256 && g.len() * 4 < g.capacity() {
+                let target = g.len().max(64);
+                g.shrink_to(target);
+            }
+        }
+        for shard in &self.dir_handles {
+            let mut g = shard.write().unwrap_or_else(|p| p.into_inner());
+            if g.capacity() > 256 && g.len() * 4 < g.capacity() {
+                let target = g.len().max(64);
+                g.shrink_to(target);
+            }
+        }
+        for shard in &self.pinned_remote_fhs {
+            let mut g = shard.write().unwrap_or_else(|p| p.into_inner());
+            if g.capacity() > 256 && g.len() * 4 < g.capacity() {
+                let target = g.len().max(64);
+                g.shrink_to(target);
+            }
+        }
+        {
+            let mut g = self
+                .unlinked_tmpfiles
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            if g.capacity() > 256 && g.len() * 4 < g.capacity() {
+                let target = g.len().max(64);
+                g.shrink_to(target);
+            }
+        }
+
+        // Compact data-plane queues/caches (ReadPlanCache, ram_spill_queue, recent_commits, etc.).
+        self.data_plane.run_maintenance();
+
+        // Proactively unhash cold regular-file dentries when pinned_inodes > soft cap.
+        let reclaimed = self.maybe_reclaim_cold_dentries(PROACTIVE_RECLAIM_MAX_PER_TICK);
+        let dir_entries_after = report.dir_entries.saturating_sub(reclaimed);
+
+        self.metrics
+            .meta_cache_inodes
+            .store(report.total_inodes as u64, Ordering::Relaxed);
+        self.metrics.meta_cache_pinned_inodes.store(
+            self.meta_cache.pinned_inode_count() as u64,
+            Ordering::Relaxed,
+        );
+        self.metrics
+            .meta_cache_cold_inodes
+            .store(report.cold_inodes as u64, Ordering::Relaxed);
+        self.metrics
+            .meta_cache_barriers
+            .store(report.barrier_entries as u64, Ordering::Relaxed);
+        self.metrics
+            .meta_cache_complete_dirs
+            .store(report.complete_dirs as u64, Ordering::Relaxed);
+        self.metrics
+            .meta_cache_dir_entries
+            .store(dir_entries_after as u64, Ordering::Relaxed);
+        self.metrics
+            .parent_map_entries
+            .store(parent_map_entries as u64, Ordering::Relaxed);
+        self.metrics
+            .known_dirs_entries
+            .store(known_dirs_entries as u64, Ordering::Relaxed);
+
+        // Strictly outside all locks: return freed glibc heap arenas to the OS (throttled 30s).
+        self.maybe_trim_heap();
     }
 
     /// Synchronous inline `FUSE_WRITE` fast path (zero `BufPool` swap, zero `rt.spawn`,
@@ -1276,6 +1853,7 @@ impl DtfsFuseV2 {
                     req.offset.saturating_add(written as u64),
                     now,
                 );
+                self.note_local_inode_mutation(remote_ino);
                 Some(Ok(written as u32))
             }
             Err(e) => Some(Err(errno_from_core(&e))),
@@ -1685,6 +2263,7 @@ impl DtfsFuseV2 {
             .await
         {
             self.record_server_stat(st.clone(), true);
+            self.note_local_inode_mutation(remote_ino);
             Some(st)
         } else {
             None
@@ -1739,7 +2318,7 @@ impl DtfsFuseV2 {
         let mut w = self.known_dirs[idx]
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        w.insert(remote_dir_ino);
+        w.insert_bounded(remote_dir_ino, self.aux_cap_per_shard);
     }
 
     fn record_parent(&self, child_remote_ino: u64, parent_remote_ino: u64) {
@@ -1748,14 +2327,30 @@ impl DtfsFuseV2 {
             let r = self.parent_map[idx]
                 .read()
                 .unwrap_or_else(|p| p.into_inner());
-            if r.get(&child_remote_ino) == Some(&parent_remote_ino) {
+            if r.get(&child_remote_ino) == Some(parent_remote_ino) {
                 return;
             }
         }
         let mut w = self.parent_map[idx]
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        w.insert(child_remote_ino, parent_remote_ino);
+        w.insert_bounded(child_remote_ino, parent_remote_ino, self.aux_cap_per_shard);
+    }
+
+    #[cfg(test)]
+    fn known_dirs_len(&self) -> usize {
+        self.known_dirs
+            .iter()
+            .map(|s| s.read().unwrap_or_else(|p| p.into_inner()).len())
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn parent_map_len(&self) -> usize {
+        self.parent_map
+            .iter()
+            .map(|s| s.read().unwrap_or_else(|p| p.into_inner()).len())
+            .sum()
     }
 
     fn prune_forgotten_inode(&self, remote_ino: u64) {
@@ -1778,7 +2373,7 @@ impl DtfsFuseV2 {
         let r = self.parent_map[idx]
             .read()
             .unwrap_or_else(|p| p.into_inner());
-        match r.get(&remote_ino).copied() {
+        match r.get(&remote_ino) {
             Some(p) => self.to_fuse_ino(p).unwrap_or(FUSE_ROOT_ID),
             None => FUSE_ROOT_ID,
         }
@@ -1787,11 +2382,28 @@ impl DtfsFuseV2 {
     fn put_child_cached(&self, parent_remote_ino: u64, name: String, child_remote_ino: u64) {
         let ttl = self.effective_ttl();
         if !ttl.is_zero() {
-            self.meta_cache
-                .put_child(parent_remote_ino, name, child_remote_ino, ttl);
+            let evicted = self.meta_cache.put_child_tracking_eviction(
+                parent_remote_ino,
+                name,
+                child_remote_ino,
+                ttl,
+            );
             self.track_known_dir(parent_remote_ino);
+            if evicted
+                && self.cfg.max_pinned_inodes > 0
+                && self.meta_cache.pinned_inode_count() > self.cfg.max_pinned_inodes
+            {
+                let _ = self.maybe_reclaim_cold_dentries(PROACTIVE_RECLAIM_ON_EVICT_BATCH);
+            }
         } else {
             self.meta_cache.clear_dir_complete(parent_remote_ino);
+            if self.cfg.max_pinned_inodes > 0 {
+                self.meta_cache.record_file_dentry_for_reclaim(
+                    parent_remote_ino,
+                    child_remote_ino,
+                    &name,
+                );
+            }
         }
     }
 
@@ -1802,10 +2414,29 @@ impl DtfsFuseV2 {
         child_remote_ino: u64,
     ) {
         let ttl = self.effective_ttl();
-        self.meta_cache
-            .put_child_replace_snapshot(parent_remote_ino, name, child_remote_ino, ttl);
+        if ttl.is_zero() && self.cfg.max_pinned_inodes > 0 {
+            self.meta_cache.record_file_dentry_for_reclaim(
+                parent_remote_ino,
+                child_remote_ino,
+                &name,
+            );
+        }
+        let evicted = self.meta_cache.put_child_update_snapshot_tracking_eviction(
+            parent_remote_ino,
+            name,
+            child_remote_ino,
+            0,
+            ttl,
+            false,
+        );
         if !ttl.is_zero() {
             self.track_known_dir(parent_remote_ino);
+            if evicted
+                && self.cfg.max_pinned_inodes > 0
+                && self.meta_cache.pinned_inode_count() > self.cfg.max_pinned_inodes
+            {
+                let _ = self.maybe_reclaim_cold_dentries(PROACTIVE_RECLAIM_ON_EVICT_BATCH);
+            }
         }
     }
 
@@ -1817,8 +2448,15 @@ impl DtfsFuseV2 {
         dtype: u8,
     ) {
         let ttl = self.effective_ttl();
+        if ttl.is_zero() && self.cfg.max_pinned_inodes > 0 {
+            self.meta_cache.record_file_dentry_for_reclaim(
+                parent_remote_ino,
+                child_remote_ino,
+                &name,
+            );
+        }
         let incremental = self.coherence_mode() == CoherenceMode::SingleWriter && !ttl.is_zero();
-        self.meta_cache.put_child_update_snapshot(
+        let evicted = self.meta_cache.put_child_update_snapshot_tracking_eviction(
             parent_remote_ino,
             name,
             child_remote_ino,
@@ -1828,6 +2466,12 @@ impl DtfsFuseV2 {
         );
         if !ttl.is_zero() {
             self.track_known_dir(parent_remote_ino);
+            if evicted
+                && self.cfg.max_pinned_inodes > 0
+                && self.meta_cache.pinned_inode_count() > self.cfg.max_pinned_inodes
+            {
+                let _ = self.maybe_reclaim_cold_dentries(PROACTIVE_RECLAIM_ON_EVICT_BATCH);
+            }
         }
     }
 
@@ -1839,6 +2483,37 @@ impl DtfsFuseV2 {
         }
     }
 
+    /// Advance the logical happens-before counter for `remote_ino` so any read-only metadata
+    /// RPC (`ListCookie`, `Stat`, `Lookup`) started earlier cannot overwrite fresher local state.
+    #[inline]
+    fn note_local_inode_mutation(&self, remote_ino: u64) -> u64 {
+        let seq = self.local_mutation_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.meta_cache.record_local_mutation_seq(remote_ino, seq);
+        seq
+    }
+
+    /// Enter a cancel-safe RAII mutation guard for an async local mutation/flush on `remote_ino`.
+    #[inline]
+    fn enter_local_inode_mutation(&self, remote_ino: u64) -> LocalInodeMutationGuard<'_> {
+        let _ = self.note_local_inode_mutation(remote_ino);
+        self.meta_cache.begin_inflight_local_mutation(remote_ino);
+        LocalInodeMutationGuard {
+            fs: self,
+            remote_ino,
+        }
+    }
+
+    /// True if a read-only metadata RPC started at `rpc_start_seq` raced with a local mutation
+    /// or flush on `ino`. Checks `has_inflight_local_mutation` FIRST so observing `false`
+    /// synchronizes-with `end_inflight_local_mutation` (which happens AFTER the post-mutation
+    /// `record_local_mutation_seq`).
+    #[inline]
+    fn is_rpc_stale_for_inode(&self, ino: u64, rpc_start_seq: Option<u64>) -> bool {
+        self.meta_cache.has_inflight_local_mutation(ino)
+            || rpc_start_seq
+                .is_some_and(|start_seq| self.meta_cache.last_local_mutation_seq(ino) > start_seq)
+    }
+
     /// Record fresh attributes received from `dtfs-server`, detecting remote content
     /// changes (`mtime_ns`/`size`/`ctime_ns`) and invalidating `DirectDataPlane` +
     /// kernel page cache when another client mutated a clean inode (strictly gated to
@@ -1848,7 +2523,7 @@ impl DtfsFuseV2 {
     /// Preserves the F-1 invariant: never lets a stale server `stat.size` hide a
     /// larger local writeback `local_size` while `data_plane.has_dirty_inode(ino)`.
     fn record_server_stat(&self, stat: FileStat, from_local_mutation: bool) -> InodeMeta {
-        self.record_server_stat_inner(stat, from_local_mutation, 0)
+        self.record_server_stat_with_rpc_seq(stat, from_local_mutation, 0, None)
     }
 
     fn record_server_stat_with_lookup(
@@ -1857,12 +2532,29 @@ impl DtfsFuseV2 {
         from_local_mutation: bool,
         lookup_delta: u64,
     ) -> InodeMeta {
-        self.record_server_stat_inner(stat, from_local_mutation, lookup_delta)
+        self.record_server_stat_with_rpc_seq(stat, from_local_mutation, lookup_delta, None)
     }
 
     /// Variant for `readdir` / `ListCookie` children that caches unpinned `InodeMeta` in `MetaCache`.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn record_server_stat_for_readdir(&self, stat: FileStat) -> InodeMeta {
-        self.record_server_stat_inner(stat, false, 0)
+        self.record_server_stat_with_rpc_seq(stat, false, 0, None)
+    }
+
+    /// Variant for `readdir` / `ListCookie` children tagged with `rpc_start_seq` captured
+    /// before issuing `async_list_cookie`.
+    fn record_server_stat_for_readdir_at(&self, stat: FileStat, rpc_start_seq: u64) -> InodeMeta {
+        self.record_server_stat_with_rpc_seq(stat, false, 0, Some(rpc_start_seq))
+    }
+
+    fn record_server_stat_with_rpc_seq(
+        &self,
+        stat: FileStat,
+        from_local_mutation: bool,
+        lookup_delta: u64,
+        rpc_start_seq: Option<u64>,
+    ) -> InodeMeta {
+        self.record_server_stat_inner(stat, from_local_mutation, lookup_delta, rpc_start_seq)
     }
 
     fn record_server_stat_inner(
@@ -1870,10 +2562,74 @@ impl DtfsFuseV2 {
         mut stat: FileStat,
         from_local_mutation: bool,
         lookup_delta: u64,
+        rpc_start_seq: Option<u64>,
     ) -> InodeMeta {
         let ino = stat.ino;
         let is_reg = is_reg_stat(&stat);
+
+        // 1. Stale-across-local-mutation guard (100% immune to client/server clock skew):
+        //    if a local mutation/flush completed on `ino` after `rpc_start_seq` (or is actively
+        //    in flight), NEVER treat `stat` as `remote_data_changed`, clear local overrides, or
+        //    overwrite a cached `MetaCache` entry. If `ino` is uncached, insert with `ZERO` TTL
+        //    so Linux does not cache a potentially stale attribute.
+        if !from_local_mutation && self.is_rpc_stale_for_inode(ino, rpc_start_seq) {
+            if is_reg {
+                let (pending_sz, _) = self.data_plane.pending_size_sync(ino);
+                if pending_sz > stat.size {
+                    stat.size = pending_sz;
+                }
+            }
+            let (mut meta, evicted) = self
+                .meta_cache
+                .insert_inode_if_absent_or_inc_lookup_returning_evicted(
+                    stat,
+                    1,
+                    Duration::ZERO,
+                    lookup_delta,
+                );
+            for ev_ino in evicted {
+                self.prune_forgotten_inode(ev_ino);
+            }
+            meta.ttl_ms = 0;
+            return meta;
+        }
+
         let prev = self.meta_cache.get_inode_any(ino);
+
+        // 2. Server `ctime_ns` monotonicity guard: reject reordered/stale read-only RPC
+        //    responses from the single authority server whose authoritative `ctime_ns` went
+        //    strictly backwards relative to cached server `ctime_ns`.
+        if !from_local_mutation {
+            if let Some(p) = &prev {
+                if !p.client_ctime()
+                    && stat.ctime_ns > 0
+                    && p.stat.ctime_ns > 0
+                    && stat.ctime_ns < p.stat.ctime_ns
+                {
+                    let mut out = if lookup_delta > 0 {
+                        let (m, evicted) = self
+                            .meta_cache
+                            .insert_inode_if_absent_or_inc_lookup_returning_evicted(
+                                p.stat.to_file_stat(),
+                                p.generation,
+                                Duration::from_millis(p.ttl_ms as u64),
+                                lookup_delta,
+                            );
+                        for ev_ino in evicted {
+                            self.prune_forgotten_inode(ev_ino);
+                        }
+                        m
+                    } else {
+                        self.meta_cache
+                            .get_inode_any(ino)
+                            .unwrap_or_else(|| p.clone())
+                    };
+                    out.ttl_ms = 0;
+                    return out;
+                }
+            }
+        }
+
         // Non-regular files (symlinks, directories, fifos, devices) never hold dirty data in DataEngine.
         let (pending_sz, is_dirty) = if is_reg {
             let (psz, _pending_flags) = self.data_plane.pending_size_sync(ino);
@@ -1897,6 +2653,24 @@ impl DtfsFuseV2 {
         // without a `RecallToShared` event: only fire remote invalidations in `SharedCoherent`.
         let remote_data_changed =
             raw_remote_data_changed && self.coherence_mode() == CoherenceMode::SharedCoherent;
+
+        // Re-verify before applying invalidations / overrides in case a local mutation raced
+        // between the initial guard check and cache commit.
+        if !from_local_mutation && self.is_rpc_stale_for_inode(ino, rpc_start_seq) {
+            let (mut meta, evicted) = self
+                .meta_cache
+                .insert_inode_if_absent_or_inc_lookup_returning_evicted(
+                    stat,
+                    1,
+                    Duration::ZERO,
+                    lookup_delta,
+                );
+            for ev_ino in evicted {
+                self.prune_forgotten_inode(ev_ino);
+            }
+            meta.ttl_ms = 0;
+            return meta;
+        }
 
         if remote_data_changed {
             if is_reg {
@@ -2109,8 +2883,9 @@ impl DtfsFuseV2 {
         if !self.close_batcher.enqueue(remote_fh) {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let meta = Arc::clone(&self.meta);
+                let metrics = Arc::clone(&self.metrics);
                 handle.spawn(async move {
-                    let _ = meta.async_close(remote_fh).await;
+                    close_single_with_retry(&meta, &metrics, remote_fh).await;
                 });
             }
         }
@@ -2148,14 +2923,14 @@ impl DtfsFuseV2 {
             }
         };
         if duplicate {
-            let _ = self.meta.async_close(pin_fh).await;
+            close_single_with_retry(&self.meta, &self.metrics, pin_fh).await;
             return Ok(());
         }
         // Re-check after publishing `pin_fh`: if all open handles closed while `async_open`
         // was in flight, reclaim and close `pin_fh` immediately so it never leaks.
         if !self.meta_cache.has_open_handles(remote_ino) {
             if let Some(leaked_fh) = self.take_pinned_remote_fh(remote_ino) {
-                let _ = self.meta.async_close(leaked_fh).await;
+                close_single_with_retry(&self.meta, &self.metrics, leaked_fh).await;
             }
         }
         Ok(())
@@ -2203,12 +2978,13 @@ impl DtfsFuseV2 {
         self.metrics
             .meta_cache_misses
             .fetch_add(1, Ordering::Relaxed);
+        let rpc_start_seq = self.local_mutation_seq.load(Ordering::Acquire);
         let stat = self
             .meta
             .async_stat(remote_ino, false)
             .await
             .map_err(|e| errno_from_client(&e))?;
-        Ok(self.record_server_stat(stat, false))
+        Ok(self.record_server_stat_with_rpc_seq(stat, false, 0, Some(rpc_start_seq)))
     }
 
     fn sync_passthrough_metrics(&self) {
@@ -2273,26 +3049,27 @@ impl DtfsFuseV2 {
         None
     }
 
-    /// Returns `(entries, start_index, from_cache)`.
+    /// Returns `(entries, start_index, from_cache, list_rpc_start_seq)`.
     async fn fetch_dir_entries(
         &self,
         remote_dir_ino: u64,
         dir_handle: Option<&DirHandle>,
         after_cookie: u64,
-    ) -> std::result::Result<(Arc<Vec<CompactDirEntry>>, usize, bool), i32> {
+    ) -> std::result::Result<(Arc<Vec<CompactDirEntry>>, usize, bool, Option<u64>), i32> {
         if let Some((entries, start)) =
             self.try_get_cached_dir_entries(remote_dir_ino, dir_handle, after_cookie)
         {
             self.metrics.dir_cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok((entries, start, true));
+            return Ok((entries, start, true, None));
         }
 
         self.metrics
             .dir_cache_misses
             .fetch_add(1, Ordering::Relaxed);
-        // Capture per-directory mutation generation BEFORE issuing `ListCookie` so any
-        // concurrent local mutation/invalidation prevents installing stale completeness/snapshot.
+        // Capture per-directory mutation generation AND logical local-mutation seq BEFORE
+        // issuing `ListCookie` so any concurrent local mutation/flush rejects stale entries.
         let dir_gen_before = self.meta_cache.dir_mutation_gen(remote_dir_ino);
+        let rpc_start_seq = self.local_mutation_seq.load(Ordering::Acquire);
         let page = self
             .meta
             .async_list_cookie(remote_dir_ino, after_cookie, LIST_COOKIE_PAGE_LIMIT)
@@ -2310,7 +3087,7 @@ impl DtfsFuseV2 {
             Vec::new()
         };
         for CookieEntry { cookie, name, stat } in page.entries {
-            let meta = self.record_server_stat_for_readdir(stat);
+            let meta = self.record_server_stat_for_readdir_at(stat, rpc_start_seq);
             let child_ino = meta.stat.ino;
             if meta.stat.is_dir() {
                 self.record_parent(child_ino, remote_dir_ino);
@@ -2358,7 +3135,7 @@ impl DtfsFuseV2 {
             });
         }
 
-        Ok((entries_arc, 0, false))
+        Ok((entries_arc, 0, false, Some(rpc_start_seq)))
     }
 
     /// Synchronous inline `FUSE_READDIR` / `FUSE_READDIRPLUS` fast path (zero `rt.spawn`,
@@ -2546,7 +3323,7 @@ impl DtfsFuseV2 {
         // offset 0 -> ".", offset 1 -> "..", offset 2 -> after=0, offset >= 3 -> after = offset - 3.
         // Each server entry with cookie `c >= 1` is encoded as `d_off = c + 3`.
         let after_cookie = if req.offset >= 3 { req.offset - 3 } else { 0 };
-        let (entries, start, from_cache) = self
+        let (entries, start, from_cache, list_rpc_start_seq) = self
             .fetch_dir_entries(remote_ino, dir_handle.as_ref(), after_cookie)
             .await?;
 
@@ -2564,15 +3341,18 @@ impl DtfsFuseV2 {
                     }
                     break;
                 }
+                let mut child_zero_ttl = false;
                 let eff_stat = if !from_cache {
-                    if let Some(st) = self
+                    if let Some((st, ttl_ms)) = self
                         .meta_cache
                         .get_inode_any_stat_and_inc_lookup(child_remote_ino, 1)
                     {
+                        child_zero_ttl = ttl_ms == 0;
                         st
                     } else {
                         match self.fetch_or_get_inode(child_remote_ino).await {
                             Ok(meta) => {
+                                child_zero_ttl = meta.ttl_ms == 0;
                                 let eff = meta.effective_compact_stat();
                                 self.meta_cache.inc_lookup_or_reinsert(
                                     meta.stat,
@@ -2598,6 +3378,7 @@ impl DtfsFuseV2 {
                 } else {
                     match self.fetch_or_get_inode(child_remote_ino).await {
                         Ok(meta) => {
+                            child_zero_ttl = meta.ttl_ms == 0;
                             let eff = meta.effective_compact_stat();
                             self.meta_cache.inc_lookup_or_reinsert(
                                 meta.stat,
@@ -2615,7 +3396,15 @@ impl DtfsFuseV2 {
                         Err(e) => return Err(e),
                     }
                 };
-                let entry_out = self.make_entry_out_from_compact(&eff_stat);
+                let mut entry_out = self.make_entry_out_from_compact(&eff_stat);
+                if child_zero_ttl
+                    || list_rpc_start_seq.is_some_and(|start_seq| {
+                        self.is_rpc_stale_for_inode(child_remote_ino, Some(start_seq))
+                    })
+                {
+                    entry_out.attr_valid = 0;
+                    entry_out.attr_valid_nsec = 0;
+                }
                 let pushed = db.push_dirent_plus(
                     entry_out,
                     child_fuse_ino,
@@ -2662,7 +3451,7 @@ impl FuseHandler for DtfsFuseV2 {
             self.notify_worker.stop_async().await;
             self.close_batcher.stop_and_drain().await;
             for pin_fh in self.take_all_pinned_remote_fhs() {
-                let _ = self.meta.async_close(pin_fh).await;
+                close_single_with_retry(&self.meta, &self.metrics, pin_fh).await;
             }
             let _ = self.data_plane.endmount().await;
             self.endmount_done.store(true, Ordering::Release);
@@ -2734,15 +3523,28 @@ impl FuseHandler for DtfsFuseV2 {
                 }
             }
 
+            let rpc_start_seq = self.local_mutation_seq.load(Ordering::Acquire);
             match self.meta.async_lookup(remote_parent, &name).await {
                 Ok(stat) => {
-                    let meta = self.record_server_stat_with_lookup(stat, false, 1);
+                    let meta = self.record_server_stat_with_rpc_seq(
+                        stat,
+                        false,
+                        1,
+                        Some(rpc_start_seq),
+                    );
                     let child_ino = meta.stat.ino;
                     self.put_child_cached(remote_parent, name_str.to_owned(), child_ino);
                     if meta.stat.is_dir() {
                         self.record_parent(child_ino, remote_parent);
                     }
-                    Ok(self.make_entry_out(&meta))
+                    let mut out = self.make_entry_out(&meta);
+                    if meta.ttl_ms == 0
+                        || self.is_rpc_stale_for_inode(child_ino, Some(rpc_start_seq))
+                    {
+                        out.attr_valid = 0;
+                        out.attr_valid_nsec = 0;
+                    }
+                    Ok(out)
                 }
                 Err(e) if e.code == libc::ENOENT => {
                     self.put_negative_cached(remote_parent, name_str.to_owned());
@@ -2762,7 +3564,12 @@ impl FuseHandler for DtfsFuseV2 {
             self.check_claim_healthy()?;
             let remote_ino = self.to_remote_ino(ctx.nodeid);
             let meta = self.fetch_or_get_inode(remote_ino).await?;
-            Ok(self.make_attr_out(&meta))
+            let mut out = self.make_attr_out(&meta);
+            if meta.ttl_ms == 0 {
+                out.attr_valid = 0;
+                out.attr_valid_nsec = 0;
+            }
+            Ok(out)
         })
     }
 
@@ -2774,20 +3581,33 @@ impl FuseHandler for DtfsFuseV2 {
         Box::pin(async move {
             self.check_claim_healthy()?;
             let remote_ino = self.to_remote_ino(ctx.nodeid);
-            let meta = if (req.sx_flags & (libc::AT_STATX_FORCE_SYNC as u32)) != 0 {
+            let (meta, rpc_start_seq) = if (req.sx_flags & (libc::AT_STATX_FORCE_SYNC as u32)) != 0
+            {
                 self.metrics
                     .meta_cache_misses
                     .fetch_add(1, Ordering::Relaxed);
+                let rpc_start_seq = self.local_mutation_seq.load(Ordering::Acquire);
                 let stat = self
                     .meta
                     .async_stat(remote_ino, false)
                     .await
                     .map_err(|e| errno_from_client(&e))?;
-                self.record_server_stat(stat, false)
+                (
+                    self.record_server_stat_with_rpc_seq(stat, false, 0, Some(rpc_start_seq)),
+                    Some(rpc_start_seq),
+                )
             } else {
-                self.fetch_or_get_inode(remote_ino).await?
+                (self.fetch_or_get_inode(remote_ino).await?, None)
             };
-            Ok(self.make_statx_out(&meta))
+            let mut out = self.make_statx_out(&meta);
+            if meta.ttl_ms == 0
+                || rpc_start_seq
+                    .is_some_and(|seq| self.is_rpc_stale_for_inode(remote_ino, Some(seq)))
+            {
+                out.attr_valid = 0;
+                out.attr_valid_nsec = 0;
+            }
+            Ok(out)
         })
     }
 
@@ -2840,6 +3660,7 @@ impl FuseHandler for DtfsFuseV2 {
                             Err(e) => return Err(errno_from_core(&e)),
                         }
                     }
+                    let _trunc_mut_guard = self.enter_local_inode_mutation(remote_ino);
                     if let Some(prefix) = trimmed_tail {
                         self.data_plane
                             .truncate_tail_chunk(remote_ino, req.size, &prefix, self.mount_id)
@@ -2932,6 +3753,7 @@ impl FuseHandler for DtfsFuseV2 {
                 return Ok(self.make_attr_out(&meta));
             }
 
+            let _mut_guard = self.enter_local_inode_mutation(remote_ino);
             let stat = if is_shrinking {
                 self.meta
                     .async_setattr(
@@ -3060,6 +3882,8 @@ impl FuseHandler for DtfsFuseV2 {
                 .await?;
             let meta = self.record_server_stat_with_lookup(stat, true, 1);
             let child_ino = meta.stat.ino;
+            self.note_local_inode_mutation(child_ino);
+            self.note_local_inode_mutation(remote_parent);
             let dtype = mode_to_dtype(meta.stat.effective_mode()) as u8;
             self.meta_cache.set_no_xattrs(child_ino, true);
             self.meta_cache
@@ -3104,6 +3928,8 @@ impl FuseHandler for DtfsFuseV2 {
                 .await?;
             let meta = self.record_server_stat_with_lookup(stat, true, 1);
             let child_ino = meta.stat.ino;
+            self.note_local_inode_mutation(child_ino);
+            self.note_local_inode_mutation(remote_parent);
             self.meta_cache.set_no_xattrs(child_ino, true);
             if self.coherence_mode() == CoherenceMode::SingleWriter {
                 let ttl = self.effective_ttl();
@@ -3156,10 +3982,12 @@ impl FuseHandler for DtfsFuseV2 {
             let is_sw = self.coherence_mode() == CoherenceMode::SingleWriter;
             self.meta_cache
                 .note_local_dir_mutation(remote_parent, 0, now_ns());
+            self.note_local_inode_mutation(remote_parent);
             self.meta_cache
                 .remove_child_update_snapshot(remote_parent, name_str, is_sw, is_sw);
 
             if let Some(child_ino) = cached_child {
+                self.note_local_inode_mutation(child_ino);
                 if let Some(child_meta) = self.meta_cache.get_inode_any(child_ino) {
                     if child_meta.stat.nlink <= 1 {
                         let still_open = self.meta_cache.mark_unlinked(child_ino);
@@ -3207,10 +4035,12 @@ impl FuseHandler for DtfsFuseV2 {
             let is_sw = self.coherence_mode() == CoherenceMode::SingleWriter;
             self.meta_cache
                 .note_local_dir_mutation(remote_parent, -1, now_ns());
+            self.note_local_inode_mutation(remote_parent);
             self.meta_cache
                 .remove_child_update_snapshot(remote_parent, name_str, is_sw, is_sw);
 
             if let Some(child_ino) = cached_child {
+                self.note_local_inode_mutation(child_ino);
                 self.meta_cache.invalidate_dir(child_ino);
                 self.meta_cache.invalidate_inode(child_ino);
                 let cidx = Self::shard_idx(child_ino);
@@ -3256,6 +4086,8 @@ impl FuseHandler for DtfsFuseV2 {
                 .await?;
             let meta = self.record_server_stat_with_lookup(stat, true, 1);
             let child_ino = meta.stat.ino;
+            self.note_local_inode_mutation(child_ino);
+            self.note_local_inode_mutation(remote_parent);
             self.meta_cache.set_no_xattrs(child_ino, true);
             if let Ok(t) = std::str::from_utf8(&target) {
                 self.meta_cache.put_symlink(child_ino, t.to_owned());
@@ -3319,6 +4151,7 @@ impl FuseHandler for DtfsFuseV2 {
                 for ino in flush_inos {
                     let _barrier = self.meta_cache.inode_barrier(ino).write_owned().await;
                     if self.data_plane.has_dirty_inode(ino) {
+                        let _mut_guard = self.enter_local_inode_mutation(ino);
                         self.data_plane
                             .flush(ino, true)
                             .await
@@ -3343,6 +4176,17 @@ impl FuseHandler for DtfsFuseV2 {
                 },
             )
             .await?;
+
+            self.note_local_inode_mutation(old_parent);
+            if new_parent != old_parent {
+                self.note_local_inode_mutation(new_parent);
+            }
+            if let Some(s) = cached_src {
+                self.note_local_inode_mutation(s);
+            }
+            if let Some(v) = cached_victim {
+                self.note_local_inode_mutation(v);
+            }
 
             let now = now_ns();
             let is_exchange = (flags & FUSE_RENAME_EXCHANGE) != 0;
@@ -3528,6 +4372,7 @@ impl FuseHandler for DtfsFuseV2 {
             if self.coherence_mode() == CoherenceMode::SharedCoherent || is_tmpfile {
                 let _barrier = self.meta_cache.inode_barrier(remote_old).write_owned().await;
                 if self.data_plane.has_dirty_inode(remote_old) {
+                    let _mut_guard = self.enter_local_inode_mutation(remote_old);
                     self.data_plane
                         .flush(remote_old, true)
                         .await
@@ -3558,6 +4403,8 @@ impl FuseHandler for DtfsFuseV2 {
 
             let meta = self.record_server_stat_with_lookup(stat, true, 1);
             let child_ino = meta.stat.ino;
+            self.note_local_inode_mutation(child_ino);
+            self.note_local_inode_mutation(remote_parent);
             let dtype = mode_to_dtype(meta.stat.effective_mode()) as u8;
             self.meta_cache
                 .note_local_dir_mutation(remote_parent, 0, now_ns());
@@ -3596,6 +4443,7 @@ impl FuseHandler for DtfsFuseV2 {
 
             let remote_fh = if is_trunc {
                 let _barrier = self.meta_cache.inode_barrier(remote_ino).write_owned().await;
+                let _mut_guard = self.enter_local_inode_mutation(remote_ino);
                 self.data_plane
                     .truncate(remote_ino, 0)
                     .await
@@ -3644,7 +4492,7 @@ impl FuseHandler for DtfsFuseV2 {
                     Ok(m) => m,
                     Err(errno) => {
                         if remote_fh != 0 {
-                            let _ = self.meta.async_close(remote_fh).await;
+                            close_single_with_retry(&self.meta, &self.metrics, remote_fh).await;
                         }
                         return Err(errno);
                     }
@@ -3876,8 +4724,9 @@ impl FuseHandler for DtfsFuseV2 {
             if !created && (flags_i32 & libc::O_TRUNC) != 0 && write_opened {
                 let child_ino = stat.ino;
                 let _barrier = self.meta_cache.inode_barrier(child_ino).write_owned().await;
+                let _mut_guard = self.enter_local_inode_mutation(child_ino);
                 if let Err(e) = self.data_plane.truncate(child_ino, 0).await {
-                    let _ = self.meta.async_close(remote_fh).await;
+                    close_single_with_retry(&self.meta, &self.metrics, remote_fh).await;
                     return Err(errno_from_core(&e));
                 }
                 match self.meta.async_truncate(child_ino, 0, remote_fh).await {
@@ -3887,7 +4736,7 @@ impl FuseHandler for DtfsFuseV2 {
                         self.data_plane.mark_fresh_inode(child_ino);
                     }
                     Err(e) => {
-                        let _ = self.meta.async_close(remote_fh).await;
+                        close_single_with_retry(&self.meta, &self.metrics, remote_fh).await;
                         return Err(errno_from_client(&e));
                     }
                 }
@@ -3911,8 +4760,10 @@ impl FuseHandler for DtfsFuseV2 {
 
             let meta = self.record_server_stat_with_lookup(stat, true, 1);
             let child_ino = meta.stat.ino;
+            self.note_local_inode_mutation(child_ino);
             let dtype = mode_to_dtype(meta.stat.effective_mode()) as u8;
             if created {
+                self.note_local_inode_mutation(remote_parent);
                 self.meta_cache.set_no_xattrs(child_ino, true);
                 self.data_plane.mark_fresh_inode(child_ino);
                 self.meta_cache
@@ -3994,6 +4845,7 @@ impl FuseHandler for DtfsFuseV2 {
 
             let meta = self.record_server_stat_with_lookup(stat, true, 1);
             let child_ino = meta.stat.ino;
+            self.note_local_inode_mutation(child_ino);
             self.meta_cache.set_no_xattrs(child_ino, true);
             self.data_plane.mark_fresh_inode(child_ino);
             let flags_i32 = req.flags as i32;
@@ -4170,12 +5022,13 @@ impl FuseHandler for DtfsFuseV2 {
             };
             let offset = if is_append_no_wb {
                 let meta = if self.coherence_mode() == CoherenceMode::SharedCoherent {
+                    let rpc_start_seq = self.local_mutation_seq.load(Ordering::Acquire);
                     let stat = self
                         .meta
                         .async_stat(remote_ino, false)
                         .await
                         .map_err(|e| errno_from_client(&e))?;
-                    self.record_server_stat(stat, false)
+                    self.record_server_stat_with_rpc_seq(stat, false, 0, Some(rpc_start_seq))
                 } else {
                     self.fetch_or_get_inode(remote_ino).await?
                 };
@@ -4213,6 +5066,7 @@ impl FuseHandler for DtfsFuseV2 {
             }
             self.meta_cache
                 .note_local_write(remote_ino, offset.saturating_add(written as u64), now);
+            self.note_local_inode_mutation(remote_ino);
 
             // Sync immediately for O_DIRECT / O_SYNC / O_DSYNC (and SharedCoherent O_APPEND
             // so concurrent append peers observe the exact appended size immediately).
@@ -4220,6 +5074,7 @@ impl FuseHandler for DtfsFuseV2 {
                 || (effective_flags & (libc::O_SYNC | libc::O_DSYNC)) != 0
                 || (is_append_no_wb && self.coherence_mode() == CoherenceMode::SharedCoherent);
             if sync_write {
+                let _mut_guard = self.enter_local_inode_mutation(remote_ino);
                 self.data_plane
                     .flush(remote_ino, true)
                     .await
@@ -4253,6 +5108,7 @@ impl FuseHandler for DtfsFuseV2 {
                     .is_some_and(|h| h.dirty_written.load(Ordering::Acquire))
                     || self.data_plane.has_dirty_inode(remote_ino);
                 if dirty {
+                    let _mut_guard = self.enter_local_inode_mutation(remote_ino);
                     self.data_plane
                         .flush(remote_ino, true)
                         .await
@@ -4303,19 +5159,21 @@ impl FuseHandler for DtfsFuseV2 {
             let discard_tmpfile = total_open == 0 && self.remove_unlinked_tmpfile(h.remote_ino);
 
             if discard_tmpfile || meta_discard {
+                let _mut_guard = self.enter_local_inode_mutation(h.remote_ino);
                 let _ = self.data_plane.discard(h.remote_ino).await;
             } else if was_dirty
                 && (self.coherence_mode() == CoherenceMode::SharedCoherent
                     || !self.is_writeback_active())
             {
+                let _mut_guard = self.enter_local_inode_mutation(h.remote_ino);
                 let _ = self.data_plane.flush(h.remote_ino, true).await;
             }
 
             if h.remote_fh != 0 {
-                let _ = self.meta.async_close(h.remote_fh).await;
+                close_single_with_retry(&self.meta, &self.metrics, h.remote_fh).await;
             }
             if let Some(pfh) = pin_fh {
-                let _ = self.meta.async_close(pfh).await;
+                close_single_with_retry(&self.meta, &self.metrics, pfh).await;
             }
             Ok(())
         })
@@ -4330,10 +5188,13 @@ impl FuseHandler for DtfsFuseV2 {
             self.check_claim_healthy()?;
             let remote_ino = self.to_remote_ino(ctx.nodeid);
             let _barrier = self.meta_cache.inode_barrier(remote_ino).write_owned().await;
-            self.data_plane
-                .flush(remote_ino, true)
-                .await
-                .map_err(|e| errno_from_core(&e))?;
+            {
+                let _mut_guard = self.enter_local_inode_mutation(remote_ino);
+                self.data_plane
+                    .flush(remote_ino, true)
+                    .await
+                    .map_err(|e| errno_from_core(&e))?;
+            }
             if !self.cfg.fsync_memory {
                 let remote_fh = self.lookup_remote_fh(req.fh);
                 let data_only = (req.fsync_flags & FUSE_FSYNC_FDATASYNC) != 0;
@@ -4520,10 +5381,13 @@ impl FuseHandler for DtfsFuseV2 {
 
             let remote_ino = self.to_remote_ino(ctx.nodeid);
             let _barrier = self.meta_cache.inode_barrier(remote_ino).write_owned().await;
-            self.data_plane
-                .flush(remote_ino, true)
-                .await
-                .map_err(|e| errno_from_core(&e))?;
+            {
+                let _mut_guard = self.enter_local_inode_mutation(remote_ino);
+                self.data_plane
+                    .flush(remote_ino, true)
+                    .await
+                    .map_err(|e| errno_from_core(&e))?;
+            }
             let remote_fh = self.lookup_remote_fh(req.fh);
             let stat = self
                 .meta
@@ -4536,6 +5400,7 @@ impl FuseHandler for DtfsFuseV2 {
             // otherwise succeed as a no-op.
             if mode == 0 {
                 if end > size {
+                    let _mut_guard = self.enter_local_inode_mutation(remote_ino);
                     let st = self
                         .meta
                         .async_setattr(remote_ino, remote_fh, 8, 0, 0, 0, end, 0, 0)
@@ -4549,6 +5414,7 @@ impl FuseHandler for DtfsFuseV2 {
                 return Ok(());
             }
 
+            let _mut_guard = self.enter_local_inode_mutation(remote_ino);
             let stop = end.min(size);
             let chunk_u64 = CHUNK as u64;
             let now = now_ns();
@@ -4629,6 +5495,7 @@ impl FuseHandler for DtfsFuseV2 {
             let remote_ino = self.to_remote_ino(ctx.nodeid);
             if self.data_plane.has_dirty_inode(remote_ino) {
                 let _barrier = self.meta_cache.inode_barrier(remote_ino).write_owned().await;
+                let _mut_guard = self.enter_local_inode_mutation(remote_ino);
                 self.data_plane
                     .flush(remote_ino, true)
                     .await
@@ -4714,12 +5581,16 @@ impl FuseHandler for DtfsFuseV2 {
                 && !self.data_plane.has_dirty_inode(dst_ino);
 
             if full_file_cow {
-                self.data_plane
-                    .flush(src_ino, true)
-                    .await
-                    .map_err(|e| errno_from_core(&e))?;
+                {
+                    let _src_mut_guard = self.enter_local_inode_mutation(src_ino);
+                    self.data_plane
+                        .flush(src_ino, true)
+                        .await
+                        .map_err(|e| errno_from_core(&e))?;
+                }
                 let src_remote_fh = self.lookup_remote_fh(req.fh_in);
                 let dst_remote_fh = self.lookup_remote_fh(req.fh_out);
+                let _dst_mut_guard = self.enter_local_inode_mutation(dst_ino);
                 match self
                     .meta
                     .async_clone_file(src_ino, src_remote_fh, dst_ino, dst_remote_fh)
@@ -4778,6 +5649,7 @@ impl FuseHandler for DtfsFuseV2 {
                 }
                 self.meta_cache
                     .note_local_write(dst_ino, req.off_out + copied, now);
+                self.note_local_inode_mutation(dst_ino);
                 if written < buf.len() {
                     break;
                 }
@@ -4787,6 +5659,7 @@ impl FuseHandler for DtfsFuseV2 {
                 && (self.coherence_mode() == CoherenceMode::SharedCoherent
                     || !self.is_writeback_active())
             {
+                let _mut_guard = self.enter_local_inode_mutation(dst_ino);
                 self.data_plane
                     .flush(dst_ino, true)
                     .await
@@ -4990,6 +5863,7 @@ impl FuseHandler for DtfsFuseV2 {
             } else {
                 self.meta_cache.invalidate_xattrs(remote_ino);
             }
+            self.note_local_inode_mutation(remote_ino);
             Ok(())
         })
     }
@@ -5053,6 +5927,7 @@ impl FuseHandler for DtfsFuseV2 {
             } else {
                 self.meta_cache.invalidate_xattrs(remote_ino);
             }
+            self.note_local_inode_mutation(remote_ino);
             Ok(())
         })
     }
@@ -5224,7 +6099,10 @@ impl FuseHandler for DtfsFuseV2 {
         _ctx: RequestContext,
         req: FuseReleaseIn,
     ) -> Option<std::result::Result<(), i32>> {
-        if self.coherence_mode() != CoherenceMode::SingleWriter || !self.close_batcher.is_active() {
+        if self.coherence_mode() != CoherenceMode::SingleWriter
+            || !self.close_batcher.is_active()
+            || !self.close_batcher.has_capacity(2)
+        {
             return None;
         }
         let Some(peek) = self.get_handle(req.fh) else {
@@ -5258,6 +6136,7 @@ impl FuseHandler for DtfsFuseV2 {
         // Re-verify invariants under per-inode barrier before removing the handle.
         if self.coherence_mode() != CoherenceMode::SingleWriter
             || !self.close_batcher.is_active()
+            || !self.close_batcher.has_capacity(2)
             || self.is_unlinked_tmpfile(peek.remote_ino)
             || self.meta_cache.is_unlinked_open(peek.remote_ino)
         {
@@ -5273,19 +6152,38 @@ impl FuseHandler for DtfsFuseV2 {
         let Some(h) = self.remove_handle(req.fh) else {
             return Some(Ok(()));
         };
-        let (open_readers, open_writers, meta_discard, _) = self.meta_cache.note_release_mode_with_fh(
-            h.remote_ino,
-            h.write_opened,
-            h.io_mode,
-            h.remote_fh != 0,
-        );
-        if meta_discard {
-            if let Some(eng) = self.data_plane.embedded_engine() {
+        let (open_readers, open_writers) = if let Some(eng) = self.data_plane.embedded_engine() {
+            let (open_readers, open_writers, meta_discard, _) =
+                self.meta_cache.note_release_mode_with_fh(
+                    h.remote_ino,
+                    h.write_opened,
+                    h.io_mode,
+                    h.remote_fh != 0,
+                );
+            if meta_discard {
                 eng.discard(h.remote_ino);
-            } else {
-                self.data_plane.invalidate(h.remote_ino);
             }
-        }
+            (open_readers, open_writers)
+        } else {
+            // ExternalClientd mode: `meta_discard` requires an async DTF1 `DISCARD` RPC.
+            // Atomically check under the inode shard lock; if an unlink raced and this release
+            // would trigger `meta_discard`, restore the handle without mutating `MetaCache`
+            // and return `None` so async `release()` sends proper `DISCARD` to `dtfs-clientd`.
+            match self
+                .meta_cache
+                .try_note_release_mode_with_fh_unless_discard(
+                    h.remote_ino,
+                    h.write_opened,
+                    h.io_mode,
+                    h.remote_fh != 0,
+                ) {
+                Some((open_readers, open_writers, _)) => (open_readers, open_writers),
+                None => {
+                    self.insert_handle(req.fh, h);
+                    return None;
+                }
+            }
+        };
         let pin_fh = if open_readers + open_writers == 0 {
             self.take_pinned_remote_fh(h.remote_ino)
         } else {
@@ -5499,6 +6397,7 @@ impl FuseHandler for DtfsFuseV2 {
         // and therefore falls through to async `setattr`.
         if has_atime && !has_size && !has_mtime && !has_ctime {
             let updated = self.meta_cache.note_local_atime(remote_ino, req_atime_ns?)?;
+            self.note_local_inode_mutation(remote_ino);
             return Some(Ok(self.make_attr_out(&updated)));
         }
 
@@ -5619,6 +6518,7 @@ impl FuseHandler for DtfsFuseV2 {
                     req_atime_ns,
                     req_ctime_ns,
                 )?;
+                self.note_local_inode_mutation(remote_ino);
                 return Some(Ok(self.make_attr_out(&updated)));
             }
         }
@@ -5654,6 +6554,7 @@ impl FuseHandler for DtfsFuseV2 {
                 return None;
             }
             let updated = self.meta_cache.note_local_atime(remote_ino, atime_ns)?;
+            self.note_local_inode_mutation(remote_ino);
             return Some(Ok(self.make_attr_out(&updated)));
         }
         Some(Ok(self.make_attr_out(&meta)))
@@ -6201,6 +7102,30 @@ pub async fn run_v2_async_with_ready(
         // and start the background coalescing CloseBatcher on the Tokio runtime.
         handler.record_server_stat_with_lookup(remote_root_stat, false, 1);
         handler.start_close_batcher(&rt_handle);
+
+        // 7a. Spawn periodic low-overhead cache maintenance & metrics refresh task.
+        {
+            let maint_handler = Arc::clone(&handler);
+            let mut maint_shutdown = internal_shutdown_rx.clone();
+            bg_tasks.push(tokio::spawn(async move {
+                maint_handler.run_maintenance();
+                let mut tick = tokio::time::interval(MAINTENANCE_INTERVAL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                tick.tick().await; // consume immediate tick
+                loop {
+                    tokio::select! {
+                        res = maint_shutdown.changed() => {
+                            if res.is_err() || *maint_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tick.tick() => {
+                            maint_handler.run_maintenance();
+                        }
+                    }
+                }
+            }));
+        }
 
         // 7b. Start adaptive coherence heartbeat + NDJSON push-stream tasks if active.
         if let Some(ref mh) = embedded_meta_http {
@@ -6979,6 +7904,12 @@ mod tests {
         xattrs: Arc<Mutex<HashMap<(u64, Vec<u8>), Vec<u8>>>>,
         next_ino: AtomicU64,
         next_fh: AtomicU64,
+        batch_close_faults: Arc<Mutex<VecDeque<tonic::Status>>>,
+        item_close_errnos: Arc<Mutex<HashMap<u64, VecDeque<i32>>>>,
+        single_close_faults: Arc<Mutex<HashMap<u64, VecDeque<std::result::Result<i32, tonic::Status>>>>>,
+        batch_inflight_now: Arc<AtomicUsize>,
+        batch_inflight_peak: Arc<AtomicUsize>,
+        batch_delay_ms: Arc<AtomicU64>,
     }
 
     #[tonic::async_trait]
@@ -7138,6 +8069,23 @@ mod tests {
         ) -> std::result::Result<tonic::Response<dtfs_client::pb::CloseReply>, tonic::Status>
         {
             let fh = req.into_inner().fh;
+            if let Some(fault) = self
+                .single_close_faults
+                .lock()
+                .unwrap()
+                .get_mut(&fh)
+                .and_then(VecDeque::pop_front)
+            {
+                match fault {
+                    Ok(errno) => {
+                        return Ok(tonic::Response::new(dtfs_client::pb::CloseReply {
+                            errno,
+                            message: format!("injected close errno {errno}"),
+                        }));
+                    }
+                    Err(status) => return Err(status),
+                }
+            }
             self.closed_fhs.lock().unwrap().push(fh);
             Ok(tonic::Response::new(dtfs_client::pb::CloseReply {
                 errno: 0,
@@ -7458,13 +8406,43 @@ mod tests {
         > {
             use dtfs_client::pb::metadata_op::Op;
             let ops = req.into_inner().ops;
+            let is_close_only = !ops.is_empty()
+                && ops.iter().all(|o| matches!(o.op, Some(Op::Close(_))));
+            if is_close_only {
+                let now_in = self.batch_inflight_now.fetch_add(1, Ordering::AcqRel) + 1;
+                self.batch_inflight_peak.fetch_max(now_in, Ordering::AcqRel);
+                let delay = self.batch_delay_ms.load(Ordering::Relaxed);
+                if delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                if let Some(status) = self.batch_close_faults.lock().unwrap().pop_front() {
+                    self.batch_inflight_now.fetch_sub(1, Ordering::AcqRel);
+                    return Err(status);
+                }
+            }
             self.batch_sizes.lock().unwrap().push(ops.len());
             let mut results = Vec::with_capacity(ops.len());
             for op in ops {
                 let res = match op.op {
                     Some(Op::Close(c)) => {
-                        self.closed_fhs.lock().unwrap().push(c.fh);
-                        dtfs_client::pb::MetadataOpResult::default()
+                        let injected = self
+                            .item_close_errnos
+                            .lock()
+                            .unwrap()
+                            .get_mut(&c.fh)
+                            .and_then(VecDeque::pop_front);
+                        if let Some(errno) = injected {
+                            dtfs_client::pb::MetadataOpResult {
+                                errno,
+                                message: format!("injected errno {errno}"),
+                                stat: None,
+                                fh: 0,
+                                created: false,
+                            }
+                        } else {
+                            self.closed_fhs.lock().unwrap().push(c.fh);
+                            dtfs_client::pb::MetadataOpResult::default()
+                        }
                     }
                     Some(Op::CreateOpen(inner)) => {
                         let existing = self
@@ -7713,6 +8691,9 @@ mod tests {
                 };
                 results.push(res);
             }
+            if is_close_only {
+                self.batch_inflight_now.fetch_sub(1, Ordering::AcqRel);
+            }
             Ok(tonic::Response::new(dtfs_client::pb::MetadataBatchReply {
                 errno: 0,
                 message: String::new(),
@@ -7860,6 +8841,12 @@ mod tests {
             xattrs: Arc::clone(&xattrs),
             next_ino: AtomicU64::new(100),
             next_fh: AtomicU64::new(500),
+            batch_close_faults: Arc::new(Mutex::new(VecDeque::new())),
+            item_close_errnos: Arc::new(Mutex::new(HashMap::new())),
+            single_close_faults: Arc::new(Mutex::new(HashMap::new())),
+            batch_inflight_now: Arc::new(AtomicUsize::new(0)),
+            batch_inflight_peak: Arc::new(AtomicUsize::new(0)),
+            batch_delay_ms: Arc::new(AtomicU64::new(0)),
         };
         let (tx, rx) = oneshot::channel::<()>();
         tokio::spawn(async move {
@@ -7915,6 +8902,12 @@ mod tests {
             xattrs: Arc::new(Mutex::new(HashMap::new())),
             next_ino: AtomicU64::new(100),
             next_fh: AtomicU64::new(500),
+            batch_close_faults: Arc::new(Mutex::new(VecDeque::new())),
+            item_close_errnos: Arc::new(Mutex::new(HashMap::new())),
+            single_close_faults: Arc::new(Mutex::new(HashMap::new())),
+            batch_inflight_now: Arc::new(AtomicUsize::new(0)),
+            batch_inflight_peak: Arc::new(AtomicUsize::new(0)),
+            batch_delay_ms: Arc::new(AtomicU64::new(0)),
         };
         let (tx, rx) = oneshot::channel::<()>();
         tokio::spawn(async move {
@@ -7990,7 +8983,8 @@ mod tests {
             )
             .expect("client"),
         );
-        let batcher = CloseBatcher::new(meta);
+        let metrics = Arc::new(FuseV2Metrics::new());
+        let batcher = CloseBatcher::new(meta, metrics);
         assert!(!batcher.is_active());
         assert!(!batcher.enqueue(1));
 
@@ -11206,5 +12200,700 @@ mod tests {
         assert_eq!(metrics.claim_epoch_moves.load(Ordering::Relaxed), 0);
         assert_eq!(claim_epoch.load(Ordering::Acquire), 50);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn bounded_parent_map_and_known_dirs_stay_under_cap_and_refresh_metrics() {
+        let mut cfg = FuseV2Config::default();
+        cfg.max_inodes = 1024; // 16 per shard * 64 shards = 1024 total cap
+        let meta = Arc::new(
+            FuseClient::connect_with_handle(
+                "http://127.0.0.1:1",
+                String::new(),
+                Duration::from_secs(1),
+                1,
+                4,
+                tokio::runtime::Handle::current(),
+            )
+            .expect("client"),
+        );
+        let data_plane = Arc::new(DirectDataPlane::external(Arc::new(Dtf1DataClient::new(
+            "127.0.0.1:1".parse().unwrap(),
+            String::new(),
+            1,
+        ))));
+        let dev_null = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let passthrough = Arc::new(PassthroughManager::new(dev_null.into(), false, 4));
+        let metrics = Arc::new(FuseV2Metrics::new());
+        let fs = DtfsFuseV2::new(
+            cfg,
+            meta,
+            data_plane,
+            passthrough,
+            Arc::clone(&metrics),
+            1,
+            1,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        );
+
+        let total_cap = fs.aux_cap_per_shard * META_CACHE_SHARDS;
+        // Insert 2× cap entries across all shards into both `known_dirs` and `parent_map`.
+        for i in 1..=(total_cap * 2) as u64 {
+            let ino = 10_000 + i;
+            fs.track_known_dir(ino);
+            fs.record_parent(ino, 1);
+        }
+        assert!(
+            fs.known_dirs_len() <= total_cap,
+            "known_dirs {} exceeded total cap {total_cap}",
+            fs.known_dirs_len()
+        );
+        assert!(
+            fs.parent_map_len() <= total_cap,
+            "parent_map {} exceeded total cap {total_cap}",
+            fs.parent_map_len()
+        );
+        // Single-shard flood (multiples of 64 all hash to shard 0) also stays strictly <= shard cap.
+        for i in 1..=(fs.aux_cap_per_shard * 4) as u64 {
+            let ino = (100_000 + i) * 64;
+            fs.track_known_dir(ino);
+            fs.record_parent(ino, 64);
+        }
+        assert!(
+            fs.known_dirs[0].read().unwrap().len() <= fs.aux_cap_per_shard,
+            "shard 0 known_dirs exceeded shard cap"
+        );
+        assert!(
+            fs.parent_map[0].read().unwrap().len() <= fs.aux_cap_per_shard,
+            "shard 0 parent_map exceeded shard cap"
+        );
+
+        // Most recently inserted entry is retained (oldest-first eviction), and missing entries
+        // safely fall back to root without error.
+        let latest = (100_000 + (fs.aux_cap_per_shard * 4) as u64) * 64;
+        assert!(fs.is_known_dir(latest));
+        assert_eq!(fs.parent_fuse_ino(latest), 64);
+        assert_eq!(fs.parent_fuse_ino(999_999_999), FUSE_ROOT_ID);
+
+        // `run_maintenance` populates cache gauges in Prometheus output.
+        fs.run_maintenance();
+        assert_eq!(
+            metrics.known_dirs_entries.load(Ordering::Relaxed) as usize,
+            fs.known_dirs_len()
+        );
+        assert_eq!(
+            metrics.parent_map_entries.load(Ordering::Relaxed) as usize,
+            fs.parent_map_len()
+        );
+        let prom = metrics.render_prometheus();
+        assert!(prom.contains("dtfs_fuse_meta_cache_inodes "));
+        assert!(prom.contains("dtfs_fuse_meta_cache_pinned_inodes "));
+        assert!(prom.contains("dtfs_fuse_close_errors_total 0"));
+    }
+
+    #[tokio::test]
+    async fn close_batcher_retries_transient_errors_drops_gone_and_tracks_exhausted() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let closed_fhs = Arc::new(Mutex::new(Vec::new()));
+        let batch_sizes = Arc::new(Mutex::new(Vec::new()));
+        let batch_close_faults = Arc::new(Mutex::new(VecDeque::new()));
+        let item_close_errnos: Arc<Mutex<HashMap<u64, VecDeque<i32>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let single_close_faults: Arc<
+            Mutex<HashMap<u64, VecDeque<std::result::Result<i32, tonic::Status>>>>,
+        > = Arc::new(Mutex::new(HashMap::new()));
+        let batch_inflight_now = Arc::new(AtomicUsize::new(0));
+        let batch_inflight_peak = Arc::new(AtomicUsize::new(0));
+        let batch_delay_ms = Arc::new(AtomicU64::new(0));
+
+        let svc = MiniMockFuse {
+            open_calls: Arc::new(Mutex::new(Vec::new())),
+            unlink_calls: Arc::new(Mutex::new(Vec::new())),
+            batch_sizes: Arc::clone(&batch_sizes),
+            closed_fhs: Arc::clone(&closed_fhs),
+            setattr_calls: Arc::new(Mutex::new(Vec::new())),
+            removexattr_calls: Arc::new(Mutex::new(Vec::new())),
+            getxattr_calls: Arc::new(Mutex::new(Vec::new())),
+            claim_release_calls: Arc::new(Mutex::new(Vec::new())),
+            list_cookie_calls: Arc::new(Mutex::new(Vec::new())),
+            inodes: Arc::new(Mutex::new(HashMap::new())),
+            children: Arc::new(Mutex::new(HashMap::new())),
+            xattrs: Arc::new(Mutex::new(HashMap::new())),
+            next_ino: AtomicU64::new(100),
+            next_fh: AtomicU64::new(500),
+            batch_close_faults: Arc::clone(&batch_close_faults),
+            item_close_errnos: Arc::clone(&item_close_errnos),
+            single_close_faults: Arc::clone(&single_close_faults),
+            batch_inflight_now: Arc::clone(&batch_inflight_now),
+            batch_inflight_peak: Arc::clone(&batch_inflight_peak),
+            batch_delay_ms: Arc::clone(&batch_delay_ms),
+        };
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+            let _ = tonic::transport::Server::builder()
+                .add_service(dtfs_client::pb::fuse_server::FuseServer::new(svc))
+                .serve_with_incoming_shutdown(incoming, async move {
+                    let _ = stop_rx.await;
+                })
+                .await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let rt_handle = tokio::runtime::Handle::current();
+        let meta = Arc::new(
+            FuseClient::connect_with_handle(
+                &endpoint,
+                String::new(),
+                Duration::from_secs(5),
+                4,
+                16,
+                rt_handle.clone(),
+            )
+            .expect("client"),
+        );
+        let metrics = Arc::new(FuseV2Metrics::new());
+        let batcher = CloseBatcher::new(Arc::clone(&meta), Arc::clone(&metrics));
+        batcher.start(&rt_handle);
+
+        // 1. Two transient gRPC Unavailable errors followed by success on attempt 3.
+        {
+            let mut faults = batch_close_faults.lock().unwrap();
+            faults.push_back(tonic::Status::unavailable("server restarting"));
+            faults.push_back(tonic::Status::deadline_exceeded("slow commit"));
+        }
+        assert!(batcher.enqueue(101));
+        assert!(batcher.enqueue(102));
+        batcher.drain().await;
+
+        let mut got = closed_fhs.lock().unwrap().clone();
+        got.sort_unstable();
+        assert_eq!(got, vec![101, 102], "transient gRPC close failures must retry and succeed");
+        assert!(metrics.close_retries_total.load(Ordering::Relaxed) >= 4);
+        assert_eq!(metrics.close_errors_total.load(Ordering::Relaxed), 0);
+
+        // 2. Per-item behavior:
+        //    - fh 201: EAGAIN once -> retries and succeeds!
+        //    - fh 202: ENOENT -> dropped cleanly (0 errors, no retry)!
+        //    - fh 203: EBADF -> dropped cleanly (0 errors, no retry)!
+        //    - fh 204: ESTALE -> dropped cleanly (0 errors, no retry)!
+        //    - fh 205: EBUSY 3 times -> exhausts retries and increments close_errors_total by 1!
+        {
+            let mut m = item_close_errnos.lock().unwrap();
+            m.insert(201, VecDeque::from([libc::EAGAIN]));
+            m.insert(202, VecDeque::from([libc::ENOENT]));
+            m.insert(203, VecDeque::from([libc::EBADF]));
+            m.insert(204, VecDeque::from([libc::ESTALE]));
+            m.insert(205, VecDeque::from([libc::EBUSY, libc::EBUSY, libc::EBUSY]));
+        }
+        for fh in 201..=205u64 {
+            assert!(batcher.enqueue(fh));
+        }
+        batcher.drain().await;
+
+        assert!(
+            closed_fhs.lock().unwrap().contains(&201),
+            "per-item EAGAIN close must retry and succeed"
+        );
+        assert_eq!(
+            metrics.close_errors_total.load(Ordering::Relaxed),
+            1,
+            "only exhausted fh 205 must increment close_errors_total (ENOENT/EBADF/ESTALE dropped cleanly)"
+        );
+
+        // 3. Direct `close_single_with_retry` (used by `DtfsFuseV2::release`) retries transient
+        //    gRPC Unavailable and succeeds without incrementing `close_errors_total`.
+        single_close_faults.lock().unwrap().insert(
+            301,
+            VecDeque::from([
+                Err(tonic::Status::unavailable("blip 1")),
+                Err(tonic::Status::resource_exhausted("calm 2")),
+            ]),
+        );
+        close_single_with_retry(&meta, &metrics, 301).await;
+        assert!(closed_fhs.lock().unwrap().contains(&301));
+        assert_eq!(metrics.close_errors_total.load(Ordering::Relaxed), 1);
+
+        // 4. Concurrency: enqueue 256 handles with 30ms mock RPC delay -> runs > 1 batch in parallel
+        //    (up to CLOSE_BATCH_MAX_CONCURRENCY = 4) with every RPC <= CLOSE_BATCH_MAX_ITEMS (64).
+        batch_delay_ms.store(30, Ordering::Relaxed);
+        batch_inflight_peak.store(0, Ordering::Relaxed);
+        batch_sizes.lock().unwrap().clear();
+        for fh in 1000..1256u64 {
+            assert!(batcher.enqueue(fh));
+        }
+        batcher.drain().await;
+        assert!(
+            batch_inflight_peak.load(Ordering::Acquire) >= 2,
+            "expected concurrent close RPCs, peak inflight={}",
+            batch_inflight_peak.load(Ordering::Acquire)
+        );
+        assert!(
+            batch_inflight_peak.load(Ordering::Acquire) <= CLOSE_BATCH_MAX_CONCURRENCY,
+            "peak inflight exceeded CLOSE_BATCH_MAX_CONCURRENCY"
+        );
+        assert!(
+            batch_sizes
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|&sz| sz <= CLOSE_BATCH_MAX_ITEMS),
+            "every MetadataBatch RPC must stay <= server ceiling {CLOSE_BATCH_MAX_ITEMS}"
+        );
+
+        // 5. Queue cap backpressure: artificially fill queue to CLOSE_BATCH_QUEUE_CAP and verify
+        //    enqueue returns false and has_capacity(1) is false (never grows unboundedly).
+        {
+            let mut st = batcher.state.lock().unwrap();
+            for fh in 1..=(CLOSE_BATCH_QUEUE_CAP as u64) {
+                st.queue.push_back(fh);
+            }
+        }
+        assert_eq!(batcher.queue_len(), CLOSE_BATCH_QUEUE_CAP);
+        assert!(!batcher.has_capacity(1));
+        assert!(
+            !batcher.enqueue(999_999),
+            "enqueue must reject once CloseBatchState::queue hits CLOSE_BATCH_QUEUE_CAP"
+        );
+        {
+            batcher.state.lock().unwrap().queue.clear();
+        }
+        assert!(batcher.has_capacity(2));
+
+        batcher.stop_and_drain().await;
+        drop(stop_tx);
+    }
+
+    #[tokio::test]
+    async fn try_release_sync_external_clientd_falls_back_on_meta_discard() {
+        let (endpoint, _opens, _unlinks, _batch_sizes, _closed_fhs, _stop) =
+            spawn_mini_mock().await;
+        // `build_test_handler_with_endpoint` constructs ExternalClientd mode (`embedded_engine() == None`).
+        let fs = build_test_handler_with_endpoint(&endpoint, true);
+        fs.start_close_batcher(&tokio::runtime::Handle::current());
+        assert!(
+            fs.data_plane.embedded_engine().is_none(),
+            "test must exercise ExternalClientd data plane mode"
+        );
+
+        let ino = 777u64;
+        fs.record_server_stat(sample_stat(ino, 1024, 100), false);
+        let open_res = fs
+            .try_open_sync(
+                make_ctx(ino),
+                FuseOpenIn {
+                    flags: libc::O_RDONLY as u32,
+                    open_flags: 0,
+                },
+            )
+            .expect("ro open hit")
+            .expect("ok");
+
+        // Mark inode unlinked while open -> `try_release_sync` MUST return `None` in ExternalClientd
+        // mode (preserving the handle & `unlinked_open` flag so async `release()` sends DISCARD!).
+        assert!(fs.meta_cache.mark_unlinked(ino));
+        let rel = FuseReleaseIn {
+            fh: open_res.fh,
+            flags: 0,
+            release_flags: 0,
+            lock_owner: 0,
+        };
+        assert!(
+            fs.try_release_sync(make_ctx(ino), rel).is_none(),
+            "ExternalClientd release with pending meta_discard must fall through to async release"
+        );
+        assert!(
+            fs.get_handle(open_res.fh).is_some(),
+            "fallback must preserve OpenHandle for async release()"
+        );
+        assert!(fs.meta_cache.is_unlinked_open(ino));
+        assert!(fs.meta_cache.has_open_handles(ino));
+
+        // Direct atomic check: `try_note_release_mode_with_fh_unless_discard` refuses mutation too.
+        assert!(fs
+            .meta_cache
+            .try_note_release_mode_with_fh_unless_discard(ino, false, OpenIoMode::Cached, false)
+            .is_none());
+        assert!(fs.meta_cache.is_unlinked_open(ino));
+
+        fs.destroy().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_coherent_stale_readdir_after_local_write_flush_does_not_clobber_size() {
+        use std::os::fd::FromRawFd;
+
+        let dev_null_w = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .expect("open /dev/null");
+        let sink_fd = Arc::new(unsafe {
+            std::os::fd::OwnedFd::from_raw_fd(libc::dup(dev_null_w.as_raw_fd()))
+        });
+
+        let fs = build_test_handler(FUSE_ROOT_ID);
+        fs.coherence_mode
+            .store(CoherenceMode::SharedCoherent as u8, Ordering::Release);
+        *fs.notifier.write().unwrap() = Some(FuseNotifier::new(
+            Arc::clone(&sink_fd),
+            true,
+            Arc::clone(&fs.metrics),
+        ));
+
+        // --- Scenario A: Exact build1-shared repro (`ino = 8197`, size 1876) ---
+        // 1. Cache ino = 8197 with size = 1876, mtime_ns = 2000, ctime_ns = 2000.
+        let ino = 8197u64;
+        fs.record_server_stat(sample_stat(ino, 1876, 2000), false);
+
+        // 2. Capture `rpc_start_seq` BEFORE local write + flush (simulating concurrent
+        //    `ListCookie` started before Thread 1 wrote & flushed).
+        let rpc_start_seq = fs.local_mutation_seq.load(Ordering::Acquire);
+        fs.meta_cache.note_local_write(ino, 1876, 2000);
+        fs.note_local_inode_mutation(ino); // simulates FUSE_FLUSH completion (`!is_dirty`)
+
+        // 3. Stale ListCookie snapshot (`size = 0, mtime_ns = 1000, ctime_ns = 1000`) arrives
+        //    AFTER flush completed (`!is_dirty`).
+        let stale_stat = sample_stat(ino, 0, 1000);
+        let after_stale =
+            fs.record_server_stat_with_rpc_seq(stale_stat, false, 0, Some(rpc_start_seq));
+        assert_eq!(after_stale.effective_compact_stat().size, 1876);
+        assert_eq!(
+            after_stale.ttl_ms, 0,
+            "raced RPC response must return zero TTL to avoid kernel caching"
+        );
+        let cached = fs.meta_cache.get_inode_any(ino).unwrap();
+        assert_eq!(
+            cached.effective_compact_stat().size,
+            1876,
+            "stale ListCookie MUST NOT clobber MetaCache size to 0"
+        );
+
+        // --- Scenario B: Guard 1 isolated when stale `stat.ctime_ns > prev.stat.ctime_ns` ---
+        // Models `open(O_TRUNC)` (leaving `prev.stat` at old ctime=900) -> `write(1876)` -> `flush()`
+        // raced by `ListCookie` that saw the server's intermediate `O_TRUNC` (`size=0, ctime=1000`).
+        let ino_b = 8200u64;
+        fs.record_server_stat(sample_stat(ino_b, 0, 900), false);
+        let rpc_start_b = fs.local_mutation_seq.load(Ordering::Acquire);
+        fs.meta_cache.note_local_write(ino_b, 1876, 2000);
+        fs.note_local_inode_mutation(ino_b);
+        let after_stale_b = fs.record_server_stat_with_rpc_seq(
+            sample_stat(ino_b, 0, 1000),
+            false,
+            0,
+            Some(rpc_start_b),
+        );
+        assert_eq!(after_stale_b.effective_compact_stat().size, 1876);
+        assert_eq!(
+            fs.meta_cache
+                .get_inode_any(ino_b)
+                .unwrap()
+                .effective_compact_stat()
+                .size,
+            1876,
+            "Guard 1 must reject stale O_TRUNC snapshot even when server ctime advanced 900 -> 1000"
+        );
+
+        // --- Scenario C: Guard 1 with cold/uncached `prev == None` inserts with ZERO TTL ---
+        let cold_ino = 8198u64;
+        let cold_rpc_start = fs.local_mutation_seq.load(Ordering::Acquire);
+        fs.note_local_inode_mutation(cold_ino);
+        let cold_meta = fs.record_server_stat_with_rpc_seq(
+            sample_stat(cold_ino, 0, 1000),
+            false,
+            1,
+            Some(cold_rpc_start),
+        );
+        assert_eq!(cold_meta.ttl_ms, 0);
+        assert_eq!(cold_meta.lookup_count, 1);
+        assert!(
+            fs.meta_cache
+                .get_fresh_inode_within(cold_ino, Duration::from_millis(50))
+                .is_none(),
+            "stale cold insert must have ZERO TTL in MetaCache"
+        );
+
+        // --- Scenario D: Guard 2 (`ctime_ns` monotonicity) without any local mutation ---
+        let ino_d = 8199u64;
+        fs.record_server_stat(sample_stat(ino_d, 1876, 2000), false);
+        let fresh_seq_d = fs.local_mutation_seq.load(Ordering::Acquire);
+        let after_reordered = fs.record_server_stat_with_rpc_seq(
+            sample_stat(ino_d, 0, 1000),
+            false,
+            1,
+            Some(fresh_seq_d),
+        );
+        assert_eq!(after_reordered.effective_compact_stat().size, 1876);
+        assert_eq!(after_reordered.lookup_count, 1);
+        assert_eq!(
+            fs.meta_cache
+                .get_inode_any(ino_d)
+                .unwrap()
+                .effective_compact_stat()
+                .size,
+            1876,
+            "Guard 2 must reject reordered server response with strictly smaller ctime_ns"
+        );
+
+        // --- Scenario E: In-flight `enter_local_inode_mutation` closes mid-flush window ---
+        let mid_flush_seq;
+        {
+            let _guard = fs.enter_local_inode_mutation(ino);
+            mid_flush_seq = fs.local_mutation_seq.load(Ordering::Acquire);
+            // Even with `mid_flush_seq == current_seq` and newer `ctime_ns = 2500`, the
+            // active flush guard MUST reject a racing stale read-only stat!
+            let during = fs.record_server_stat_with_rpc_seq(
+                sample_stat(ino, 0, 2500),
+                false,
+                0,
+                Some(mid_flush_seq),
+            );
+            assert_eq!(during.effective_compact_stat().size, 1876);
+            assert_eq!(during.ttl_ms, 0);
+        }
+        // After guard drop, `last_local_mutation_seq(ino) > mid_flush_seq`, so an RPC that
+        // started mid-flush and returns post-flush is STILL rejected!
+        let post_drop = fs.record_server_stat_with_rpc_seq(
+            sample_stat(ino, 0, 2500),
+            false,
+            0,
+            Some(mid_flush_seq),
+        );
+        assert_eq!(post_drop.effective_compact_stat().size, 1876);
+
+        // Confirm ZERO false invalidations were emitted across Scenarios A..E.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            fs.metrics.notify_inval_total.load(Ordering::Acquire),
+            0,
+            "stale ListCookie/Stat responses MUST emit 0 remote invalidations"
+        );
+
+        // --- Scenario F: Genuine NEW remote truncate AFTER flush MUST update & invalidate ---
+        let post_flush_seq = fs.local_mutation_seq.load(Ordering::Acquire);
+        let after_remote_trunc = fs.record_server_stat_with_rpc_seq(
+            sample_stat(ino, 0, 3000),
+            false,
+            0,
+            Some(post_flush_seq),
+        );
+        assert_eq!(after_remote_trunc.effective_compact_stat().size, 0);
+        assert_eq!(after_remote_trunc.local_size(), None);
+        assert_eq!(
+            fs.meta_cache
+                .get_inode_any(ino)
+                .unwrap()
+                .effective_compact_stat()
+                .size,
+            0,
+            "genuine post-flush remote truncate MUST update MetaCache size to 0"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fs.metrics.notify_inval_total.load(Ordering::Acquire) < 1 && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            fs.metrics.notify_inval_total.load(Ordering::Acquire),
+            1,
+            "genuine post-flush remote truncate MUST emit notify_inval_inode"
+        );
+
+        fs.destroy().await;
+    }
+
+    #[tokio::test]
+    async fn shared_coherent_readdirplus_zeroes_attr_valid_for_raced_child() {
+        let mock = spawn_rich_mock().await;
+        let fs = build_test_handler_with_endpoint(&mock.endpoint, true);
+        fs.coherence_mode
+            .store(CoherenceMode::SharedCoherent as u8, Ordering::Release);
+        fs.record_server_stat_with_lookup(sample_dir_stat(1, 2, 1000), false, 1);
+
+        // Create directory `s_00` and two files `f_raced` + `f_clean` (server size = 0).
+        let dir_ino = fs
+            .mkdir(
+                make_ctx(1),
+                FuseMkdirIn {
+                    mode: 0o755,
+                    umask: 0,
+                },
+                b"s_00".to_vec(),
+            )
+            .await
+            .unwrap()
+            .nodeid;
+        let raced_ino = fs
+            .create(
+                make_ctx(dir_ino),
+                FuseCreateIn {
+                    flags: (libc::O_CREAT | libc::O_WRONLY) as u32,
+                    mode: libc::S_IFREG | 0o644,
+                    umask: 0,
+                    open_flags: 0,
+                },
+                b"f_raced".to_vec(),
+            )
+            .await
+            .unwrap()
+            .entry
+            .nodeid;
+        let clean_ino = fs
+            .create(
+                make_ctx(dir_ino),
+                FuseCreateIn {
+                    flags: (libc::O_CREAT | libc::O_WRONLY) as u32,
+                    mode: libc::S_IFREG | 0o644,
+                    umask: 0,
+                    open_flags: 0,
+                },
+                b"f_clean".to_vec(),
+            )
+            .await
+            .unwrap()
+            .entry
+            .nodeid;
+
+        // Simulate local write (size = 1876) on `f_raced` + active local flush guard while
+        // `ListCookie` returns the server's pre-flush `size = 0` snapshot for `f_raced`.
+        fs.meta_cache.note_local_write(raced_ino, 1876, now_ns());
+        let _active_flush = fs.enter_local_inode_mutation(raced_ino);
+
+        let dh = fs
+            .opendir(make_ctx(dir_ino), FuseOpenIn { flags: 0, open_flags: 0 })
+            .await
+            .unwrap()
+            .fh;
+        let buf = fs
+            .do_readdir(
+                make_ctx(dir_ino),
+                FuseReadIn {
+                    fh: dh,
+                    offset: 0,
+                    size: 16384,
+                    read_flags: 0,
+                    lock_owner: 0,
+                    flags: 0,
+                    padding: 0,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+
+        let mut off = 0usize;
+        let mut saw_raced = false;
+        let mut saw_clean = false;
+        while off < buf.len() {
+            let (dp, _) = crate::v2::abi::read_struct::<FuseDirentPlus>(&buf[off..]).unwrap();
+            let hdr_sz = std::mem::size_of::<FuseDirentPlus>();
+            let nlen = dp.dirent.namelen as usize;
+            let name = std::str::from_utf8(&buf[off + hdr_sz..off + hdr_sz + nlen]).unwrap();
+            if name == "f_raced" {
+                saw_raced = true;
+                assert_eq!(dp.entry_out.nodeid, raced_ino);
+                assert_eq!(
+                    dp.entry_out.attr.size, 1876,
+                    "READDIRPLUS must serve fresher MetaCache size 1876, not stale 0"
+                );
+                assert_eq!(dp.entry_out.attr_valid, 0);
+                assert_eq!(dp.entry_out.attr_valid_nsec, 0);
+            } else if name == "f_clean" {
+                saw_clean = true;
+                assert_eq!(dp.entry_out.nodeid, clean_ino);
+                assert!(
+                    dp.entry_out.attr_valid > 0 || dp.entry_out.attr_valid_nsec > 0,
+                    "unmutated sibling in SharedCoherent must retain normal attr_valid TTL"
+                );
+            }
+            off += ((hdr_sz + nlen) + 7) & !7;
+        }
+        assert!(saw_raced && saw_clean);
+        drop(_active_flush);
+        fs.destroy().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proactive_dentry_reclaim_in_maintenance_updates_prometheus_and_dispatches_batch() {
+        use std::os::fd::FromRawFd;
+
+        let dev_null_w = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .expect("open /dev/null");
+        let sink_fd = Arc::new(unsafe {
+            std::os::fd::OwnedFd::from_raw_fd(libc::dup(dev_null_w.as_raw_fd()))
+        });
+
+        let mut fs = build_test_handler(FUSE_ROOT_ID);
+        fs.cfg.max_pinned_inodes = 64;
+        fs.cfg.proactive_reclaim_min_age = Duration::from_secs(30);
+        *fs.notifier.write().unwrap() = Some(FuseNotifier::new(
+            Arc::clone(&sink_fd),
+            true,
+            Arc::clone(&fs.metrics),
+        ));
+
+        let parent = 10u64;
+        fs.meta_cache.upsert_inode_and_inc_lookup(
+            sample_dir_stat(FUSE_ROOT_ID, 3, 100),
+            1,
+            Duration::from_secs(30),
+            1,
+        );
+        fs.meta_cache.upsert_inode_and_inc_lookup(
+            sample_dir_stat(parent, 2, 100),
+            1,
+            Duration::from_secs(30),
+            1,
+        );
+        fs.meta_cache
+            .put_child(FUSE_ROOT_ID, "work".to_owned(), parent, Duration::from_secs(30));
+
+        // Populate 200 cold regular files under `parent` (pinned = 202 > max_pinned_inodes=64).
+        for i in 0..200u64 {
+            let ino = 1_000 + i;
+            fs.meta_cache.upsert_inode_and_inc_lookup(
+                sample_stat(ino, 512, 100),
+                1,
+                Duration::from_secs(30),
+                1,
+            );
+            let name = format!("cold_{i:04}");
+            fs.meta_cache
+                .put_child(parent, name, ino, Duration::from_secs(30));
+            fs.meta_cache
+                .backdate_inode_activity_for_test(ino, Duration::from_secs(60));
+        }
+
+        // Run maintenance: must collect ~138 excess cold files, enqueue InvalEntryBatch on
+        // `dtfs-fuse-notify`, increment `proactive_dentry_expires`, and update `meta_cache_dir_entries`.
+        fs.run_maintenance();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fs.metrics.proactive_dentry_expires.load(Ordering::Acquire) < 130
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let expired = fs.metrics.proactive_dentry_expires.load(Ordering::Acquire);
+        assert!(
+            expired >= 130,
+            "expected >= 130 proactive dentry expires dispatched, got {expired}"
+        );
+
+        let prom = fs.metrics.render_prometheus();
+        assert!(
+            prom.contains(&format!("dtfs_fuse_proactive_dentry_expires_total {expired}")),
+            "Prometheus output missing dtfs_fuse_proactive_dentry_expires_total: {prom}"
+        );
+        assert!(
+            prom.contains("dtfs_fuse_meta_cache_dir_entries "),
+            "Prometheus output missing dtfs_fuse_meta_cache_dir_entries: {prom}"
+        );
+
+        fs.destroy().await;
     }
 }

@@ -128,6 +128,11 @@ pub(crate) struct DurableChunks {
     direct_delta_max_gen: u64,
     direct_delta_min_ts: u64,
     direct_delta_max_ts: u64,
+    /// Optional bounded hot dedup window cap (set when `cold_metadata_enabled`
+    /// or `durable_dedup_window_max > 0`). When `Some(cap)`, `full` stays empty
+    /// and all durable proofs live in the bounded `direct_frozen` + `direct_delta`
+    /// ring capped at `cap` entries.
+    dedup_window_max: Option<usize>,
 }
 
 impl DurableChunks {
@@ -140,7 +145,37 @@ impl DurableChunks {
             direct_delta_max_gen: 0,
             direct_delta_min_ts: 0,
             direct_delta_max_ts: 0,
+            dedup_window_max: None,
         }
+    }
+
+    pub(crate) fn new_bounded(cap: usize) -> Self {
+        Self {
+            full: Arc::new(BTreeSet::new()),
+            recent: Vec::new(),
+            direct_frozen: Vec::new(),
+            direct_delta: Arc::new(HashMap::new()),
+            direct_delta_max_gen: 0,
+            direct_delta_min_ts: 0,
+            direct_delta_max_ts: 0,
+            dedup_window_max: Some(cap.max(1)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_bounded(&self) -> bool {
+        self.dedup_window_max.is_some()
+    }
+
+    #[inline]
+    fn effective_direct_cap(&self) -> usize {
+        self.dedup_window_max.unwrap_or(DIRECT_DURABLE_MAX_ENTRIES)
+    }
+
+    pub(crate) fn total_len(&self) -> usize {
+        self.full.len()
+            + self.recent.iter().map(|s| s.len()).sum::<usize>()
+            + self.direct_len()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -233,7 +268,20 @@ impl DurableChunks {
             direct_delta_max_gen: 0,
             direct_delta_min_ts: 0,
             direct_delta_max_ts: 0,
+            dedup_window_max: self.dedup_window_max,
         }
+    }
+
+    /// Record digests persisted by an incremental `DTFSC003` checkpoint into the
+    /// bounded hot dedup window without creating an unbounded `full` set.
+    pub(crate) fn record_checkpoint_durable(
+        &mut self,
+        digests: impl IntoIterator<Item = String>,
+        generation: u64,
+        now_ns: u64,
+    ) -> Vec<Arc<HashMap<String, (u64, u64)>>> {
+        let _ = self.insert_direct_at(digests, generation, now_ns);
+        self.prune_expired_direct(generation, now_ns)
     }
 
     /// Record client-direct durable digests at `generation`. Returns how many
@@ -295,16 +343,14 @@ impl DurableChunks {
                 self.direct_delta_max_ts = self.direct_delta_max_ts.max(now_ns);
             }
         }
-        if self.direct_delta.len() >= DIRECT_EPOCH_ROTATE_ENTRIES {
+        let cap = self.effective_direct_cap();
+        let rotate_threshold = DIRECT_EPOCH_ROTATE_ENTRIES.min((cap / 4).max(1));
+        if self.direct_delta.len() >= rotate_threshold {
             self.freeze_delta();
         }
-        if self.direct_len() > DIRECT_DURABLE_MAX_ENTRIES {
-            let _dropped = self.trim_direct_cap_inner(
-                generation,
-                now_ns,
-                DIRECT_DURABLE_GRACE_NS,
-                DIRECT_DURABLE_MAX_ENTRIES,
-            );
+        if self.direct_len() > cap {
+            let _dropped =
+                self.trim_direct_cap_inner(generation, now_ns, DIRECT_DURABLE_GRACE_NS, cap);
         }
         newly_marked
     }
@@ -564,12 +610,13 @@ impl DurableChunks {
         checkpoint_generation: u64,
         now_ns: u64,
     ) -> Self {
+        let cap = self.effective_direct_cap();
         self.replace_full_with_bounds(
             full,
             checkpoint_generation,
             now_ns,
             DIRECT_DURABLE_GRACE_NS,
-            DIRECT_DURABLE_MAX_ENTRIES,
+            cap,
         )
     }
 
@@ -707,6 +754,7 @@ impl DurableChunks {
             direct_delta_max_gen: dropped_delta_max_gen,
             direct_delta_min_ts: dropped_delta_min_ts,
             direct_delta_max_ts: dropped_delta_max_ts,
+            dedup_window_max: self.dedup_window_max,
         }
     }
 
@@ -2688,7 +2736,9 @@ impl PhysicalDisk {
             for entry in fs::read_dir(root)? {
                 let entry = entry?;
                 let ftype = entry.file_type()?;
-                if ftype.is_dir() && entry.file_name() == "metadata" {
+                if ftype.is_dir()
+                    && (entry.file_name() == "metadata" || entry.file_name() == "cold-pages")
+                {
                     continue;
                 }
                 // L1 owns a flat cache. Do not allow untracked subtrees or links.
@@ -3617,7 +3667,13 @@ impl Chunks {
     /// reads only the requested slice from the local object (no full-chunk
     /// read, no SHA-256); hot memory hits slice the cached Arc. Verify mode and
     /// remote materialization fall back to the whole-object verified read.
-    pub(crate) fn get_slice(&self, id: &str, offset: usize, len: usize) -> Result<Vec<u8>> {
+    pub(crate) fn get_slice_with_location(
+        &self,
+        id: &str,
+        offset: usize,
+        len: usize,
+        location: Option<&PackedLocation>,
+    ) -> Result<Vec<u8>> {
         if len == 0 {
             return Ok(Vec::new());
         }
@@ -3649,19 +3705,29 @@ impl Chunks {
             }
         }
         let key = Self::key(id)?;
-        let bytes = self.cache(id, self.read_verified(id, &key)?)?;
+        let raw = self.read_verified_with_location(id, &key, CHUNK, location)?;
+        let bytes = self.cache(id, raw)?;
         let start = offset.min(bytes.len());
         let end = offset.saturating_add(len).min(bytes.len());
         Ok(bytes[start..end].to_vec())
     }
 
     pub fn get(&self, id: &str) -> Result<Arc<Vec<u8>>> {
+        self.get_with_location(id, None)
+    }
+
+    pub(crate) fn get_with_location(
+        &self,
+        id: &str,
+        location: Option<&PackedLocation>,
+    ) -> Result<Arc<Vec<u8>>> {
         let key = Self::key(id)?;
         self.reads.fetch_add(1, Ordering::Relaxed);
         if let Some(bytes) = self.get_hot(id)? {
             return Ok(bytes);
         }
-        self.cache(id, self.read_verified(id, &key)?)
+        let raw = self.read_verified_with_location(id, &key, CHUNK, location)?;
+        self.cache(id, raw)
     }
 
     pub fn is_local_fast(&self, id: &str) -> bool {
@@ -4208,10 +4274,26 @@ impl Chunks {
         self.read_verified_with_limit(id, key, CHUNK)
     }
     fn read_verified_with_limit(&self, id: &str, key: &str, max: usize) -> Result<Vec<u8>> {
+        self.read_verified_with_location(id, key, max, None)
+    }
+
+    fn read_verified_with_location(
+        &self,
+        id: &str,
+        key: &str,
+        max: usize,
+        location: Option<&PackedLocation>,
+    ) -> Result<Vec<u8>> {
         if let Some(bytes) = self.read_local_verified(id, max)? {
             return Ok(bytes);
         }
-        self.read_remote_verified(id, key, max, self.pack_location(id)?.as_ref())
+        let fallback = if location.is_none() {
+            self.pack_location(id)?
+        } else {
+            None
+        };
+        let resolved = location.or(fallback.as_ref());
+        self.read_remote_verified(id, key, max, resolved)
     }
 
     fn read_local_verified(&self, id: &str, max: usize) -> Result<Option<Vec<u8>>> {
@@ -4751,6 +4833,22 @@ impl Chunks {
         let _ = fs::remove_file(path);
     }
 
+    /// Read a previously staged content-addressed metadata blob
+    /// (`cache_dir/metadata/<64hex>`) from local NVMe/disk if present and
+    /// within `PAGE_DECODE_MAX_BYTES`. Returns `None` on miss or local I/O
+    /// error so callers cleanly fall back to the authoritative object backend.
+    pub fn read_staged_metadata(&self, hex64: &str) -> Option<Vec<u8>> {
+        if hex64.len() != 64 || !hex64.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let path = self.root.join("metadata").join(hex64);
+        let meta = fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > crate::page_codec::PAGE_DECODE_MAX_BYTES as u64 {
+            return None;
+        }
+        fs::read(&path).ok()
+    }
+
     /// Reclaim obsolete staged metadata blobs (`cache_dir/metadata/<64hex>`)
     /// older than `grace_secs` whose digest is not referenced by `live_keys`.
     /// Runs lock-free outside `state.publish` during metadata-gc to keep local
@@ -4939,6 +5037,97 @@ impl Chunks {
                     // cannot evict a chunk re-referenced after capture.
                     existing.seq = next_seq;
                 } else {
+                    index.insert(
+                        member.id.clone(),
+                        PackIndexEntry {
+                            location: PackedLocation {
+                                pack: pack.pack.clone(),
+                                offset: member.offset,
+                                len: member.len,
+                            },
+                            seq: next_seq,
+                        },
+                    );
+                    added += 1;
+                }
+            }
+            self.pack_seq.store(next_seq, Ordering::Release);
+        }
+        {
+            let mut cache = self
+                .cache
+                .lock()
+                .map_err(|_| Error::new(libc::EIO, "cache poisoned"))?;
+            for member in &pack.members {
+                cache.mark_durable(&member.id);
+            }
+        }
+        Ok(added)
+    }
+
+    /// Cold-metadata non-authoritative dedup LRU variant of
+    /// [`Self::register_direct_pack_bounded`]: never returns `ENOSPC` when
+    /// `pack_index` reaches `limit`; instead evicts oldest-`seq` entries so
+    /// RAM stays strictly bounded while authoritative locations live inline on
+    /// `Inode::packed_chunks`.
+    pub fn register_direct_pack_lru(
+        &self,
+        pack: &DirectPackCommit,
+        limit: usize,
+    ) -> Result<usize> {
+        pack.validate()?;
+        self.register_direct_pack_lru_validated(pack, limit)
+    }
+
+    /// Pre-validated cold-metadata non-authoritative dedup LRU pack registration.
+    pub fn register_direct_pack_lru_validated(
+        &self,
+        pack: &DirectPackCommit,
+        limit: usize,
+    ) -> Result<usize> {
+        let mut added = 0usize;
+        if !pack.members.is_empty() && limit > 0 {
+            let mut index = self
+                .pack_index
+                .lock()
+                .map_err(|_| Error::new(libc::EIO, "pack index poisoned"))?;
+            let mut pending_new = BTreeSet::new();
+            for member in &pack.members {
+                if !index.contains_key(&member.id) {
+                    pending_new.insert(member.id.as_str());
+                }
+            }
+            let new_count = pending_new.len();
+            if index.len().saturating_add(new_count) > limit {
+                if new_count >= limit {
+                    index.clear();
+                } else {
+                    let excess = index.len() + new_count - limit;
+                    let evict_target = excess.max(limit / 8).min(index.len());
+                    if evict_target >= index.len() {
+                        index.clear();
+                    } else if evict_target > 0 {
+                        let mut seqs: Vec<u64> = index.values().map(|e| e.seq).collect();
+                        let (_, cutoff_ref, _) = seqs.select_nth_unstable(evict_target);
+                        let cutoff_seq = *cutoff_ref;
+                        index.retain(|_, entry| entry.seq > cutoff_seq);
+                        // If ties at `cutoff_seq` evicted fewer than `excess`, trim oldest remaining.
+                        if index.len().saturating_add(new_count) > limit {
+                            let still_excess = index.len() + new_count - limit;
+                            let keys: Vec<String> =
+                                index.keys().take(still_excess).cloned().collect();
+                            for k in keys {
+                                index.remove(&k);
+                            }
+                        }
+                    }
+                }
+            }
+            let next_seq = self.pack_seq.load(Ordering::Relaxed).saturating_add(1);
+            for member in &pack.members {
+                if let Some(existing) = index.get_mut(&member.id) {
+                    existing.seq = next_seq;
+                } else if index.len() < limit {
                     index.insert(
                         member.id.clone(),
                         PackIndexEntry {
@@ -7599,6 +7788,42 @@ mod tests {
         assert_eq!(reclaimed, b"dead-blob-payload".len() as u64);
         assert!(meta_dir.join(&live_hex).is_file());
         assert!(!meta_dir.join(&dead_hex).exists());
+    }
+
+    #[test]
+    fn physical_cache_refresh_allows_cold_pages_subdir_on_restart() {
+        let root = TempDir::new();
+        let cache = root.0.join("cache");
+        let cold_shard = cache.join("cold-pages").join("ab");
+        fs::create_dir_all(&cold_shard).unwrap();
+        fs::write(cold_shard.join("deadbeef.lz4"), b"lz4-cold-page").unwrap();
+        fs::create_dir_all(cache.join("metadata")).unwrap();
+
+        let backend: Arc<dyn Backend> = Arc::new(FileBackend::new(root.0.join("objects")).unwrap());
+        let chunks = Chunks::new_with_physical_limit(
+            cache.clone(),
+            backend.clone(),
+            (2 * CHUNK) as u64,
+            (2 * CHUNK) as u64,
+            Some((4 * CHUNK) as u64),
+        )
+        .expect("physical cache must tolerate managed metadata and cold-pages subdirs on restart");
+        let id = chunks.put(b"hello-restart").unwrap();
+        assert_eq!(chunks.get(&id).unwrap().as_ref(), b"hello-restart");
+
+        // Unexpected third-party subdirs must still be rejected fail-closed.
+        fs::create_dir_all(cache.join("unexpected-subdir")).unwrap();
+        let err = match Chunks::new_with_physical_limit(
+            cache,
+            backend,
+            (2 * CHUNK) as u64,
+            (2 * CHUNK) as u64,
+            Some((4 * CHUNK) as u64),
+        ) {
+            Ok(_) => panic!("unexpected subdir must fail closed"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, libc::EINVAL);
     }
 
     #[test]

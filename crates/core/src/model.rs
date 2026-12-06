@@ -1,12 +1,19 @@
+use crate::page_codec::ColdPageRef;
+use crate::paged_inodes::{ColdPageDirectory, L1_DIR_SHIFT, PAGES_PER_L1_DIR};
 use crate::{now_ns, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ops::{Bound, RangeBounds},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 pub const CHUNK: usize = 1024 * 1024;
 pub const INODE_PAGE_SHIFT: u32 = 12;
+pub const INODE_PAGE_SIZE: u64 = 1 << INODE_PAGE_SHIFT;
+pub const INODE_PAGE_MASK: u64 = INODE_PAGE_SIZE - 1;
 pub const DIGEST_XATTR: &str = "user.sha256";
 pub const DIGEST_XATTR_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -137,6 +144,11 @@ pub struct Inode {
     pub stat: Stat,
     pub acl: Acl,
     pub chunks: Arc<BTreeMap<u64, String>>,
+    /// Per-chunk physical pack location (`group-packs/<pack>`, offset, len)
+    /// stored inline on the inode so packed small files scale to 10B+ inodes
+    /// without an unbounded global `pack_index` in RAM or checkpoint manifests.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub packed_chunks: Arc<BTreeMap<u64, PackedLocation>>,
     /// Per-chunk valid byte ceiling set by pure-metadata non-1MiB-aligned
     /// `truncate` shrinks on durable chunks (avoids server-side chunk read +
     /// unpublished local tail chunk in `metadata_only` Direct-BOS mode).
@@ -199,6 +211,7 @@ impl Inode {
                 groups: BTreeMap::new(),
             },
             chunks: Arc::new(BTreeMap::new()),
+            packed_chunks: Arc::default(),
             chunk_valid_lens: Arc::default(),
             overlays: Arc::default(),
             overlay_groups: Arc::default(),
@@ -283,30 +296,125 @@ impl Inode {
         }
     }
 }
-/// Copy-on-write 4096-inode paged map backing `Tree.inodes`.
+/// Resident 4096-inode page slot inside [`InodeMap`].
+#[derive(Debug)]
+pub(crate) struct HotPage {
+    pub(crate) inodes: Arc<BTreeMap<u64, Arc<Inode>>>,
+    pub(crate) dirty: bool,
+    pub(crate) page_gen: u64,
+    pub(crate) last_access: AtomicU64,
+    pub(crate) backing: Option<ColdPageRef>,
+}
+
+impl HotPage {
+    fn new_dirty(inodes: BTreeMap<u64, Arc<Inode>>, tick: u64) -> Self {
+        Self {
+            inodes: Arc::new(inodes),
+            dirty: true,
+            page_gen: 1,
+            last_access: AtomicU64::new(tick),
+            backing: None,
+        }
+    }
+
+    fn new_clean(inodes: BTreeMap<u64, Arc<Inode>>, backing: ColdPageRef, tick: u64) -> Self {
+        Self {
+            inodes: Arc::new(inodes),
+            dirty: false,
+            page_gen: 0,
+            last_access: AtomicU64::new(tick),
+            backing: Some(backing),
+        }
+    }
+
+    #[inline]
+    fn touch(&self, tick: u64) {
+        self.last_access.store(tick, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn mark_dirty(&mut self, tick: u64) {
+        self.dirty = true;
+        self.page_gen = self.page_gen.wrapping_add(1).max(1);
+        self.last_access.store(tick, Ordering::Relaxed);
+    }
+}
+
+impl Clone for HotPage {
+    fn clone(&self) -> Self {
+        Self {
+            inodes: Arc::clone(&self.inodes),
+            dirty: self.dirty,
+            page_gen: self.page_gen,
+            last_access: AtomicU64::new(self.last_access.load(Ordering::Relaxed)),
+            backing: self.backing.clone(),
+        }
+    }
+}
+
+/// Copy-on-write 4096-inode two-tier hot/cold paged map backing `Tree.inodes`.
 ///
-/// Cloning clones only the outer `page_id -> Arc<BTreeMap<u64, Arc<Inode>>>`
-/// table (~4,150 `Arc` clones at 17M inodes: ~50 us vs ~3.5 s for a flat
-/// `BTreeMap` clone). Mutating one inode copies at most its single 4096-entry
-/// page via `Arc::make_mut` when shared with a frozen checkpoint or snapshot.
+/// Hot pages live in `pages: BTreeMap<u64, HotPage>` with O(1) COW `Arc` cloning.
+/// Evicted cold pages live in a compact 2-level L1->L0 [`ColdPageDirectory`]
+/// (`48 bytes/page`, ~117 MiB for 10B inodes). Every `page_id` is in at most one
+/// of `pages` or `cold` (mutually exclusive invariant).
 ///
+/// Result of inspecting an inode in [`InodeMap`] without faulting its cold page.
+#[derive(Debug, Clone)]
+pub enum HotOrColdInode {
+    Hot(Arc<Inode>),
+    Cold { page_id: u64, digest: String },
+    Missing,
+}
+
 /// Serde representation is a flat `{ino: Inode, ...}` map in ascending `u64`
 /// order, byte-for-byte identical to `BTreeMap<u64, Arc<Inode>>`.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct InodeMap {
-    pages: BTreeMap<u64, Arc<BTreeMap<u64, Arc<Inode>>>>,
+    pages: BTreeMap<u64, HotPage>,
+    cold: ColdPageDirectory,
+    /// Total live inodes across BOTH hot and cold pages.
     len: usize,
+    /// Total inodes currently resident in hot `pages`.
+    hot_len: usize,
+    /// Monotonic LRU access tick for clean-page eviction.
+    access_clock: AtomicU64,
+    /// Pages with persisted BOS backing that became empty since last checkpoint.
+    deleted_pages: BTreeSet<u64>,
+    evictions_total: u64,
+    faults_installed_total: u64,
+}
+
+impl Clone for InodeMap {
+    fn clone(&self) -> Self {
+        Self {
+            pages: self.pages.clone(),
+            cold: self.cold.clone(),
+            len: self.len,
+            hot_len: self.hot_len,
+            access_clock: AtomicU64::new(self.access_clock.load(Ordering::Relaxed)),
+            deleted_pages: self.deleted_pages.clone(),
+            evictions_total: self.evictions_total,
+            faults_installed_total: self.faults_installed_total,
+        }
+    }
 }
 
 impl PartialEq for InodeMap {
     fn eq(&self, other: &Self) -> bool {
-        if self.len != other.len || self.pages.len() != other.pages.len() {
+        if self.len != other.len
+            || self.hot_len != other.hot_len
+            || self.pages.len() != other.pages.len()
+            || self.cold != other.cold
+        {
             return false;
         }
         self.pages
             .iter()
             .zip(other.pages.iter())
-            .all(|((ka, pa), (kb, pb))| ka == kb && (Arc::ptr_eq(pa, pb) || pa == pb))
+            .all(|((ka, pa), (kb, pb))| {
+                ka == kb && (Arc::ptr_eq(&pa.inodes, &pb.inodes) || pa.inodes == pb.inodes)
+            })
     }
 }
 
@@ -317,6 +425,13 @@ impl InodeMap {
         Self::default()
     }
 
+    #[inline]
+    fn next_tick(&self) -> u64 {
+        self.access_clock
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1)
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -325,84 +440,439 @@ impl InodeMap {
         self.len == 0
     }
 
+    pub fn hot_len(&self) -> usize {
+        self.hot_len
+    }
+
+    pub fn cold_len(&self) -> u64 {
+        self.cold.total_inodes()
+    }
+
     pub fn page_count(&self) -> usize {
         self.pages.len()
     }
 
+    pub fn hot_page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    pub fn cold_page_count(&self) -> u64 {
+        self.cold.page_count()
+    }
+
+    pub fn has_cold_pages(&self) -> bool {
+        !self.cold.is_empty()
+    }
+
+    pub fn dirty_page_count(&self) -> usize {
+        self.pages.values().filter(|p| p.dirty).count()
+    }
+
+    pub fn l1_dir_block_count(&self) -> usize {
+        if !self.cold.is_empty() {
+            self.all_dir_ids().len()
+        } else if self.pages.is_empty() {
+            0
+        } else {
+            let mut dirs = BTreeSet::new();
+            for &pid in self.pages.keys() {
+                dirs.insert(ColdPageDirectory::dir_id_for_page(pid));
+            }
+            dirs.len()
+        }
+    }
+
+    pub fn evictions_total(&self) -> u64 {
+        self.evictions_total
+    }
+
+    pub fn faults_installed_total(&self) -> u64 {
+        self.faults_installed_total
+    }
+
+    pub(crate) fn reset_boot_fault_counter(&mut self) {
+        self.faults_installed_total = 0;
+    }
+
+    pub fn is_page_cold(&self, page_id: u64) -> Option<ColdPageRef> {
+        self.cold.get(page_id)
+    }
+
+    pub fn cold_page_digest(&self, page_id: u64) -> Option<String> {
+        self.cold.page_digest(page_id)
+    }
+
+    pub fn cold_directory(&self) -> &ColdPageDirectory {
+        &self.cold
+    }
+
+    pub fn seed_cold_directory(&mut self, dir: ColdPageDirectory) {
+        self.cold = dir;
+        self.len = self
+            .hot_len
+            .saturating_add(self.cold.total_inodes() as usize);
+    }
+
     pub fn get(&self, ino: &u64) -> Option<&Arc<Inode>> {
         let page_id = *ino >> INODE_PAGE_SHIFT;
-        self.pages.get(&page_id).and_then(|page| page.get(ino))
+        let page = self.pages.get(&page_id)?;
+        page.touch(self.next_tick());
+        page.inodes.get(ino)
+    }
+
+    /// Inspect `ino` without triggering a cold-page fault: returns
+    /// `Hot(Arc<Inode>)` when resident, `Cold { page_id, digest }` when its
+    /// 4096-inode page is currently evicted, or `Missing` when absent.
+    pub fn get_or_cold(&self, ino: u64) -> HotOrColdInode {
+        let page_id = ino >> INODE_PAGE_SHIFT;
+        if let Some(digest) = self.cold.page_digest(page_id) {
+            return HotOrColdInode::Cold { page_id, digest };
+        }
+        match self.pages.get(&page_id) {
+            Some(page) => {
+                page.touch(self.next_tick());
+                match page.inodes.get(&ino) {
+                    Some(node) => HotOrColdInode::Hot(Arc::clone(node)),
+                    None => HotOrColdInode::Missing,
+                }
+            }
+            None => HotOrColdInode::Missing,
+        }
+    }
+
+    pub fn get_checked(&self, ino: &u64) -> Result<Option<&Arc<Inode>>> {
+        let page_id = *ino >> INODE_PAGE_SHIFT;
+        if let Some(digest) = self.cold.page_digest(page_id) {
+            return Err(Error::page_fault(page_id, digest));
+        }
+        let Some(page) = self.pages.get(&page_id) else {
+            return Ok(None);
+        };
+        page.touch(self.next_tick());
+        Ok(page.inodes.get(ino))
     }
 
     pub fn get_mut(&mut self, ino: &u64) -> Option<&mut Arc<Inode>> {
         let page_id = *ino >> INODE_PAGE_SHIFT;
+        let tick = self.next_tick();
         let page = self.pages.get_mut(&page_id)?;
-        if !page.contains_key(ino) {
+        if !page.inodes.contains_key(ino) {
             return None;
         }
-        Arc::make_mut(page).get_mut(ino)
+        page.mark_dirty(tick);
+        Arc::make_mut(&mut page.inodes).get_mut(ino)
+    }
+
+    pub fn get_mut_checked(&mut self, ino: &u64) -> Result<Option<&mut Arc<Inode>>> {
+        let page_id = *ino >> INODE_PAGE_SHIFT;
+        if let Some(digest) = self.cold.page_digest(page_id) {
+            return Err(Error::page_fault(page_id, digest));
+        }
+        let tick = self.next_tick();
+        let Some(page) = self.pages.get_mut(&page_id) else {
+            return Ok(None);
+        };
+        if !page.inodes.contains_key(ino) {
+            return Ok(None);
+        }
+        page.mark_dirty(tick);
+        Ok(Arc::make_mut(&mut page.inodes).get_mut(ino))
     }
 
     pub fn contains_key(&self, ino: &u64) -> bool {
         self.get(ino).is_some()
     }
 
+    pub fn contains_key_checked(&self, ino: &u64) -> Result<bool> {
+        Ok(self.get_checked(ino)?.is_some())
+    }
+
     pub fn insert(&mut self, ino: u64, val: Arc<Inode>) -> Option<Arc<Inode>> {
         let page_id = ino >> INODE_PAGE_SHIFT;
+        debug_assert!(
+            !self.cold.contains_page(page_id),
+            "unchecked insert into cold page {page_id}"
+        );
+        self.deleted_pages.remove(&page_id);
+        let tick = self.next_tick();
         let page = self
             .pages
             .entry(page_id)
-            .or_insert_with(|| Arc::new(BTreeMap::new()));
-        let prev = Arc::make_mut(page).insert(ino, val);
+            .or_insert_with(|| HotPage::new_dirty(BTreeMap::new(), tick));
+        page.mark_dirty(tick);
+        let prev = Arc::make_mut(&mut page.inodes).insert(ino, val);
         if prev.is_none() {
             self.len += 1;
+            self.hot_len += 1;
         }
         prev
     }
 
+    pub fn insert_checked(&mut self, ino: u64, val: Arc<Inode>) -> Result<Option<Arc<Inode>>> {
+        let page_id = ino >> INODE_PAGE_SHIFT;
+        if let Some(digest) = self.cold.page_digest(page_id) {
+            return Err(Error::page_fault(page_id, digest));
+        }
+        Ok(self.insert(ino, val))
+    }
+
     pub fn remove(&mut self, ino: &u64) -> Option<Arc<Inode>> {
         let page_id = *ino >> INODE_PAGE_SHIFT;
+        debug_assert!(
+            !self.cold.contains_page(page_id),
+            "unchecked remove from cold page {page_id}"
+        );
+        let tick = self.next_tick();
         let page = self.pages.get_mut(&page_id)?;
-        if !page.contains_key(ino) {
+        if !page.inodes.contains_key(ino) {
             return None;
         }
-        let removed = Arc::make_mut(page).remove(ino)?;
+        page.mark_dirty(tick);
+        let removed = Arc::make_mut(&mut page.inodes).remove(ino)?;
         self.len -= 1;
-        if page.is_empty() {
+        self.hot_len -= 1;
+        if page.inodes.is_empty() {
+            let had_backing = page.backing.is_some();
             self.pages.remove(&page_id);
+            if had_backing {
+                self.deleted_pages.insert(page_id);
+            }
         }
         Some(removed)
     }
 
+    pub fn remove_checked(&mut self, ino: &u64) -> Result<Option<Arc<Inode>>> {
+        let page_id = *ino >> INODE_PAGE_SHIFT;
+        if let Some(digest) = self.cold.page_digest(page_id) {
+            return Err(Error::page_fault(page_id, digest));
+        }
+        Ok(self.remove(ino))
+    }
+
+    /// Idempotently install a cold page loaded from BOS/NVMe into the hot map.
+    /// Returns `true` if moved from cold to hot, or `false` if already hot (race).
+    pub fn install_cold_page(
+        &mut self,
+        page_id: u64,
+        cold_ref: ColdPageRef,
+        inodes: BTreeMap<u64, Arc<Inode>>,
+    ) -> bool {
+        if !self.cold.contains_page(page_id) {
+            return false;
+        }
+        self.cold.remove(page_id);
+        let tick = self.next_tick();
+        self.hot_len += inodes.len();
+        self.len = self
+            .hot_len
+            .saturating_add(self.cold.total_inodes() as usize);
+        self.pages
+            .insert(page_id, HotPage::new_clean(inodes, cold_ref, tick));
+        self.deleted_pages.remove(&page_id);
+        self.faults_installed_total = self.faults_installed_total.saturating_add(1);
+        true
+    }
+
+    /// Evict oldest-accessed clean hot pages (`dirty == false && backing.is_some()
+    /// && page_id != 0`) back into the cold directory until `hot_page_count() <=
+    /// target_hot_pages`. Returns the number of evicted pages.
+    pub fn evict_clean_pages(&mut self, target_hot_pages: usize) -> usize {
+        self.evict_clean_pages_deferred(target_hot_pages).len()
+    }
+
+    /// Evict oldest-accessed clean hot pages (`dirty == false && backing.is_some()
+    /// && page_id != 0`) back into the cold directory until `hot_page_count() <=
+    /// target_hot_pages`, returning the evicted page maps so the caller can drop
+    /// them strictly outside the exclusive `Fs` write lock.
+    pub fn evict_clean_pages_deferred(
+        &mut self,
+        target_hot_pages: usize,
+    ) -> Vec<Arc<BTreeMap<u64, Arc<Inode>>>> {
+        if target_hot_pages == 0 || self.pages.len() <= target_hot_pages {
+            return Vec::new();
+        }
+        let need_evict = self.pages.len() - target_hot_pages;
+        let mut candidates: Vec<(u64, u64)> = self
+            .pages
+            .iter()
+            .filter(|(&pid, page)| pid != 0 && !page.dirty && page.backing.is_some())
+            .map(|(&pid, page)| (page.last_access.load(Ordering::Relaxed), pid))
+            .collect();
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let evict_count = need_evict.min(candidates.len());
+        if evict_count < candidates.len() {
+            candidates.select_nth_unstable_by_key(evict_count, |&(tick, pid)| (tick, pid));
+            candidates.truncate(evict_count);
+        }
+        let mut evicted = Vec::with_capacity(evict_count);
+        for (_, pid) in candidates {
+            if let Some(page) = self.pages.remove(&pid) {
+                let HotPage {
+                    inodes, backing, ..
+                } = page;
+                let backing = backing.expect("evict candidate checked backing.is_some()");
+                self.hot_len = self.hot_len.saturating_sub(inodes.len());
+                self.cold.insert(pid, backing);
+                self.len = self
+                    .hot_len
+                    .saturating_add(self.cold.total_inodes() as usize);
+                self.evictions_total = self.evictions_total.saturating_add(1);
+                evicted.push(inodes);
+            }
+        }
+        evicted
+    }
+
+    /// Mark a persisted dirty page clean if its mutation counter `page_gen` has
+    /// not advanced since the checkpoint snapshot was taken.
+    pub fn mark_page_persisted(
+        &mut self,
+        page_id: u64,
+        expected_page_gen: u64,
+        cold_ref: ColdPageRef,
+    ) {
+        if let Some(page) = self.pages.get_mut(&page_id) {
+            page.backing = Some(cold_ref);
+            if page.page_gen == expected_page_gen {
+                page.dirty = false;
+            }
+        }
+    }
+
+    pub fn mark_deleted_pages_persisted(&mut self, persisted_deleted: &[u64]) {
+        for &pid in persisted_deleted {
+            if !self.pages.contains_key(&pid) {
+                self.deleted_pages.remove(&pid);
+            }
+        }
+    }
+
+    /// Apply persisted `DTFSPR01` pack-summary shard updates to the cold directory
+    /// and drop any legacy inline `pack_digests` from resident `HotPage::backing`
+    /// descriptors in those migrated shards so future evictions never re-populate
+    /// per-page inline packs in RAM.
+    pub fn apply_persisted_pack_shards(&mut self, shard_updates: &BTreeMap<u64, Option<String>>) {
+        for (&shard_id, digest) in shard_updates {
+            self.cold.set_pack_shard(shard_id, digest.clone());
+            let start_pid = shard_id << crate::page_codec::PACK_SHARD_SHIFT;
+            let end_pid = start_pid.saturating_add(crate::page_codec::PACK_SHARD_PAGES);
+            for (_, page) in self.pages.range_mut(start_pid..end_pid) {
+                if let Some(ref mut backing) = page.backing {
+                    if !backing.pack_digests.is_empty() {
+                        backing.pack_digests.clear();
+                        backing.pack_digests.shrink_to_fit();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn dirty_page_ids(&self) -> Vec<u64> {
+        self.pages
+            .iter()
+            .filter(|(_, p)| p.dirty)
+            .map(|(&pid, _)| pid)
+            .collect()
+    }
+
+    pub fn deleted_page_ids(&self) -> Vec<u64> {
+        self.deleted_pages.iter().copied().collect()
+    }
+
+    /// O(dirty_pages) snapshot of dirty hot pages for incremental `DTFSC003` checkpoints.
+    pub fn snapshot_dirty_pages(&self) -> Vec<(u64, u64, Arc<BTreeMap<u64, Arc<Inode>>>)> {
+        self.pages
+            .iter()
+            .filter(|(_, p)| p.dirty)
+            .map(|(&pid, p)| (pid, p.page_gen, Arc::clone(&p.inodes)))
+            .collect()
+    }
+
+    pub(crate) fn for_each_clean_hot_backing_in_dir(
+        &self,
+        dir_id: u64,
+        mut f: impl FnMut(u64, &ColdPageRef),
+    ) {
+        let start = dir_id << L1_DIR_SHIFT;
+        let end = start.saturating_add(PAGES_PER_L1_DIR);
+        for (&pid, page) in self.pages.range(start..end) {
+            if !page.dirty {
+                if let Some(ref backing) = page.backing {
+                    f(pid, backing);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn for_each_hot_backing_digest(&self, mut f: impl FnMut(&str)) {
+        for page in self.pages.values() {
+            if let Some(ref backing) = page.backing {
+                f(&backing.digest);
+            }
+        }
+    }
+
+    pub(crate) fn all_dir_ids(&self) -> BTreeSet<u64> {
+        let mut dirs: BTreeSet<u64> = self.cold.dir_ids().into_iter().collect();
+        for &pid in self.pages.keys() {
+            dirs.insert(ColdPageDirectory::dir_id_for_page(pid));
+        }
+        dirs
+    }
+
     pub fn clear(&mut self) {
         self.pages.clear();
+        self.cold.clear();
+        self.deleted_pages.clear();
         self.len = 0;
+        self.hot_len = 0;
     }
 
     pub fn first_key_value(&self) -> Option<(&u64, &Arc<Inode>)> {
         self.pages
             .first_key_value()
-            .and_then(|(_, page)| page.first_key_value())
+            .and_then(|(_, page)| page.inodes.first_key_value())
     }
 
     pub fn last_key_value(&self) -> Option<(&u64, &Arc<Inode>)> {
         self.pages
             .last_key_value()
-            .and_then(|(_, page)| page.last_key_value())
+            .and_then(|(_, page)| page.inodes.last_key_value())
     }
 
     pub fn retain<F>(&mut self, mut f: F)
     where
         F: FnMut(&u64, &mut Arc<Inode>) -> bool,
     {
-        let mut new_len = 0usize;
-        self.pages.retain(|_, page| {
-            let map = Arc::make_mut(page);
-            map.retain(|k, v| f(k, v));
-            new_len += map.len();
-            !map.is_empty()
+        let mut new_hot_len = 0usize;
+        let tick = self.next_tick();
+        let deleted = &mut self.deleted_pages;
+        self.pages.retain(|&page_id, page| {
+            let before = page.inodes.len();
+            let (after, is_empty) = {
+                let map = Arc::make_mut(&mut page.inodes);
+                map.retain(|k, v| f(k, v));
+                (map.len(), map.is_empty())
+            };
+            if after != before {
+                page.mark_dirty(tick);
+            }
+            new_hot_len += after;
+            if is_empty {
+                if page.backing.is_some() {
+                    deleted.insert(page_id);
+                }
+                false
+            } else {
+                true
+            }
         });
-        self.len = new_len;
+        self.hot_len = new_hot_len;
+        self.len = self
+            .hot_len
+            .saturating_add(self.cold.total_inodes() as usize);
     }
 
     pub fn append(&mut self, other: &mut Self) {
@@ -410,19 +880,25 @@ impl InodeMap {
             return;
         }
         let other_pages = std::mem::take(&mut other.pages);
-        other.len = 0;
-        for (page_id, other_page) in other_pages {
-            if other_page.is_empty() {
+        other.hot_len = 0;
+        other.len = other.cold.total_inodes() as usize;
+        let tick = self.next_tick();
+        for (page_id, mut other_page) in other_pages {
+            if other_page.inodes.is_empty() {
                 continue;
             }
+            self.deleted_pages.remove(&page_id);
             match self.pages.entry(page_id) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
-                    self.len += other_page.len();
+                    self.hot_len += other_page.inodes.len();
+                    other_page.mark_dirty(tick);
                     slot.insert(other_page);
                 }
                 std::collections::btree_map::Entry::Occupied(mut slot) => {
-                    let mut incoming = Arc::unwrap_or_clone(other_page);
-                    let target = Arc::make_mut(slot.get_mut());
+                    let mut incoming = Arc::unwrap_or_clone(other_page.inodes);
+                    let page = slot.get_mut();
+                    page.mark_dirty(tick);
+                    let target = Arc::make_mut(&mut page.inodes);
                     let before = target.len();
                     if target.last_key_value().is_none_or(|(&lk, _)| {
                         incoming.first_key_value().is_none_or(|(&fk, _)| lk < fk)
@@ -431,10 +907,13 @@ impl InodeMap {
                     } else {
                         target.extend(incoming);
                     }
-                    self.len += target.len() - before;
+                    self.hot_len += target.len() - before;
                 }
             }
         }
+        self.len = self
+            .hot_len
+            .saturating_add(self.cold.total_inodes() as usize);
     }
 
     pub fn iter(&self) -> InodeMapIter<'_> {
@@ -442,7 +921,7 @@ impl InodeMap {
             pages: self.pages.iter(),
             front: None,
             back: None,
-            remaining: self.len,
+            remaining: self.hot_len,
         }
     }
 
@@ -492,11 +971,11 @@ impl InodeMap {
         &self,
     ) -> impl DoubleEndedIterator<Item = &Arc<BTreeMap<u64, Arc<Inode>>>> + ExactSizeIterator + '_
     {
-        self.pages.values()
+        self.pages.values().map(|p| &p.inodes)
     }
 
     pub fn page(&self, page_id: u64) -> Option<&Arc<BTreeMap<u64, Arc<Inode>>>> {
-        self.pages.get(&page_id)
+        self.pages.get(&page_id).map(|p| &p.inodes)
     }
 
     pub fn page_ids(&self) -> impl DoubleEndedIterator<Item = u64> + ExactSizeIterator + '_ {
@@ -507,13 +986,17 @@ impl InodeMap {
         if batch.is_empty() {
             return;
         }
+        self.deleted_pages.remove(&page_id);
+        let tick = self.next_tick();
         match self.pages.entry(page_id) {
             std::collections::btree_map::Entry::Vacant(slot) => {
-                self.len += batch.len();
-                slot.insert(Arc::new(batch));
+                self.hot_len += batch.len();
+                slot.insert(HotPage::new_dirty(batch, tick));
             }
             std::collections::btree_map::Entry::Occupied(mut slot) => {
-                let target = Arc::make_mut(slot.get_mut());
+                let page = slot.get_mut();
+                page.mark_dirty(tick);
+                let target = Arc::make_mut(&mut page.inodes);
                 let before = target.len();
                 if target.last_key_value().is_none_or(|(&lk, _)| {
                     batch.first_key_value().is_none_or(|(&fk, _)| lk < fk)
@@ -522,15 +1005,18 @@ impl InodeMap {
                 } else {
                     target.extend(batch);
                 }
-                self.len += target.len() - before;
+                self.hot_len += target.len() - before;
             }
         }
+        self.len = self
+            .hot_len
+            .saturating_add(self.cold.total_inodes() as usize);
     }
 }
 
 #[derive(Clone)]
 pub struct InodeMapIter<'a> {
-    pages: std::collections::btree_map::Iter<'a, u64, Arc<BTreeMap<u64, Arc<Inode>>>>,
+    pages: std::collections::btree_map::Iter<'a, u64, HotPage>,
     front: Option<std::collections::btree_map::Iter<'a, u64, Arc<Inode>>>,
     back: Option<std::collections::btree_map::Iter<'a, u64, Arc<Inode>>>,
     remaining: usize,
@@ -549,7 +1035,7 @@ impl<'a> Iterator for InodeMapIter<'a> {
                 self.front = None;
             }
             if let Some((_, page)) = self.pages.next() {
-                self.front = Some(page.iter());
+                self.front = Some(page.inodes.iter());
                 continue;
             }
             if let Some(back) = &mut self.back {
@@ -579,7 +1065,7 @@ impl DoubleEndedIterator for InodeMapIter<'_> {
                 self.back = None;
             }
             if let Some((_, page)) = self.pages.next_back() {
-                self.back = Some(page.iter());
+                self.back = Some(page.inodes.iter());
                 continue;
             }
             if let Some(front) = &mut self.front {
@@ -603,7 +1089,7 @@ impl ExactSizeIterator for InodeMapIter<'_> {
 impl std::iter::FusedIterator for InodeMapIter<'_> {}
 
 pub struct InodeMapIntoIter {
-    pages: std::collections::btree_map::IntoIter<u64, Arc<BTreeMap<u64, Arc<Inode>>>>,
+    pages: std::collections::btree_map::IntoIter<u64, HotPage>,
     front: Option<std::collections::btree_map::IntoIter<u64, Arc<Inode>>>,
     back: Option<std::collections::btree_map::IntoIter<u64, Arc<Inode>>>,
     remaining: usize,
@@ -622,7 +1108,7 @@ impl Iterator for InodeMapIntoIter {
                 self.front = None;
             }
             if let Some((_, page)) = self.pages.next() {
-                self.front = Some(Arc::unwrap_or_clone(page).into_iter());
+                self.front = Some(Arc::unwrap_or_clone(page.inodes).into_iter());
                 continue;
             }
             if let Some(back) = &mut self.back {
@@ -652,7 +1138,7 @@ impl DoubleEndedIterator for InodeMapIntoIter {
                 self.back = None;
             }
             if let Some((_, page)) = self.pages.next_back() {
-                self.back = Some(Arc::unwrap_or_clone(page).into_iter());
+                self.back = Some(Arc::unwrap_or_clone(page.inodes).into_iter());
                 continue;
             }
             if let Some(front) = &mut self.front {
@@ -677,7 +1163,7 @@ impl std::iter::FusedIterator for InodeMapIntoIter {}
 
 #[derive(Clone)]
 pub struct InodeMapRange<'a> {
-    pages: Option<std::collections::btree_map::Range<'a, u64, Arc<BTreeMap<u64, Arc<Inode>>>>>,
+    pages: Option<std::collections::btree_map::Range<'a, u64, HotPage>>,
     front: Option<std::collections::btree_map::Range<'a, u64, Arc<Inode>>>,
     back: Option<std::collections::btree_map::Range<'a, u64, Arc<Inode>>>,
     lo: u64,
@@ -709,7 +1195,7 @@ impl<'a> Iterator for InodeMapRange<'a> {
             }
             if let Some(pages) = &mut self.pages {
                 if let Some((_, page)) = pages.next() {
-                    self.front = Some(page.range(self.lo..=self.hi));
+                    self.front = Some(page.inodes.range(self.lo..=self.hi));
                     continue;
                 }
                 self.pages = None;
@@ -736,7 +1222,7 @@ impl DoubleEndedIterator for InodeMapRange<'_> {
             }
             if let Some(pages) = &mut self.pages {
                 if let Some((_, page)) = pages.next_back() {
-                    self.back = Some(page.range(self.lo..=self.hi));
+                    self.back = Some(page.inodes.range(self.lo..=self.hi));
                     continue;
                 }
                 self.pages = None;
@@ -771,7 +1257,7 @@ impl IntoIterator for InodeMap {
             pages: self.pages.into_iter(),
             front: None,
             back: None,
-            remaining: self.len,
+            remaining: self.hot_len,
         }
     }
 }
@@ -835,7 +1321,7 @@ impl Serialize for InodeMap {
         S: serde::Serializer,
     {
         use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(self.len))?;
+        let mut map = serializer.serialize_map(Some(self.hot_len))?;
         for (ino, inode) in self.iter() {
             map.serialize_entry(ino, inode)?;
         }
@@ -924,7 +1410,7 @@ pub struct Snapshot {
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PackedLocation {
+pub struct PackedLocation {
     pub pack: String,
     pub offset: u32,
     pub len: u32,
@@ -1031,6 +1517,25 @@ pub struct Limits {
     /// its own policy (default 120 s).
     #[serde(default)]
     pub zombie_grace_ms: u64,
+    /// Enable 2-tier hot/cold paged metadata (`DTFSC003` checkpoints, inline
+    /// `Inode::packed_chunks`, bounded non-authoritative `pack_index` LRU,
+    /// bounded `DurableChunks` dedup window, O(dirty_pages) incremental persist).
+    #[serde(default)]
+    pub cold_metadata_enabled: bool,
+    /// Cap on hot resident 4096-inode pages in RAM (`0` = unlimited). When > 0,
+    /// clean persisted pages (except page 0) evict to the compact L1->L0 cold
+    /// directory and fault on demand.
+    #[serde(default)]
+    pub hot_inode_pages_max: usize,
+    /// BOS cold metadata storage budget in bytes (`0` = unlimited), decoupled
+    /// from the in-memory `metadata_bytes` RAM budget.
+    #[serde(default)]
+    pub metadata_store_bytes: u64,
+    /// Maximum hot durable-chunk dedup window entries (`0` = legacy full set;
+    /// when > 0 or `cold_metadata_enabled`, bounds `DurableChunks` hot dedup
+    /// cache to `durable_dedup_window_max.max(262_144)` entries).
+    #[serde(default)]
+    pub durable_dedup_window_max: usize,
 }
 
 fn default_admission_dirty_age_ms() -> u64 {
@@ -1090,10 +1595,29 @@ impl Default for Limits {
             checkpoint_segment_parallel: 0,
             verify_reads: true,
             zombie_grace_ms: 0,
+            cold_metadata_enabled: false,
+            hot_inode_pages_max: 0,
+            metadata_store_bytes: 0,
+            durable_dedup_window_max: 0,
         }
     }
 }
 impl Limits {
+    /// True when the two-tier cold metadata engine (`DTFSC003`) is active.
+    pub fn cold_mode(&self) -> bool {
+        self.cold_metadata_enabled || self.hot_inode_pages_max > 0
+    }
+
+    /// Bounded `DurableChunks` hot dedup window cap when cold metadata or
+    /// explicit dedup window bounding is enabled.
+    pub fn effective_durable_dedup_window(&self) -> Option<usize> {
+        if self.cold_mode() || self.durable_dedup_window_max > 0 {
+            Some(self.durable_dedup_window_max.max(262_144))
+        } else {
+            None
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !(16..=16_777_216).contains(&self.checkpoint_segment_inodes) {
             return Err(Error::new(

@@ -3996,4 +3996,4 @@ module_exit(dtfs_srv_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("DTFS kernel FS core and DTF1 data plane");
-MODULE_VERSION("0.2.1");
+MODULE_VERSION("0.2.1-rc1");

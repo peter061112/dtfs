@@ -31,7 +31,8 @@ pub struct PeerReadCacheStat {
 }
 pub use meta_batch::{
     AsyncMetaBatchStats, AsyncMetaBatcher, AsyncMetaExecutor, BoxMetaBatchFuture, MetaBatcher,
-    MetaOp, MetaOutcome, DEFAULT_ASYNC_MAX_INFLIGHT, MAX_BATCH_BYTES, MAX_BATCH_ITEMS,
+    MetaOp, MetaOutcome, DEFAULT_ASYNC_MAX_INFLIGHT, DEFAULT_ASYNC_MAX_PENDING, MAX_BATCH_BYTES,
+    MAX_BATCH_ITEMS,
 };
 use peer_write::RawWriteBody;
 pub use prefetch::{BlobMeta, PrefetchCache, Snapshot as PrefetchSnapshot};

@@ -23,11 +23,11 @@
      - 文件内容网络读取量从 `879.87 MB` 降至 **`23.50 MB`（减少 `97.33%`）**，客户端页读请求从 `204,473` 次降至 **`9` 次**；
      - 单命令冷启动总耗时较无属性 DTFS 加速 **`1.259x`（`-20.57%`）**，并反超本地 NVMe `ext4` 冷盘基线 **`1.395x`（纯摘要阶段加速 `1.495x` / `-33.11%`）**；
      - 单次 Bazel JVM 冷启动节省 **`3.85–4.10 CPU-s`**，首次冷惰性生成（`lazy_seed`）零耗时劣化。
-3. **客户端直连对象存储旁路 (`dtfs-clientd`) 与纯元数据服务端**
+3. **客户端直连对象存储旁路 (`dtfs-clientd`) 与 100 亿小文件冷元数据引擎**
    - `dtfs-clientd` 承接节点级 Direct-S3/BOS 数据面读写，支持零拷贝刷盘池、融合打包哈希、客户端去重、CAS 写准入与本地磁盘溢出缓存；
-   - `dtfs-server` 支持纯元数据权威模式（`metadata_only` + `direct_bos`），并落地 COW `InodeMap`、104B `InodeMeta` 内存压缩、无锁 `CoherenceHub`、`sub-10ms` Checkpoint 锁与分块僵尸回收等 Wave 3–6 核心优化。
+   - `dtfs-server` 支持纯元数据权威模式（`metadata_only` + `direct_bos`）与 100 亿（10B）级分层冷元数据检查点引擎（`DTFSC003`、2-tier COW `InodeMap` + `ColdPageDirectory`、`DTFSPG02`/`DTFSLZ02` V2 二进制零写锁单 inode 冷点读 `RawPageCache`、`DTFSPR01` 分片 pack 引用块、无锁 `CoherenceHub`、`sub-10ms` Checkpoint 锁与分块僵尸回收）。
 4. **Linux 6.x 高性能 FUSE v2 (`dtfs-fuse`)**
-   - 新增 FUSE v2 引擎：支持 `/dev/fuse` `io_uring` 传输、`splice` 零拷贝、嵌入式 Direct-S3/BOS 旁路、自适应一致性流与 recall 冲刷、内联同步快路径、`KILLPRIV_V2` 与零 JSON `fuse_grpc`，无需内核头文件或 `.ko` 加载即可获得高吞吐，同时保留 `libfuse3` v1 兼容档位。
+   - 新增 FUSE v2 引擎：支持 `/dev/fuse` `io_uring` 传输、`splice` 零拷贝、嵌入式 Direct-S3/BOS 旁路、自适应一致性流与 recall 冲刷、内联同步快路径、`KILLPRIV_V2`、零 JSON `fuse_grpc` 与冷文件主动内核 dentry 回收（`DTFS_FUSE_MAX_PINNED_INODES` 长稳内存治理），无需内核头文件或 `.ko` 加载即可获得高吞吐，同时保留 `libfuse3` v1 兼容档位。
 5. **统一标准 S3 网关 (`dtfs-s3`)**
    - 基于同一 DTFS 命名空间与 Direct-S3 数据面提供标准 S3 协议网关，支持 Kernel / FUSE v2 / S3 跨客户端一致性、多云 SDK 兼容及 `>=20 GiB` 大对象分片稳定传输。
 6. **S3 / 多桶分片持久化、CoW 克隆与无锁 Data GC**

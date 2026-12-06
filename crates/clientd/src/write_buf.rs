@@ -26,7 +26,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, RwLock,
     },
     time::{Duration, Instant},
@@ -261,7 +261,15 @@ impl FrozenSpans {
         let mut spans = BTreeMap::new();
         let mut byte_len = 0usize;
         let mut max_end = 0usize;
-        for (start, data) in ds.spans {
+        for (start, mut data) in ds.spans {
+            // Trim bloated doubled Vec capacity before wrapping in Arc<Vec<u8>> (which is
+            // later shared directly into Tier-1 RamCache) so small sequential-append chunks
+            // never pin 2x spare capacity in RAM.
+            if data.capacity() > data.len().saturating_add(4096)
+                && data.len().saturating_mul(4) < data.capacity().saturating_mul(3)
+            {
+                data.shrink_to_fit();
+            }
             byte_len += data.len();
             max_end = max_end.max(start + data.len());
             spans.insert(start, Arc::new(data));
@@ -382,6 +390,9 @@ struct DirtyChunk {
     storage: ChunkStorage,
     /// When set, committed base bytes at offsets >= limit were truncated away before these writes.
     base_truncated_at: Option<usize>,
+    /// Tracks whether `(ino, cidx)` is currently queued in `WriteState::ram_spill_queue`
+    /// so each RAM chunk appears at most once in the FIFO spill queue.
+    in_spill_queue: bool,
 }
 
 impl DirtyChunk {
@@ -389,6 +400,7 @@ impl DirtyChunk {
         Self {
             storage: ChunkStorage::Ram(DirtySpans::default()),
             base_truncated_at: None,
+            in_spill_queue: false,
         }
     }
 
@@ -575,6 +587,10 @@ struct DirtyInode {
     mtime_ns: u64,
     last_touched: Instant,
     mount_id: u64,
+    /// Incremental count of full 1 MiB chunks in `chunks` for O(1) background flush eligibility.
+    full_chunk_count: usize,
+    /// Key inside `WriteState::dirty_touch_order` (`0` when not currently in `st.dirty`).
+    touch_seq: u64,
 }
 
 impl DirtyInode {
@@ -588,7 +604,15 @@ impl DirtyInode {
             mtime_ns,
             last_touched: Instant::now(),
             mount_id,
+            full_chunk_count: 0,
+            touch_seq: 0,
         }
+    }
+
+    fn recompute_full_chunk_count(&mut self) -> usize {
+        let count = self.chunks.values().filter(|dc| dc.is_full_chunk()).count();
+        self.full_chunk_count = count;
+        count
     }
 }
 
@@ -616,7 +640,33 @@ struct PendingEnoentCommit {
 }
 
 const PENDING_ENOENT_MAX_AGE: Duration = Duration::from_secs(120);
+const PENDING_ENOENT_MIN_CAP_BYTES: usize = 16 * 1024 * 1024;
+const PENDING_ENOENT_MAX_CAP_BYTES: usize = 128 * 1024 * 1024;
+const WRITEBACK_ERRORS_MAX_ENTRIES: usize = 16_384;
+const MAX_SPILL_VICTIMS_PER_TRIGGER: usize = 64;
+const MAX_SPILL_STALE_POPS_PER_TRIGGER: usize = 512;
 const RECENT_COMMIT_TTL: Duration = Duration::from_secs(30);
+
+#[inline]
+pub(crate) fn compute_max_pending_enoent_bytes(ram_write_bytes: u64) -> usize {
+    ((ram_write_bytes / 2).min(usize::MAX as u64) as usize)
+        .clamp(PENDING_ENOENT_MIN_CAP_BYTES, PENDING_ENOENT_MAX_CAP_BYTES)
+}
+
+#[inline]
+pub(crate) fn is_permanent_writeback_errno(errno: i32) -> bool {
+    matches!(
+        errno,
+        libc::EACCES
+            | libc::EFBIG
+            | libc::EISDIR
+            | libc::EINVAL
+            | libc::EROFS
+            | libc::EPERM
+            | libc::ENOTDIR
+            | libc::EBADF
+    )
+}
 const RECENT_COMMIT_MAX_ENTRIES: usize = 65_536;
 pub const PENDING_FLAG_RECENT_COMMIT: u64 = 1 << 0;
 const INODE_STATE_SHARDS: usize = 64;
@@ -758,6 +808,20 @@ impl ActiveInodeShards {
             .unwrap_or_else(|e| e.into_inner());
         if w.recent.get(&ino).copied() == Some(expected) {
             w.recent.remove(&ino);
+        }
+    }
+
+    fn shrink_if_sparse(&self) {
+        for shard in &self.shards {
+            let mut w = shard.write().unwrap_or_else(|e| e.into_inner());
+            if w.dirty.capacity() > 256 && w.dirty.len().saturating_mul(4) < w.dirty.capacity() {
+                let target = w.dirty.len().max(64);
+                w.dirty.shrink_to(target);
+            }
+            if w.recent.capacity() > 256 && w.recent.len().saturating_mul(4) < w.recent.capacity() {
+                let target = w.recent.len().max(64);
+                w.recent.shrink_to(target);
+            }
         }
     }
 }
@@ -906,6 +970,34 @@ impl FreshInodeShards {
         w.known_zero_from.remove(&ino);
     }
 
+    fn shrink_if_sparse(&self) {
+        for shard_lock in &self.shards {
+            let mut guard = shard_lock.write().unwrap_or_else(|e| e.into_inner());
+            let w = &mut *guard;
+            if w.fresh.capacity() > 256 && w.fresh.len().saturating_mul(4) < w.fresh.capacity() {
+                let target = w.fresh.len().max(64);
+                w.fresh.shrink_to(target);
+            }
+            if w.known_zero_from.capacity() > 256
+                && w.known_zero_from.len().saturating_mul(4) < w.known_zero_from.capacity()
+            {
+                let target = w.known_zero_from.len().max(64);
+                w.known_zero_from.shrink_to(target);
+            }
+            if w.known_zero_from_order.len() > w.known_zero_from.len().saturating_mul(2).max(256) {
+                let map = &w.known_zero_from;
+                w.known_zero_from_order.retain(|k| map.contains_key(k));
+            }
+            if w.known_zero_from_order.capacity() > 512
+                && w.known_zero_from_order.len().saturating_mul(4)
+                    < w.known_zero_from_order.capacity()
+            {
+                let target = w.known_zero_from_order.len().max(128);
+                w.known_zero_from_order.shrink_to(target);
+            }
+        }
+    }
+
     #[cfg(test)]
     fn get_known_zero_from(&self, ino: u64) -> Option<u64> {
         self.shards[ino_shard(ino)]
@@ -942,16 +1034,38 @@ pub(crate) fn pending_enoent_backoff(attempts: u32) -> Duration {
 
 struct WriteState {
     dirty: BTreeMap<u64, DirtyInode>,
+    dirty_chunk_count: usize,
+    /// Monotonic touch order (`touch_seq -> (ino, last_touched)`) for O(1) oldest-dirty
+    /// eligibility / sleep-hint queries and oldest-first spill fallback.
+    dirty_touch_order: BTreeMap<u64, (u64, Instant)>,
+    next_touch_seq: u64,
+    /// Inodes in `dirty` that currently have `full_chunk_count > 0` for O(1) background flush checks.
+    full_chunk_dirty_inos: HashSet<u64>,
+    /// FIFO queue of `(ino, chunk_index)` candidates in `Ram`/`Frozen` storage for O(1) bounded spill selection.
+    ram_spill_queue: VecDeque<(u64, u64)>,
     ram_dirty_bytes: u64,
     spilling_ram_bytes: u64,
     staged_disk_bytes: u64,
     inflight: Vec<Arc<FlushingBatch>>,
+    /// Exact refcount of active `inflight` batches containing each inode (O(1) inflight check).
+    inflight_inos: HashMap<u64, usize>,
     /// Indexed by `ino -> chunk_index -> PendingEnoentCommit` for O(1) read
     /// overlay lookup, write superseding, truncate trimming, and discard.
     pending_enoent: HashMap<u64, BTreeMap<u64, PendingEnoentCommit>>,
+    /// Exact total payload bytes pinned by `pending_enoent`.
+    pending_enoent_bytes: usize,
+    /// Monotonic insertion order (`seq -> (ino, chunk_index)`) for O(log N) oldest-first
+    /// byte-cap eviction of `pending_enoent`.
+    pending_enoent_order: BTreeMap<u64, (u64, u64)>,
+    /// Retry-deadline order (`(next_retry, seq) -> (ino, chunk_index)`) for O(1) readiness / sleep hint.
+    pending_enoent_retry_order: BTreeMap<(Instant, u64), (u64, u64)>,
     /// Counts of `pending_enoent` commits currently being retried over HTTP per inode,
     /// so `truncate()` waits for them before returning and cannot race with stale retries.
     inflight_enoent: HashMap<u64, usize>,
+    /// Bounded per-inode sticky writeback error map (FIFO-evicted at `WRITEBACK_ERRORS_MAX_ENTRIES`)
+    /// surfaced & cleared on that inode's next `flush`/`fsync` or `discard`.
+    writeback_errors: HashMap<u64, Error>,
+    writeback_error_order: VecDeque<u64>,
     /// Reference count across (`dirty`, `inflight`, `pending_enoent`, `inflight_enoent`)
     /// mirrored into `DataEngine::active_inodes` for lock-free sharded queries.
     dirty_ino_refs: HashMap<u64, usize>,
@@ -970,12 +1084,23 @@ impl WriteState {
     fn new() -> Self {
         Self {
             dirty: BTreeMap::new(),
+            dirty_chunk_count: 0,
+            dirty_touch_order: BTreeMap::new(),
+            next_touch_seq: 1,
+            full_chunk_dirty_inos: HashSet::new(),
+            ram_spill_queue: VecDeque::new(),
             ram_dirty_bytes: 0,
             spilling_ram_bytes: 0,
             staged_disk_bytes: 0,
             inflight: Vec::new(),
+            inflight_inos: HashMap::new(),
             pending_enoent: HashMap::new(),
+            pending_enoent_bytes: 0,
+            pending_enoent_order: BTreeMap::new(),
+            pending_enoent_retry_order: BTreeMap::new(),
             inflight_enoent: HashMap::new(),
+            writeback_errors: HashMap::new(),
+            writeback_error_order: VecDeque::new(),
             dirty_ino_refs: HashMap::new(),
             discard_epochs: HashMap::new(),
             truncate_epochs: HashMap::new(),
@@ -983,6 +1108,295 @@ impl WriteState {
             recent_commit_order: VecDeque::new(),
             next_batch_id: 1,
             next_pending_seq: 1,
+        }
+    }
+
+    fn touch_dirty_inode(&mut self, ino: u64, now: Instant) {
+        let Some(di) = self.dirty.get_mut(&ino) else {
+            return;
+        };
+        if di.touch_seq != 0 {
+            self.dirty_touch_order.remove(&di.touch_seq);
+        }
+        let seq = self.next_touch_seq;
+        self.next_touch_seq = self.next_touch_seq.wrapping_add(1).max(1);
+        di.last_touched = now;
+        di.touch_seq = seq;
+        self.dirty_touch_order.insert(seq, (ino, now));
+    }
+
+    fn sync_dirty_full_flag(&mut self, ino: u64) {
+        let has_full = self.dirty.get(&ino).is_some_and(|di| di.full_chunk_count > 0);
+        if has_full {
+            self.full_chunk_dirty_inos.insert(ino);
+        } else {
+            self.full_chunk_dirty_inos.remove(&ino);
+        }
+    }
+
+    fn compact_ram_spill_queue(&mut self) {
+        let dirty = &self.dirty;
+        self.ram_spill_queue.retain(|&(ino, cidx)| {
+            dirty
+                .get(&ino)
+                .and_then(|di| di.chunks.get(&cidx))
+                .is_some_and(|dc| {
+                    dc.in_spill_queue
+                        && matches!(dc.storage, ChunkStorage::Ram(_) | ChunkStorage::Frozen(_))
+                })
+        });
+        if self.ram_spill_queue.capacity() > 4096
+            && self.ram_spill_queue.len().saturating_mul(4) < self.ram_spill_queue.capacity()
+        {
+            let target = self.ram_spill_queue.len().max(1024);
+            self.ram_spill_queue.shrink_to(target);
+        }
+    }
+
+    fn push_ram_spill_candidate(&mut self, ino: u64, cidx: u64) {
+        let limit = self.dirty_chunk_count.saturating_mul(2).max(4096);
+        if self.ram_spill_queue.len() >= limit {
+            self.compact_ram_spill_queue();
+        }
+        self.ram_spill_queue.push_back((ino, cidx));
+    }
+
+    fn insert_dirty_inode(&mut self, ino: u64, mut di: DirtyInode) {
+        if let Some(old) = self.remove_dirty_inode(ino) {
+            let _ = old;
+        }
+        di.recompute_full_chunk_count();
+        let seq = self.next_touch_seq;
+        self.next_touch_seq = self.next_touch_seq.wrapping_add(1).max(1);
+        di.touch_seq = seq;
+        let touched = di.last_touched;
+        let chunks_len = di.chunks.len();
+        let has_full = di.full_chunk_count > 0;
+        let mut to_enqueue = Vec::new();
+        for (&cidx, dc) in &mut di.chunks {
+            if matches!(dc.storage, ChunkStorage::Ram(_) | ChunkStorage::Frozen(_)) {
+                dc.in_spill_queue = true;
+                to_enqueue.push(cidx);
+            } else {
+                dc.in_spill_queue = false;
+            }
+        }
+        self.dirty.insert(ino, di);
+        self.dirty_chunk_count = self.dirty_chunk_count.saturating_add(chunks_len);
+        self.dirty_touch_order.insert(seq, (ino, touched));
+        if has_full {
+            self.full_chunk_dirty_inos.insert(ino);
+        }
+        for cidx in to_enqueue {
+            self.push_ram_spill_candidate(ino, cidx);
+        }
+    }
+
+    fn remove_dirty_inode(&mut self, ino: u64) -> Option<DirtyInode> {
+        let mut di = self.dirty.remove(&ino)?;
+        if di.touch_seq != 0 {
+            self.dirty_touch_order.remove(&di.touch_seq);
+            di.touch_seq = 0;
+        }
+        self.full_chunk_dirty_inos.remove(&ino);
+        self.dirty_chunk_count = self.dirty_chunk_count.saturating_sub(di.chunks.len());
+        if self.dirty.is_empty() {
+            self.ram_spill_queue.clear();
+            if self.ram_spill_queue.capacity() > 4096 {
+                self.ram_spill_queue.shrink_to(0);
+            }
+        }
+        Some(di)
+    }
+
+    fn push_inflight_batch(&mut self, batch: Arc<FlushingBatch>) {
+        for &ino in batch.inodes.keys() {
+            *self.inflight_inos.entry(ino).or_insert(0) += 1;
+        }
+        self.inflight.push(batch);
+    }
+
+    fn remove_inflight_batch(&mut self, batch_id: u64) {
+        if let Some(pos) = self.inflight.iter().position(|b| b.id == batch_id) {
+            let batch = self.inflight.remove(pos);
+            for &ino in batch.inodes.keys() {
+                if let Some(cnt) = self.inflight_inos.get_mut(&ino) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        self.inflight_inos.remove(&ino);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn is_ino_inflight(&self, ino: u64) -> bool {
+        self.inflight_inos.contains_key(&ino) || self.inflight_enoent.contains_key(&ino)
+    }
+
+    fn insert_pending_enoent(
+        &mut self,
+        ino: u64,
+        cidx: u64,
+        entry: PendingEnoentCommit,
+        dirty_ino_count: &AtomicU64,
+        active_inodes: &ActiveInodeShards,
+    ) {
+        let new_bytes = entry.bytes.len();
+        let new_seq = entry.seq;
+        let new_retry = entry.next_retry;
+        let prev = self.pending_enoent.entry(ino).or_default().insert(cidx, entry);
+        if let Some(old) = prev {
+            self.pending_enoent_bytes = self.pending_enoent_bytes.saturating_sub(old.bytes.len());
+            self.pending_enoent_order.remove(&old.seq);
+            self.pending_enoent_retry_order
+                .remove(&(old.next_retry, old.seq));
+        } else {
+            self.mark_dirty_ref(ino, dirty_ino_count, active_inodes);
+        }
+        self.pending_enoent_bytes = self.pending_enoent_bytes.saturating_add(new_bytes);
+        self.pending_enoent_order.insert(new_seq, (ino, cidx));
+        self.pending_enoent_retry_order
+            .insert((new_retry, new_seq), (ino, cidx));
+    }
+
+    fn remove_pending_enoent_chunk(
+        &mut self,
+        ino: u64,
+        cidx: u64,
+        expected_seq: Option<u64>,
+        dirty_ino_count: &AtomicU64,
+        active_inodes: &ActiveInodeShards,
+    ) -> Option<PendingEnoentCommit> {
+        let removed = {
+            let pmap = self.pending_enoent.get_mut(&ino)?;
+            if let Some(seq) = expected_seq {
+                if !pmap.get(&cidx).is_some_and(|e| e.seq == seq) {
+                    return None;
+                }
+            }
+            let item = pmap.remove(&cidx)?;
+            if pmap.is_empty() {
+                self.pending_enoent.remove(&ino);
+            }
+            item
+        };
+        self.pending_enoent_bytes = self
+            .pending_enoent_bytes
+            .saturating_sub(removed.bytes.len());
+        self.pending_enoent_order.remove(&removed.seq);
+        self.pending_enoent_retry_order
+            .remove(&(removed.next_retry, removed.seq));
+        self.unmark_dirty_ref(ino, 1, dirty_ino_count, active_inodes);
+        Some(removed)
+    }
+
+    fn remove_pending_enoent_ino(
+        &mut self,
+        ino: u64,
+        dirty_ino_count: &AtomicU64,
+        active_inodes: &ActiveInodeShards,
+    ) -> usize {
+        let Some(pmap) = self.pending_enoent.remove(&ino) else {
+            return 0;
+        };
+        let count = pmap.len();
+        for item in pmap.values() {
+            self.pending_enoent_bytes = self.pending_enoent_bytes.saturating_sub(item.bytes.len());
+            self.pending_enoent_order.remove(&item.seq);
+            self.pending_enoent_retry_order
+                .remove(&(item.next_retry, item.seq));
+        }
+        self.unmark_dirty_ref(ino, count, dirty_ino_count, active_inodes);
+        count
+    }
+
+    fn reschedule_pending_enoent(
+        &mut self,
+        ino: u64,
+        cidx: u64,
+        expected_seq: u64,
+        new_next_retry: Instant,
+        bump_attempts: bool,
+    ) {
+        if let Some(entry) = self
+            .pending_enoent
+            .get_mut(&ino)
+            .and_then(|pmap| pmap.get_mut(&cidx))
+        {
+            if entry.seq == expected_seq {
+                self.pending_enoent_retry_order
+                    .remove(&(entry.next_retry, entry.seq));
+                if bump_attempts {
+                    entry.retry_attempts = entry.retry_attempts.saturating_add(1);
+                }
+                entry.next_retry = new_next_retry;
+                self.pending_enoent_retry_order
+                    .insert((new_next_retry, entry.seq), (ino, cidx));
+            }
+        }
+    }
+
+    fn evict_pending_enoent_to_cap(
+        &mut self,
+        max_bytes: usize,
+        dirty_ino_count: &AtomicU64,
+        active_inodes: &ActiveInodeShards,
+        metrics: &Metrics,
+    ) -> usize {
+        let mut evicted = 0usize;
+        while self.pending_enoent_bytes > max_bytes {
+            let Some((seq, (ino, cidx))) = self.pending_enoent_order.pop_first() else {
+                break;
+            };
+            if let Some(old) =
+                self.remove_pending_enoent_chunk(ino, cidx, Some(seq), dirty_ino_count, active_inodes)
+            {
+                evicted += 1;
+                metrics
+                    .enoent_commit_drops_total
+                    .fetch_add(1, Ordering::Relaxed);
+                metrics
+                    .discarded_dirty_bytes_total
+                    .fetch_add(old.bytes.len() as u64, Ordering::Relaxed);
+            }
+        }
+        evicted
+    }
+
+    fn record_writeback_error(&mut self, ino: u64, err: Error, count: &AtomicU64) {
+        if let Some(existing) = self.writeback_errors.get_mut(&ino) {
+            *existing = err;
+            return;
+        }
+        while self.writeback_errors.len() >= WRITEBACK_ERRORS_MAX_ENTRIES {
+            let Some(old_ino) = self.writeback_error_order.pop_front() else {
+                self.writeback_errors.clear();
+                break;
+            };
+            self.writeback_errors.remove(&old_ino);
+        }
+        self.writeback_errors.insert(ino, err);
+        self.writeback_error_order.push_back(ino);
+        if self.writeback_error_order.len() > WRITEBACK_ERRORS_MAX_ENTRIES * 2 {
+            let map = &self.writeback_errors;
+            self.writeback_error_order.retain(|k| map.contains_key(k));
+        }
+        count.store(self.writeback_errors.len() as u64, Ordering::Release);
+    }
+
+    fn take_writeback_error(&mut self, ino: u64, count: &AtomicU64) -> Option<Error> {
+        let err = self.writeback_errors.remove(&ino);
+        if err.is_some() {
+            count.store(self.writeback_errors.len() as u64, Ordering::Release);
+        }
+        err
+    }
+
+    fn clear_writeback_error(&mut self, ino: u64, count: &AtomicU64) {
+        if self.writeback_errors.remove(&ino).is_some() {
+            count.store(self.writeback_errors.len() as u64, Ordering::Release);
         }
     }
 
@@ -998,9 +1412,18 @@ impl WriteState {
             self.recent_commit_order.push_back((ino, now));
             active_inodes.insert_recent(ino, now);
         }
+        self.prune_recent_commits(now, recent_count, active_inodes);
+    }
+
+    fn prune_recent_commits(
+        &mut self,
+        now: Instant,
+        recent_count: &AtomicU64,
+        active_inodes: &ActiveInodeShards,
+    ) {
         while let Some(&(old_ino, ts)) = self.recent_commit_order.front() {
             if self.recent_commits.len() <= RECENT_COMMIT_MAX_ENTRIES
-                && now.duration_since(ts) <= RECENT_COMMIT_TTL
+                && now.saturating_duration_since(ts) <= RECENT_COMMIT_TTL
             {
                 break;
             }
@@ -1010,7 +1433,42 @@ impl WriteState {
                 active_inodes.remove_recent_if_ts(old_ino, ts);
             }
         }
+        if self.recent_commit_order.len() > RECENT_COMMIT_MAX_ENTRIES * 2 {
+            let commits = &self.recent_commits;
+            self.recent_commit_order
+                .retain(|&(ino, ts)| commits.get(&ino).copied() == Some(ts));
+        }
         recent_count.store(self.recent_commits.len() as u64, Ordering::Release);
+    }
+
+    fn shrink_sparse_maps(&mut self) {
+        if self.ram_spill_queue.len() > self.dirty_chunk_count {
+            self.compact_ram_spill_queue();
+        } else if self.ram_spill_queue.capacity() > 4096
+            && self.ram_spill_queue.len().saturating_mul(4) < self.ram_spill_queue.capacity()
+        {
+            let target = self.ram_spill_queue.len().max(1024);
+            self.ram_spill_queue.shrink_to(target);
+        }
+        macro_rules! shrink_map {
+            ($m:expr, $thresh:expr, $floor:expr) => {
+                if $m.capacity() > $thresh && $m.len().saturating_mul(4) < $m.capacity() {
+                    let target = $m.len().max($floor);
+                    $m.shrink_to(target);
+                }
+            };
+        }
+        shrink_map!(self.full_chunk_dirty_inos, 1024, 256);
+        shrink_map!(self.inflight_inos, 1024, 256);
+        shrink_map!(self.pending_enoent, 1024, 256);
+        shrink_map!(self.inflight_enoent, 1024, 256);
+        shrink_map!(self.writeback_errors, 1024, 256);
+        shrink_map!(self.writeback_error_order, 2048, 256);
+        shrink_map!(self.dirty_ino_refs, 4096, 512);
+        shrink_map!(self.discard_epochs, 1024, 256);
+        shrink_map!(self.truncate_epochs, 1024, 256);
+        shrink_map!(self.recent_commits, 4096, 1024);
+        shrink_map!(self.recent_commit_order, 8192, 1024);
     }
 
     fn pending_enoent_count(&self) -> u64 {
@@ -1018,6 +1476,12 @@ impl WriteState {
     }
 
     fn total_dirty_bytes(&self) -> u64 {
+        self.ram_dirty_bytes
+            .saturating_add(self.staged_disk_bytes)
+            .saturating_add(self.pending_enoent_bytes as u64)
+    }
+
+    fn queued_dirty_bytes(&self) -> u64 {
         self.ram_dirty_bytes.saturating_add(self.staged_disk_bytes)
     }
 
@@ -1025,10 +1489,7 @@ impl WriteState {
         if target_ino == 0 {
             !self.inflight.is_empty() || !self.inflight_enoent.is_empty()
         } else {
-            self.inflight
-                .iter()
-                .any(|b| b.inodes.contains_key(&target_ino))
-                || self.inflight_enoent.contains_key(&target_ino)
+            self.is_ino_inflight(target_ino)
         }
     }
 
@@ -1201,12 +1662,33 @@ struct TaggedWrite {
     mount_id: u64,
 }
 
-enum FlushBatchOutcome {
-    Complete,
-    /// Batch committed what it could and moved remaining uncommitted ENOENT writes
-    /// into `st.pending_enoent`; caller MUST retire `batch` from `st.inflight`
-    /// (never call `restore_failed_batch`) and propagate `Error`.
-    DeferredError(Error),
+struct FlushBatchResult {
+    /// `(ino, chunk_index)` pairs from `batch` that are finished (committed, unlinked,
+    /// discarded, stashed in `pending_enoent`, or permanently failed) and MUST NOT be
+    /// restored to `st.dirty`.
+    resolved_chunks: HashSet<(u64, u64)>,
+    /// Inodes that encountered a permanent per-inode error (`EACCES`/`EFBIG`/`EISDIR`/
+    /// `EINVAL`/`EROFS`/`EPERM`) and must be quarantined + recorded in `writeback_errors`.
+    permanent_errors: HashMap<u64, Error>,
+    /// True if any uncommitted retryable chunks remain in `batch` and must be restored.
+    restore_uncommitted: bool,
+    /// First retryable error encountered (if any).
+    retryable_error: Option<Error>,
+    /// True if a barrier flush exhausted ENOENT retries and stashed live entries into
+    /// `st.pending_enoent`.
+    barrier_uncommitted_enoent: bool,
+}
+
+impl FlushBatchResult {
+    fn complete() -> Self {
+        Self {
+            resolved_chunks: HashSet::new(),
+            permanent_errors: HashMap::new(),
+            restore_uncommitted: false,
+            retryable_error: None,
+            barrier_uncommitted_enoent: false,
+        }
+    }
 }
 
 enum TryWriteErr {
@@ -1358,6 +1840,8 @@ pub struct DataEngine {
     state: Arc<Mutex<WriteState>>,
     dirty_ino_count: Arc<AtomicU64>,
     recent_commits_count: AtomicU64,
+    writeback_errors_count: Arc<AtomicU64>,
+    max_pending_enoent_bytes: AtomicUsize,
     active_inodes: Arc<ActiveInodeShards>,
     fresh_inodes: FreshInodeShards,
     claim_epoch_provider: Mutex<Option<ClaimEpochProvider>>,
@@ -1443,6 +1927,8 @@ impl DataEngine {
             cfg.pack_buf_pool_max_bytes,
         );
         cache.set_durable_lru_max_digests(cfg.durable_lru_max_digests);
+        cache.set_disk_max_files(cfg.disk_cache_max_files);
+        let max_pending_enoent_bytes = compute_max_pending_enoent_bytes(cfg.ram_write_bytes);
 
         metrics
             .ram_read_limit_bytes
@@ -1478,6 +1964,8 @@ impl DataEngine {
             state: Arc::new(Mutex::new(WriteState::new())),
             dirty_ino_count: Arc::new(AtomicU64::new(0)),
             recent_commits_count: AtomicU64::new(0),
+            writeback_errors_count: Arc::new(AtomicU64::new(0)),
+            max_pending_enoent_bytes: AtomicUsize::new(max_pending_enoent_bytes),
             active_inodes: Arc::new(ActiveInodeShards::new()),
             fresh_inodes: FreshInodeShards::new(),
             claim_epoch_provider: Mutex::new(None),
@@ -1500,6 +1988,43 @@ impl DataEngine {
     /// Release all idle cached pack assembly buffers back to the allocator / OS.
     pub fn trim_buf_pool(&self) -> usize {
         self.buf_pool.trim()
+    }
+
+    /// Periodic low-overhead memory-governance maintenance across `WriteState`,
+    /// `ActiveInodeShards`, `FreshInodeShards`, `SeqReadTracker`, `MetaClient::ReadPlanCache`,
+    /// `CacheManager`, and `BosPool`. Strictly bounds queues/maps even across continuous
+    /// 8h+ non-idle small-file churn.
+    pub fn run_maintenance(&self) {
+        let now = Instant::now();
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.prune_recent_commits(now, &self.recent_commits_count, &self.active_inodes);
+            st.shrink_sparse_maps();
+        }
+        self.active_inodes.shrink_if_sparse();
+        self.fresh_inodes.shrink_if_sparse();
+        {
+            let mut tr = self.seq_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            if tr.entries.capacity() > 1024
+                && tr.entries.len().saturating_mul(4) < tr.entries.capacity()
+            {
+                let target = tr.entries.len().max(256);
+                tr.entries.shrink_to(target);
+            }
+        }
+        {
+            let mut pf = self
+                .prefetch_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if pf.capacity() > 256 && pf.len().saturating_mul(4) < pf.capacity() {
+                let target = pf.len().max(64);
+                pf.shrink_to(target);
+            }
+        }
+        self.meta.prune_expired_read_plans();
+        self.cache.run_maintenance();
+        self.bos.run_maintenance();
     }
 
     /// Mark a brand-new 0-byte inode (just created via `create`/`mknod`) so its initial
@@ -1591,6 +2116,24 @@ impl DataEngine {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_max_pending_enoent_bytes_for_test(&self, cap: usize) {
+        self.max_pending_enoent_bytes.store(cap, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_enoent_bytes(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_enoent_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_pending_enoent_bytes(&self) -> usize {
+        self.max_pending_enoent_bytes.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_insert_partial_dirty_over_pending(
         &self,
         ino: u64,
@@ -1603,19 +2146,47 @@ impl DataEngine {
         if !was_dirty {
             st.mark_dirty_ref(ino, &self.dirty_ino_count, &self.active_inodes);
         }
-        let di = st
-            .dirty
-            .entry(ino)
-            .or_insert_with(|| DirtyInode::new(1, DirectMtimeMode::Now, 0));
-        let dc = di.chunks.entry(cidx).or_insert_with(DirtyChunk::new_ram);
-        let _ = dc.ensure_ram_mut();
-        let added = if let ChunkStorage::Ram(ref mut spans) = dc.storage {
-            spans.insert(off, data) as u64
-        } else {
-            0
+        let mut new_chunk = false;
+        let mut enqueue_spill = false;
+        let added = {
+            let di = st
+                .dirty
+                .entry(ino)
+                .or_insert_with(|| DirtyInode::new(1, DirectMtimeMode::Now, 0));
+            let is_new = !di.chunks.contains_key(&cidx);
+            let dc = di.chunks.entry(cidx).or_insert_with(|| {
+                new_chunk = true;
+                DirtyChunk::new_ram()
+            });
+            let was_full = !is_new && dc.is_full_chunk();
+            let _ = dc.ensure_ram_mut();
+            let added = if let ChunkStorage::Ram(ref mut spans) = dc.storage {
+                spans.insert(off, data) as u64
+            } else {
+                0
+            };
+            let now_full = dc.is_full_chunk();
+            if now_full && !was_full {
+                di.full_chunk_count = di.full_chunk_count.saturating_add(1);
+            } else if !now_full && was_full {
+                di.full_chunk_count = di.full_chunk_count.saturating_sub(1);
+            }
+            if !dc.in_spill_queue && matches!(dc.storage, ChunkStorage::Ram(_)) {
+                dc.in_spill_queue = true;
+                enqueue_spill = true;
+            }
+            let end = cidx * (CHUNK as u64) + (off + data.len()) as u64;
+            di.max_size = di.max_size.max(end);
+            added
         };
-        let end = cidx * (CHUNK as u64) + (off + data.len()) as u64;
-        di.max_size = di.max_size.max(end);
+        if new_chunk {
+            st.dirty_chunk_count = st.dirty_chunk_count.saturating_add(1);
+        }
+        if enqueue_spill {
+            st.push_ram_spill_candidate(ino, cidx);
+        }
+        st.touch_dirty_inode(ino, Instant::now());
+        st.sync_dirty_full_flag(ino);
         st.ram_dirty_bytes += added;
         self.metrics
             .dirty_bytes
@@ -1651,7 +2222,7 @@ impl DataEngine {
             return 0;
         }
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.total_dirty_bytes()
+        st.queued_dirty_bytes()
     }
 
     pub fn flush_dirty_bytes(&self) -> u64 {
@@ -1662,19 +2233,23 @@ impl DataEngine {
     /// background flush wave (has at least one full 1 MiB chunk, OR `last_touched`
     /// reached `PARTIAL_CHUNK_COALESCE_AGE`, OR total/partial dirty bytes hit emergency
     /// pressure), OR a `pending_enoent` entry has passed its retry backoff.
+    ///
+    /// Uses incremental `WriteState` indexes (`full_chunk_dirty_inos`, `dirty_touch_order`,
+    /// `inflight_inos`, `pending_enoent_retry_order`) for O(1) common-case evaluation.
     pub(crate) fn has_eligible_bg_dirty(&self) -> bool {
         if self.dirty_ino_count.load(Ordering::Acquire) == 0 {
             return false;
         }
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if !st.pending_enoent.is_empty() {
-            let ready_enoent = st.pending_enoent.iter().any(|(ino, pmap)| {
-                !st.inflight_enoent.contains_key(ino)
-                    && pmap.values().any(|item| now >= item.next_retry)
-            });
-            if ready_enoent {
-                return true;
+        if !st.pending_enoent_retry_order.is_empty() {
+            for (&(next_retry, _seq), &(ino, _cidx)) in &st.pending_enoent_retry_order {
+                if next_retry > now {
+                    break;
+                }
+                if !st.inflight_enoent.contains_key(&ino) {
+                    return true;
+                }
             }
         }
         if st.dirty.is_empty() {
@@ -1686,30 +2261,77 @@ impl DataEngine {
             .saturating_mul(2)
             .min(self.cfg.ram_write_bytes);
         let emergency_ram_pressure = st.total_dirty_bytes() >= self.cfg.ram_write_bytes;
+
+        // O(1) fast path when no inodes are in flight.
+        if st.inflight_inos.is_empty() && st.inflight_enoent.is_empty() {
+            if !st.full_chunk_dirty_inos.is_empty()
+                || emergency_ram_pressure
+                || st.queued_dirty_bytes() >= emergency_partial_bytes
+            {
+                return true;
+            }
+            if let Some((_, &(_ino, oldest_ts))) = st.dirty_touch_order.first_key_value() {
+                if now.saturating_duration_since(oldest_ts) >= PARTIAL_CHUNK_COALESCE_AGE {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Inflight-aware checks using incremental O(1)/bounded indexes.
+        let total_inflight_inos = st
+            .inflight_inos
+            .len()
+            .saturating_add(st.inflight_enoent.len());
+        if !st.full_chunk_dirty_inos.is_empty() {
+            if st.full_chunk_dirty_inos.len() > total_inflight_inos
+                || st
+                    .full_chunk_dirty_inos
+                    .iter()
+                    .any(|&ino| !st.is_ino_inflight(ino))
+            {
+                return true;
+            }
+        }
+        if emergency_ram_pressure {
+            if st.dirty.len() > total_inflight_inos
+                || st
+                    .dirty_touch_order
+                    .values()
+                    .any(|&(ino, _)| !st.is_ino_inflight(ino))
+            {
+                return true;
+            }
+        }
+        // `dirty_touch_order` is strictly ascending by `last_touched`: stop at first young inode.
+        for &(ino, ts) in st.dirty_touch_order.values() {
+            if now.saturating_duration_since(ts) < PARTIAL_CHUNK_COALESCE_AGE {
+                break;
+            }
+            if !st.is_ino_inflight(ino) {
+                return true;
+            }
+        }
+        // Short-circuit O(1) when total queued dirty bytes cannot reach emergency_partial_bytes.
+        if st.queued_dirty_bytes() < emergency_partial_bytes {
+            return false;
+        }
         let mut non_inflight_partial_bytes = 0u64;
-        for (&ino, di) in &st.dirty {
-            if st.inflight_enoent.contains_key(&ino)
-                || st.inflight.iter().any(|b| b.inodes.contains_key(&ino))
-            {
+        for &(ino, _) in st.dirty_touch_order.values() {
+            if st.is_ino_inflight(ino) {
                 continue;
             }
-            if di.chunks.is_empty() {
-                continue;
-            }
-            if emergency_ram_pressure
-                || now.saturating_duration_since(di.last_touched) >= PARTIAL_CHUNK_COALESCE_AGE
-                || di.chunks.values().any(|dc| dc.is_full_chunk())
-            {
-                return true;
-            }
-            let partial_bytes: u64 = di
-                .chunks
-                .values()
-                .map(|dc| dc.ram_bytes() + dc.disk_bytes())
-                .sum();
-            non_inflight_partial_bytes = non_inflight_partial_bytes.saturating_add(partial_bytes);
-            if non_inflight_partial_bytes >= emergency_partial_bytes {
-                return true;
+            if let Some(di) = st.dirty.get(&ino) {
+                let partial_bytes: u64 = di
+                    .chunks
+                    .values()
+                    .map(|dc| dc.ram_bytes() + dc.disk_bytes())
+                    .sum();
+                non_inflight_partial_bytes =
+                    non_inflight_partial_bytes.saturating_add(partial_bytes);
+                if non_inflight_partial_bytes >= emergency_partial_bytes {
+                    return true;
+                }
             }
         }
         false
@@ -1725,32 +2347,30 @@ impl DataEngine {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let mut wait = default_interval;
-        for (&ino, di) in &st.dirty {
-            if st.inflight_enoent.contains_key(&ino)
-                || st.inflight.iter().any(|b| b.inodes.contains_key(&ino))
-                || di.chunks.is_empty()
-            {
+        for &(ino, ts) in st.dirty_touch_order.values() {
+            if st.is_ino_inflight(ino) {
                 continue;
             }
-            let age = now.saturating_duration_since(di.last_touched);
+            let age = now.saturating_duration_since(ts);
             if age < PARTIAL_CHUNK_COALESCE_AGE {
                 let rem = (PARTIAL_CHUNK_COALESCE_AGE - age).max(Duration::from_millis(1));
                 wait = wait.min(rem);
             }
+            // Sorted oldest-first: first non-inflight entry has minimum remaining coalesce time.
+            break;
         }
-        for (ino, pmap) in &st.pending_enoent {
-            if st.inflight_enoent.contains_key(ino) {
+        for (&(next_retry, _seq), &(ino, _cidx)) in &st.pending_enoent_retry_order {
+            if st.inflight_enoent.contains_key(&ino) {
                 continue;
             }
-            for item in pmap.values() {
-                if item.next_retry > now {
-                    let rem = item
-                        .next_retry
-                        .saturating_duration_since(now)
-                        .max(Duration::from_millis(1));
-                    wait = wait.min(rem);
-                }
+            if next_retry > now {
+                let rem = next_retry
+                    .saturating_duration_since(now)
+                    .max(Duration::from_millis(1));
+                wait = wait.min(rem);
             }
+            // Sorted ascending by next_retry: first non-inflight entry is earliest deadline.
+            break;
         }
         wait
     }
@@ -1982,7 +2602,10 @@ impl DataEngine {
                 return Err(TryWriteErr::NeedsAsync);
             }
             // Soft spill threshold: avoid triggering async/blocking Tier-2 NVMe spill dispatch.
-            let unspilling_ram = st.ram_dirty_bytes.saturating_sub(st.spilling_ram_bytes);
+            let unspilling_ram = st
+                .ram_dirty_bytes
+                .saturating_sub(st.spilling_ram_bytes)
+                .saturating_add(st.pending_enoent_bytes as u64);
             if unspilling_ram.saturating_add(data.len() as u64) > self.cfg.ram_write_bytes {
                 return Err(TryWriteErr::NeedsAsync);
             }
@@ -2046,27 +2669,22 @@ impl DataEngine {
         let mut pending_changed = false;
 
         let mut superseded_pending: BTreeMap<u64, PendingEnoentCommit> = BTreeMap::new();
-        let mut removed_pending_refs = 0usize;
-        if let Some(pmap) = st.pending_enoent.get_mut(&ino) {
-            let hit_keys: Vec<u64> = pmap.range(start_cidx..=end_cidx).map(|(&k, _)| k).collect();
-            for k in hit_keys {
-                if let Some(item) = pmap.remove(&k) {
-                    superseded_pending.insert(k, item);
-                    removed_pending_refs += 1;
-                    pending_changed = true;
-                }
-            }
-            if pmap.is_empty() {
-                st.pending_enoent.remove(&ino);
-            }
-        }
-        if removed_pending_refs > 0 {
-            st.unmark_dirty_ref(
+        let hit_keys: Vec<u64> = st
+            .pending_enoent
+            .get(&ino)
+            .map(|pmap| pmap.range(start_cidx..=end_cidx).map(|(&k, _)| k).collect())
+            .unwrap_or_default();
+        for k in hit_keys {
+            if let Some(item) = st.remove_pending_enoent_chunk(
                 ino,
-                removed_pending_refs,
+                k,
+                None,
                 &self.dirty_ino_count,
                 &self.active_inodes,
-            );
+            ) {
+                superseded_pending.insert(k, item);
+                pending_changed = true;
+            }
         }
 
         let was_dirty = st.dirty.contains_key(&ino);
@@ -2084,6 +2702,9 @@ impl DataEngine {
         let (accept_fresh, known_zero) =
             self.fresh_inodes
                 .consume_for_write(ino, fresh_inode, eligible_for_fresh);
+        let now = Instant::now();
+        let mut new_chunks_added = 0usize;
+        let mut new_spill_candidates: Vec<(u64, u64)> = Vec::new();
         {
             let inode = st
                 .dirty
@@ -2095,9 +2716,9 @@ impl DataEngine {
             inode.mtime_mode = mtime_mode;
             inode.mtime_ns = mtime_ns;
             // Preserve `inode.exact_size` if an uncommitted `truncate_tail_chunk` shrink is still
-            // pending in `st.dirty` (e.g. after `restore_failed_batch`); `inode.max_size` grows
+            // pending in `st.dirty` (e.g. after `restore_uncommitted_batch`); `inode.max_size` grows
             // below if this write extends past the truncated size.
-            inode.last_touched = Instant::now();
+            inode.last_touched = now;
             if mount_id != 0 {
                 inode.mount_id = mount_id;
             }
@@ -2117,6 +2738,9 @@ impl DataEngine {
                 let take = (CHUNK - inside).min(data.len() - src_off);
                 let full_overwrite = inside == 0 && take == CHUNK;
                 let is_new_chunk = !inode.chunks.contains_key(&cidx);
+                if is_new_chunk {
+                    new_chunks_added += 1;
+                }
                 let chunk = inode.chunks.entry(cidx).or_insert_with(|| {
                     let mut dc = DirtyChunk::new_ram();
                     if let Some(ts) = eff_zero_from {
@@ -2129,6 +2753,7 @@ impl DataEngine {
                     }
                     dc
                 });
+                let was_full = !is_new_chunk && chunk.is_full_chunk();
                 match &chunk.storage {
                     ChunkStorage::Ram(_) => {}
                     ChunkStorage::Frozen(_) => {
@@ -2191,11 +2816,27 @@ impl DataEngine {
                 if let ChunkStorage::Ram(ref mut spans) = chunk.storage {
                     ram_delta += spans.insert(inside, &data[src_off..src_off + take]) as i64;
                 }
+                let now_full = chunk.is_full_chunk();
+                if now_full && !was_full {
+                    inode.full_chunk_count = inode.full_chunk_count.saturating_add(1);
+                } else if !now_full && was_full {
+                    inode.full_chunk_count = inode.full_chunk_count.saturating_sub(1);
+                }
+                if !chunk.in_spill_queue && matches!(chunk.storage, ChunkStorage::Ram(_)) {
+                    chunk.in_spill_queue = true;
+                    new_spill_candidates.push((ino, cidx));
+                }
                 cursor += take as u64;
                 src_off += take;
             }
             inode.max_size = inode.max_size.max(end_off);
         }
+        st.dirty_chunk_count = st.dirty_chunk_count.saturating_add(new_chunks_added);
+        for cand in new_spill_candidates {
+            st.push_ram_spill_candidate(cand.0, cand.1);
+        }
+        st.touch_dirty_inode(ino, now);
+        st.sync_dirty_full_flag(ino);
         if pending_changed {
             self.metrics
                 .pending_enoent_chunks
@@ -2205,65 +2846,121 @@ impl DataEngine {
         st.spilling_ram_bytes = (st.spilling_ram_bytes as i64 + spilling_delta).max(0) as u64;
         st.staged_disk_bytes = (st.staged_disk_bytes as i64 + disk_delta).max(0) as u64;
 
-        // If unspilled RAM exceeds `ram_write_bytes`, transition oldest/largest `Ram`/`Frozen`
-        // chunks to `Spilling` (zero-copy via `FrozenSpans`) and hand off to `spawn_blocking`.
+        // If unspilled RAM (+ pinned `pending_enoent` bytes) exceeds `ram_write_bytes`,
+        // transition bounded O(K) FIFO victim `Ram`/`Frozen` chunks to `Spilling` (zero-copy
+        // via `FrozenSpans`) and hand off to `spawn_blocking` without full-map scan/sort.
         let mut spill_jobs: Vec<SpillJob> = Vec::new();
-        let unspilling_ram = st.ram_dirty_bytes.saturating_sub(st.spilling_ram_bytes);
+        let unspilling_ram = st
+            .ram_dirty_bytes
+            .saturating_sub(st.spilling_ram_bytes)
+            .saturating_add(st.pending_enoent_bytes as u64);
         if unspilling_ram > self.cfg.ram_write_bytes {
             let target_ram = self.cfg.ram_write_bytes * 3 / 4;
-            let mut candidates: Vec<(Instant, u64, u64, u64)> = Vec::new();
-            for (&c_ino, c_inode) in &st.dirty {
-                for (&c_idx, dc) in &c_inode.chunks {
-                    let rb = match &dc.storage {
-                        ChunkStorage::Ram(spans) => spans.byte_len() as u64,
-                        ChunkStorage::Frozen(spans) => spans.byte_len() as u64,
-                        ChunkStorage::Spilling { .. } | ChunkStorage::Spilled { .. } => 0,
-                    };
-                    if rb > 0 {
-                        candidates.push((c_inode.last_touched, rb, c_ino, c_idx));
+            let mut planned_ram = unspilling_ram;
+            let mut stale_pops = 0usize;
+            let stage_dir = &self.stage_dir;
+
+            let try_spill_one = |st: &mut WriteState,
+                                 c_ino: u64,
+                                 c_idx: u64,
+                                 planned_ram: &mut u64,
+                                 spill_jobs: &mut Vec<SpillJob>|
+             -> bool {
+                let Some(di) = st.dirty.get_mut(&c_ino) else {
+                    return false;
+                };
+                let Some(dc) = di.chunks.get_mut(&c_idx) else {
+                    return false;
+                };
+                dc.in_spill_queue = false;
+                let rb = match &dc.storage {
+                    ChunkStorage::Ram(spans) => spans.byte_len() as u64,
+                    ChunkStorage::Frozen(spans) => spans.byte_len() as u64,
+                    ChunkStorage::Spilling { .. } | ChunkStorage::Spilled { .. } => return false,
+                };
+                if rb == 0 {
+                    return false;
+                }
+                let arc_frozen = match &mut dc.storage {
+                    ChunkStorage::Ram(spans_ref) => {
+                        let taken_spans = std::mem::take(spans_ref);
+                        Some(Arc::new(FrozenSpans::from_dirty(taken_spans)))
                     }
+                    ChunkStorage::Frozen(arc_ref) => Some(Arc::clone(arc_ref)),
+                    _ => None,
+                };
+                if let Some(arc_spans) = arc_frozen {
+                    let spill_id = STAGE_SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let shard = (spill_id & 0xff) as u8;
+                    let spill_path = stage_dir
+                        .join(format!("{shard:02x}"))
+                        .join(format!("spill-{}-{spill_id}.bin", std::process::id()));
+                    dc.storage = ChunkStorage::Spilling {
+                        spill_id,
+                        spans: Arc::clone(&arc_spans),
+                    };
+                    st.spilling_ram_bytes = st.spilling_ram_bytes.saturating_add(rb);
+                    *planned_ram = planned_ram.saturating_sub(rb);
+                    spill_jobs.push(SpillJob {
+                        ino: c_ino,
+                        cidx: c_idx,
+                        spill_id,
+                        path: spill_path,
+                        ram_bytes: rb,
+                        spans: arc_spans,
+                    });
+                    return true;
+                }
+                false
+            };
+
+            while planned_ram > target_ram
+                && spill_jobs.len() < MAX_SPILL_VICTIMS_PER_TRIGGER
+                && stale_pops < MAX_SPILL_STALE_POPS_PER_TRIGGER
+            {
+                let Some((c_ino, c_idx)) = st.ram_spill_queue.pop_front() else {
+                    break;
+                };
+                if !try_spill_one(&mut st, c_ino, c_idx, &mut planned_ram, &mut spill_jobs) {
+                    stale_pops += 1;
                 }
             }
-            // Spill oldest first (tie-break larger first).
-            candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-            let mut planned_ram = unspilling_ram;
-            for (_, rb, c_ino, c_idx) in candidates {
-                if planned_ram <= target_ram {
-                    break;
-                }
-                if let Some(di) = st.dirty.get_mut(&c_ino) {
-                    if let Some(dc) = di.chunks.get_mut(&c_idx) {
-                        let arc_frozen = match &mut dc.storage {
-                            ChunkStorage::Ram(spans_ref) => {
-                                let taken_spans = std::mem::take(spans_ref);
-                                Some(Arc::new(FrozenSpans::from_dirty(taken_spans)))
+
+            if planned_ram > target_ram && spill_jobs.len() < MAX_SPILL_VICTIMS_PER_TRIGGER {
+                let want = MAX_SPILL_VICTIMS_PER_TRIGGER - spill_jobs.len();
+                let mut fallback: Vec<(u64, u64)> = Vec::with_capacity(want);
+                let mut inspected = 0usize;
+                for &(c_ino, _) in st.dirty_touch_order.values() {
+                    if let Some(di) = st.dirty.get(&c_ino) {
+                        for (&c_idx, dc) in &di.chunks {
+                            inspected += 1;
+                            if matches!(
+                                dc.storage,
+                                ChunkStorage::Ram(_) | ChunkStorage::Frozen(_)
+                            ) && dc.ram_bytes() > 0
+                            {
+                                fallback.push((c_ino, c_idx));
+                                if fallback.len() >= want {
+                                    break;
+                                }
                             }
-                            ChunkStorage::Frozen(arc_ref) => Some(Arc::clone(arc_ref)),
-                            _ => None,
-                        };
-                        if let Some(arc_spans) = arc_frozen {
-                            let spill_id = STAGE_SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
-                            let shard = (spill_id & 0xff) as u8;
-                            let spill_path = self
-                                .stage_dir
-                                .join(format!("{shard:02x}"))
-                                .join(format!("spill-{}-{spill_id}.bin", std::process::id()));
-                            dc.storage = ChunkStorage::Spilling {
-                                spill_id,
-                                spans: Arc::clone(&arc_spans),
-                            };
-                            st.spilling_ram_bytes = st.spilling_ram_bytes.saturating_add(rb);
-                            planned_ram = planned_ram.saturating_sub(rb);
-                            spill_jobs.push(SpillJob {
-                                ino: c_ino,
-                                cidx: c_idx,
-                                spill_id,
-                                path: spill_path,
-                                ram_bytes: rb,
-                                spans: arc_spans,
-                            });
+                            if inspected >= MAX_SPILL_STALE_POPS_PER_TRIGGER {
+                                break;
+                            }
                         }
                     }
+                    if fallback.len() >= want || inspected >= MAX_SPILL_STALE_POPS_PER_TRIGGER {
+                        break;
+                    }
+                }
+                for (c_ino, c_idx) in fallback {
+                    if planned_ram <= target_ram
+                        || spill_jobs.len() >= MAX_SPILL_VICTIMS_PER_TRIGGER
+                    {
+                        break;
+                    }
+                    let _ =
+                        try_spill_one(&mut st, c_ino, c_idx, &mut planned_ram, &mut spill_jobs);
                 }
             }
         }
@@ -2499,41 +3196,46 @@ impl DataEngine {
             // Drop or trim any `pending_enoent` chunks past `new_size` so a delayed retry
             // can never resurrect bytes past the truncated EOF.
             let mut boundary_pending: Option<PendingEnoentCommit> = None;
-            let mut removed_pending_refs = 0usize;
-            if let Some(pmap) = st.pending_enoent.get_mut(&ino) {
-                let p_drop: Vec<u64> = pmap.range(drop_from..).map(|(&k, _)| k).collect();
-                for k in p_drop {
-                    if pmap.remove(&k).is_some() {
-                        removed_pending_refs += 1;
-                    }
-                }
-                if boundary_off > 0 {
-                    if let Some(bp) = pmap.remove(&boundary_chunk) {
-                        removed_pending_refs += 1;
-                        boundary_pending = Some(bp);
-                    }
-                }
-                for item in pmap.values_mut() {
-                    item.write.file_size = item.write.file_size.min(new_size);
-                    item.truncate_epoch = new_trunc_ep;
-                }
-                if pmap.is_empty() {
-                    st.pending_enoent.remove(&ino);
-                }
-            }
-            if removed_pending_refs > 0 {
-                st.unmark_dirty_ref(
+            let p_drop: Vec<u64> = st
+                .pending_enoent
+                .get(&ino)
+                .map(|pmap| pmap.range(drop_from..).map(|(&k, _)| k).collect())
+                .unwrap_or_default();
+            for k in p_drop {
+                let _ = st.remove_pending_enoent_chunk(
                     ino,
-                    removed_pending_refs,
+                    k,
+                    None,
                     &self.dirty_ino_count,
                     &self.active_inodes,
                 );
             }
+            if boundary_off > 0 {
+                boundary_pending = st.remove_pending_enoent_chunk(
+                    ino,
+                    boundary_chunk,
+                    None,
+                    &self.dirty_ino_count,
+                    &self.active_inodes,
+                );
+            }
+            if let Some(pmap) = st.pending_enoent.get_mut(&ino) {
+                for item in pmap.values_mut() {
+                    item.write.file_size = item.write.file_size.min(new_size);
+                    item.truncate_epoch = new_trunc_ep;
+                }
+            }
 
+            let mut dropped_dirty_chunks = 0usize;
+            let mut boundary_re_enqueued = false;
             if let Some(inode) = st.dirty.get_mut(&ino) {
                 let to_drop: Vec<u64> = inode.chunks.range(drop_from..).map(|(&k, _)| k).collect();
                 for k in to_drop {
                     if let Some(dc) = inode.chunks.remove(&k) {
+                        dropped_dirty_chunks += 1;
+                        if dc.is_full_chunk() {
+                            inode.full_chunk_count = inode.full_chunk_count.saturating_sub(1);
+                        }
                         ram_freed += dc.ram_bytes();
                         spilling_freed += dc.spilling_ram_bytes();
                         disk_freed += dc.disk_bytes();
@@ -2544,6 +3246,7 @@ impl DataEngine {
                 }
                 if boundary_off > 0 {
                     if let Some(dc) = inode.chunks.get_mut(&boundary_chunk) {
+                        let was_full = dc.is_full_chunk();
                         match &dc.storage {
                             ChunkStorage::Ram(_) => {}
                             ChunkStorage::Frozen(_) => {
@@ -2575,7 +3278,21 @@ impl DataEngine {
                         }
                         if drop_boundary {
                             inode.chunks.remove(&boundary_chunk);
+                            dropped_dirty_chunks += 1;
+                            if was_full {
+                                inode.full_chunk_count = inode.full_chunk_count.saturating_sub(1);
+                            }
                         } else {
+                            let now_full = dc.is_full_chunk();
+                            if was_full && !now_full {
+                                inode.full_chunk_count = inode.full_chunk_count.saturating_sub(1);
+                            } else if !was_full && now_full {
+                                inode.full_chunk_count = inode.full_chunk_count.saturating_add(1);
+                            }
+                            if !dc.in_spill_queue && matches!(dc.storage, ChunkStorage::Ram(_)) {
+                                dc.in_spill_queue = true;
+                                boundary_re_enqueued = true;
+                            }
                             dc.base_truncated_at = Some(
                                 dc.base_truncated_at
                                     .map_or(boundary_off, |old| old.min(boundary_off)),
@@ -2593,9 +3310,15 @@ impl DataEngine {
                     remove_inode = true;
                 }
             }
+            st.dirty_chunk_count = st.dirty_chunk_count.saturating_sub(dropped_dirty_chunks);
+            if boundary_re_enqueued {
+                st.push_ram_spill_candidate(ino, boundary_chunk);
+            }
             if remove_inode {
-                st.dirty.remove(&ino);
+                st.remove_dirty_inode(ino);
                 st.unmark_dirty_ref(ino, 1, &self.dirty_ino_count, &self.active_inodes);
+            } else {
+                st.sync_dirty_full_flag(ino);
             }
 
             if let Some(bp) = boundary_pending {
@@ -2609,49 +3332,78 @@ impl DataEngine {
                     if !was_dirty {
                         st.mark_dirty_ref(ino, &self.dirty_ino_count, &self.active_inodes);
                     }
-                    let inode = st.dirty.entry(ino).or_insert_with(|| {
-                        DirtyInode::new(bp.mount_id, bp.write.mtime_mode, bp.write.mtime_ns)
-                    });
-                    if let Some(dc) = inode.chunks.get_mut(&boundary_chunk) {
-                        let _ = dc.ensure_ram_mut();
-                        // Merge pending boundary bytes beneath newer partial dirty spans so
-                        // unwritten prefix/suffix bytes within `[0..keep_len)` are never lost.
-                        if let ChunkStorage::Ram(ref mut spans) = dc.storage {
-                            let prev_len = spans.byte_len() as u64;
-                            let mut merged = DirtySpans::default();
-                            let bp_keep = dc
-                                .base_truncated_at
-                                .map_or(keep_len, |lim| keep_len.min(lim));
-                            if bp_keep > 0 {
-                                merged.insert(0, &bp.bytes[..bp_keep]);
+                    let mut added_chunk = false;
+                    let mut enqueue_boundary = false;
+                    {
+                        let inode = st.dirty.entry(ino).or_insert_with(|| {
+                            DirtyInode::new(bp.mount_id, bp.write.mtime_mode, bp.write.mtime_ns)
+                        });
+                        if let Some(dc) = inode.chunks.get_mut(&boundary_chunk) {
+                            let was_full = dc.is_full_chunk();
+                            let _ = dc.ensure_ram_mut();
+                            // Merge pending boundary bytes beneath newer partial dirty spans so
+                            // unwritten prefix/suffix bytes within `[0..keep_len)` are never lost.
+                            if let ChunkStorage::Ram(ref mut spans) = dc.storage {
+                                let prev_len = spans.byte_len() as u64;
+                                let mut merged = DirtySpans::default();
+                                let bp_keep = dc
+                                    .base_truncated_at
+                                    .map_or(keep_len, |lim| keep_len.min(lim));
+                                if bp_keep > 0 {
+                                    merged.insert(0, &bp.bytes[..bp_keep]);
+                                }
+                                for (&s, v) in &spans.spans {
+                                    merged.insert(s, v);
+                                }
+                                let new_len = merged.byte_len() as u64;
+                                *spans = merged;
+                                dc.base_truncated_at = Some(0);
+                                if new_len >= prev_len {
+                                    ram_added += new_len - prev_len;
+                                } else {
+                                    ram_freed += prev_len - new_len;
+                                }
                             }
-                            for (&s, v) in &spans.spans {
-                                merged.insert(s, v);
+                            let now_full = dc.is_full_chunk();
+                            if now_full && !was_full {
+                                inode.full_chunk_count = inode.full_chunk_count.saturating_add(1);
+                            } else if !now_full && was_full {
+                                inode.full_chunk_count = inode.full_chunk_count.saturating_sub(1);
                             }
-                            let new_len = merged.byte_len() as u64;
-                            *spans = merged;
+                            if !dc.in_spill_queue && matches!(dc.storage, ChunkStorage::Ram(_)) {
+                                dc.in_spill_queue = true;
+                                enqueue_boundary = true;
+                            }
+                        } else {
+                            let mut dc = DirtyChunk::new_ram();
                             dc.base_truncated_at = Some(0);
-                            if new_len >= prev_len {
-                                ram_added += new_len - prev_len;
-                            } else {
-                                ram_freed += prev_len - new_len;
+                            if let ChunkStorage::Ram(ref mut spans) = dc.storage {
+                                ram_added += spans.insert(0, &bp.bytes[..keep_len]) as u64;
                             }
+                            if dc.is_full_chunk() {
+                                inode.full_chunk_count = inode.full_chunk_count.saturating_add(1);
+                            }
+                            dc.in_spill_queue = true;
+                            enqueue_boundary = true;
+                            inode.chunks.insert(boundary_chunk, dc);
+                            added_chunk = true;
                         }
-                    } else {
-                        let mut dc = DirtyChunk::new_ram();
-                        dc.base_truncated_at = Some(0);
-                        if let ChunkStorage::Ram(ref mut spans) = dc.storage {
-                            ram_added += spans.insert(0, &bp.bytes[..keep_len]) as u64;
-                        }
-                        inode.chunks.insert(boundary_chunk, dc);
+                        inode.truncated_to = Some(
+                            inode
+                                .truncated_to
+                                .map_or(new_size, |old| old.min(new_size)),
+                        );
+                        inode.max_size = new_size;
+                        inode.exact_size |= bp.write.exact_size;
                     }
-                    inode.truncated_to = Some(
-                        inode
-                            .truncated_to
-                            .map_or(new_size, |old| old.min(new_size)),
-                    );
-                    inode.max_size = new_size;
-                    inode.exact_size |= bp.write.exact_size;
+                    if added_chunk {
+                        st.dirty_chunk_count = st.dirty_chunk_count.saturating_add(1);
+                    }
+                    if enqueue_boundary {
+                        st.push_ram_spill_candidate(ino, boundary_chunk);
+                    }
+                    st.touch_dirty_inode(ino, Instant::now());
+                    st.sync_dirty_full_flag(ino);
                 }
             }
 
@@ -2717,35 +3469,52 @@ impl DataEngine {
             if !st.dirty.contains_key(&ino) {
                 st.mark_dirty_ref(ino, &self.dirty_ino_count, &self.active_inodes);
             }
-            let inode = st.dirty.entry(ino).or_insert_with(|| {
-                DirtyInode::new(mount_id, DirectMtimeMode::Preserve, 0)
-            });
-            inode.mtime_mode = DirectMtimeMode::Preserve;
-            inode.mtime_ns = 0;
-            inode.last_touched = Instant::now();
-            if mount_id != 0 {
-                inode.mount_id = mount_id;
-            }
-            if let Some(old_dc) = inode.chunks.remove(&tail_cidx) {
-                ram_delta -= old_dc.ram_bytes() as i64;
-                spilling_delta -= old_dc.spilling_ram_bytes() as i64;
-                disk_delta -= old_dc.disk_bytes() as i64;
-                if let Some(f) = old_dc.spill_file() {
-                    dropped_files.push(f);
+            let now = Instant::now();
+            let mut added_chunk = false;
+            {
+                let inode = st.dirty.entry(ino).or_insert_with(|| {
+                    DirtyInode::new(mount_id, DirectMtimeMode::Preserve, 0)
+                });
+                inode.mtime_mode = DirectMtimeMode::Preserve;
+                inode.mtime_ns = 0;
+                inode.last_touched = now;
+                if mount_id != 0 {
+                    inode.mount_id = mount_id;
                 }
-            }
-            let mut spans = DirtySpans::default();
-            ram_delta += spans.insert(0, &tail_bytes[..take]) as i64;
-            inode.chunks.insert(
-                tail_cidx,
-                DirtyChunk {
+                if let Some(old_dc) = inode.chunks.remove(&tail_cidx) {
+                    if old_dc.is_full_chunk() {
+                        inode.full_chunk_count = inode.full_chunk_count.saturating_sub(1);
+                    }
+                    ram_delta -= old_dc.ram_bytes() as i64;
+                    spilling_delta -= old_dc.spilling_ram_bytes() as i64;
+                    disk_delta -= old_dc.disk_bytes() as i64;
+                    if let Some(f) = old_dc.spill_file() {
+                        dropped_files.push(f);
+                    }
+                } else {
+                    added_chunk = true;
+                }
+                let mut spans = DirtySpans::default();
+                ram_delta += spans.insert(0, &tail_bytes[..take]) as i64;
+                let new_dc = DirtyChunk {
                     storage: ChunkStorage::Ram(spans),
                     base_truncated_at: Some(0),
-                },
-            );
-            inode.max_size = new_size;
-            inode.truncated_to = Some(new_size);
-            inode.exact_size = true;
+                    in_spill_queue: true,
+                };
+                if new_dc.is_full_chunk() {
+                    inode.full_chunk_count = inode.full_chunk_count.saturating_add(1);
+                }
+                inode.chunks.insert(tail_cidx, new_dc);
+                inode.max_size = new_size;
+                inode.truncated_to = Some(new_size);
+                inode.exact_size = true;
+            }
+            if added_chunk {
+                st.dirty_chunk_count = st.dirty_chunk_count.saturating_add(1);
+            }
+            st.push_ram_spill_candidate(ino, tail_cidx);
+            st.touch_dirty_inode(ino, now);
+            st.sync_dirty_full_flag(ino);
 
             st.ram_dirty_bytes = (st.ram_dirty_bytes as i64 + ram_delta).max(0) as u64;
             st.spilling_ram_bytes = (st.spilling_ram_bytes as i64 + spilling_delta).max(0) as u64;
@@ -2806,9 +3575,11 @@ impl DataEngine {
     /// (never acquires global `DataEngine::state.lock()` for clean inodes).
     pub fn discard(&self, ino: u64) {
         self.fresh_inodes.remove(ino);
-        if (self.dirty_ino_count.load(Ordering::Acquire) == 0
-            && self.recent_commits_count.load(Ordering::Acquire) == 0)
-            || !self.active_inodes.is_dirty_or_recent_any(ino)
+        let has_wb_errs = self.writeback_errors_count.load(Ordering::Acquire) > 0;
+        if !has_wb_errs
+            && ((self.dirty_ino_count.load(Ordering::Acquire) == 0
+                && self.recent_commits_count.load(Ordering::Acquire) == 0)
+                || !self.active_inodes.is_dirty_or_recent_any(ino))
         {
             self.meta.invalidate_read_plan(ino);
             return;
@@ -2818,6 +3589,7 @@ impl DataEngine {
         {
             let mut st_guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let st = &mut *st_guard;
+            st.clear_writeback_error(ino, &self.writeback_errors_count);
             if st.recent_commits.remove(&ino).is_some() {
                 self.active_inodes.remove_recent(ino);
                 self.recent_commits_count
@@ -2827,18 +3599,16 @@ impl DataEngine {
                 was_tracked = true;
                 let ep = st.discard_epochs.entry(ino).or_insert(0);
                 *ep = ep.wrapping_add(1);
-                if let Some(pmap) = st.pending_enoent.remove(&ino) {
-                    st.unmark_dirty_ref(
-                        ino,
-                        pmap.len(),
-                        &self.dirty_ino_count,
-                        &self.active_inodes,
-                    );
+                if st.remove_pending_enoent_ino(ino, &self.dirty_ino_count, &self.active_inodes) > 0
+                {
                     self.metrics
                         .pending_enoent_chunks
                         .store(st.pending_enoent_count(), Ordering::Relaxed);
+                    self.metrics
+                        .dirty_bytes
+                        .store(st.total_dirty_bytes(), Ordering::Relaxed);
                 }
-                if let Some(inode) = st.dirty.remove(&ino) {
+                if let Some(inode) = st.remove_dirty_inode(ino) {
                     st.unmark_dirty_ref(ino, 1, &self.dirty_ino_count, &self.active_inodes);
                     let mut ram_freed = 0u64;
                     let mut spilling_freed = 0u64;
@@ -3307,8 +4077,9 @@ impl DataEngine {
                     let cur_dep = st.discard_epochs.get(&ino).copied().unwrap_or(0);
                     let cur_tep = st.truncate_epochs.get(&ino).copied().unwrap_or(0);
                     let mut remove_keys = Vec::new();
-                    if let Some(pmap) = st.pending_enoent.get_mut(&ino) {
-                        for (&cidx, item) in pmap.iter_mut() {
+                    let mut armed_updates: Vec<(u64, u64, Instant)> = Vec::new();
+                    if let Some(pmap) = st.pending_enoent.get(&ino) {
+                        for (&cidx, item) in pmap.iter() {
                             if cur_dep != item.discard_epoch || cur_tep != item.truncate_epoch {
                                 remove_keys.push(cidx);
                                 continue;
@@ -3331,31 +4102,31 @@ impl DataEngine {
                             if respect_backoff && now < item.next_retry {
                                 continue;
                             }
-                            // Arm backoff BEFORE releasing the lock (in-flight dedup) so
-                            // concurrent callers never storm `dtfs-server` for the same entry.
-                            item.retry_attempts = item.retry_attempts.saturating_add(1);
-                            item.next_retry = now + pending_enoent_backoff(item.retry_attempts);
+                            let next_attempts = item.retry_attempts.saturating_add(1);
+                            let next_deadline = now + pending_enoent_backoff(next_attempts);
+                            armed_updates.push((cidx, item.seq, next_deadline));
+                        }
+                    }
+                    for (cidx, seq, next_deadline) in armed_updates {
+                        // Arm backoff BEFORE releasing the lock (in-flight dedup) so
+                        // concurrent callers never storm `dtfs-server` for the same entry.
+                        st.reschedule_pending_enoent(ino, cidx, seq, next_deadline, true);
+                        if let Some(item) = st
+                            .pending_enoent
+                            .get(&ino)
+                            .and_then(|pmap| pmap.get(&cidx))
+                        {
                             out.push(item.clone());
                             *counts.entry(ino).or_insert(0) += 1;
                         }
                     }
                     if !remove_keys.is_empty() {
                         pruned_any = true;
-                        let mut removed_cnt = 0usize;
-                        if let Some(pmap) = st.pending_enoent.get_mut(&ino) {
-                            for k in remove_keys {
-                                if pmap.remove(&k).is_some() {
-                                    removed_cnt += 1;
-                                }
-                            }
-                            if pmap.is_empty() {
-                                st.pending_enoent.remove(&ino);
-                            }
-                        }
-                        if removed_cnt > 0 {
-                            st.unmark_dirty_ref(
+                        for k in remove_keys {
+                            let _ = st.remove_pending_enoent_chunk(
                                 ino,
-                                removed_cnt,
+                                k,
+                                None,
                                 &self.dirty_ino_count,
                                 &self.active_inodes,
                             );
@@ -3370,6 +4141,9 @@ impl DataEngine {
                     self.metrics
                         .pending_enoent_chunks
                         .store(st.pending_enoent_count(), Ordering::Relaxed);
+                    self.metrics
+                        .dirty_bytes
+                        .store(st.total_dirty_bytes(), Ordering::Relaxed);
                 }
                 (out, counts)
             };
@@ -3389,6 +4163,7 @@ impl DataEngine {
             let mut any_still_enoent = false;
             let mut committed_keys: Vec<(u64, u64, u64)> = Vec::new(); // (ino, cidx, seq)
             let mut unlinked_keys: Vec<(u64, u64, u64)> = Vec::new(); // (ino, cidx, seq)
+            let mut permanent_err_keys: Vec<(u64, u64, u64, Error)> = Vec::new();
             let mut backoff_keys: Vec<(u64, u64, u64)> = Vec::new(); // (ino, cidx, seq)
             let mut stale_items: Vec<PendingEnoentCommit> = Vec::new();
             let mut first_hard_err: Option<Error> = None;
@@ -3441,6 +4216,25 @@ impl DataEngine {
                         } else if res.errno == libc::ENOENT {
                             any_still_enoent = true;
                             backoff_keys.push((item.write.ino, item.write.chunk_index, item.seq));
+                        } else if is_permanent_writeback_errno(res.errno) {
+                            let err = Error::new(
+                                res.errno,
+                                format!(
+                                    "pending ENOENT permanent commit error for ino={} chunk={}",
+                                    item.write.ino, item.write.chunk_index
+                                ),
+                            );
+                            eprintln!(
+                                "dtfs-clientd quarantining pending ENOENT permanent errno={}: ino={} chunk={}",
+                                res.errno, item.write.ino, item.write.chunk_index
+                            );
+                            self.meta.invalidate_read_plan(item.write.ino);
+                            permanent_err_keys.push((
+                                item.write.ino,
+                                item.write.chunk_index,
+                                item.seq,
+                                err,
+                            ));
                         } else {
                             backoff_keys.push((item.write.ino, item.write.chunk_index, item.seq));
                             eprintln!(
@@ -3499,6 +4293,25 @@ impl DataEngine {
                         } else if res.errno == libc::ENOENT {
                             any_still_enoent = true;
                             backoff_keys.push((item.write.ino, item.write.chunk_index, item.seq));
+                        } else if is_permanent_writeback_errno(res.errno) {
+                            let err = Error::new(
+                                res.errno,
+                                format!(
+                                    "pending ENOENT stale re-upload permanent error for ino={} chunk={}",
+                                    item.write.ino, item.write.chunk_index
+                                ),
+                            );
+                            eprintln!(
+                                "dtfs-clientd quarantining pending ENOENT stale permanent errno={}: ino={} chunk={}",
+                                res.errno, item.write.ino, item.write.chunk_index
+                            );
+                            self.meta.invalidate_read_plan(item.write.ino);
+                            permanent_err_keys.push((
+                                item.write.ino,
+                                item.write.chunk_index,
+                                item.seq,
+                                err,
+                            ));
                         } else {
                             backoff_keys.push((item.write.ino, item.write.chunk_index, item.seq));
                             eprintln!(
@@ -3521,9 +4334,13 @@ impl DataEngine {
                 .await?;
             }
 
-            // Remove committed/unlinked entries (matching seq) and refresh post-RPC backoff
-            // deadline (without double-incrementing `retry_attempts`, armed before unlock).
-            if !committed_keys.is_empty() || !unlinked_keys.is_empty() || !backoff_keys.is_empty() {
+            // Remove committed/unlinked/permanently-failed entries (matching seq) and refresh
+            // post-RPC backoff deadline (without double-incrementing `retry_attempts`).
+            if !committed_keys.is_empty()
+                || !unlinked_keys.is_empty()
+                || !permanent_err_keys.is_empty()
+                || !backoff_keys.is_empty()
+            {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let now = Instant::now();
                 let mut committed_inos = HashSet::new();
@@ -3532,44 +4349,58 @@ impl DataEngine {
                     let next_chunk_off = cidx.saturating_add(1).saturating_mul(CHUNK as u64);
                     self.fresh_inodes
                         .advance_known_zero_from(ino, next_chunk_off);
-                    let mut removed = false;
-                    if let Some(pmap) = st.pending_enoent.get_mut(&ino) {
-                        if pmap.get(&cidx).is_some_and(|e| e.seq == seq) {
-                            pmap.remove(&cidx);
-                            removed = true;
-                        }
-                        if pmap.is_empty() {
-                            st.pending_enoent.remove(&ino);
-                        }
-                    }
-                    if removed {
-                        st.unmark_dirty_ref(ino, 1, &self.dirty_ino_count, &self.active_inodes);
-                    }
+                    let _ = st.remove_pending_enoent_chunk(
+                        ino,
+                        cidx,
+                        Some(seq),
+                        &self.dirty_ino_count,
+                        &self.active_inodes,
+                    );
                 }
                 for (ino, cidx, seq) in unlinked_keys {
-                    let mut removed = false;
-                    if let Some(pmap) = st.pending_enoent.get_mut(&ino) {
-                        if pmap.get(&cidx).is_some_and(|e| e.seq == seq) {
-                            pmap.remove(&cidx);
-                            removed = true;
+                    let _ = st.remove_pending_enoent_chunk(
+                        ino,
+                        cidx,
+                        Some(seq),
+                        &self.dirty_ino_count,
+                        &self.active_inodes,
+                    );
+                }
+                let mut quarantined_inos_seen: HashSet<u64> = HashSet::new();
+                for (ino, cidx, seq, err) in permanent_err_keys {
+                    let _ = st.remove_pending_enoent_chunk(
+                        ino,
+                        cidx,
+                        Some(seq),
+                        &self.dirty_ino_count,
+                        &self.active_inodes,
+                    );
+                    if quarantined_inos_seen.insert(ino) {
+                        self.metrics
+                            .writeback_permanent_errors_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        if target_ino == ino {
+                            st.clear_writeback_error(ino, &self.writeback_errors_count);
+                            if first_hard_err.is_none() {
+                                first_hard_err = Some(err);
+                            }
+                        } else {
+                            if is_barrier && target_ino == 0 && first_hard_err.is_none() {
+                                first_hard_err = Some(err.clone());
+                            }
+                            st.record_writeback_error(ino, err, &self.writeback_errors_count);
                         }
-                        if pmap.is_empty() {
-                            st.pending_enoent.remove(&ino);
-                        }
-                    }
-                    if removed {
-                        st.unmark_dirty_ref(ino, 1, &self.dirty_ino_count, &self.active_inodes);
                     }
                 }
                 for (ino, cidx, seq) in backoff_keys {
-                    if let Some(entry) = st
+                    let new_deadline = st
                         .pending_enoent
-                        .get_mut(&ino)
-                        .and_then(|pmap| pmap.get_mut(&cidx))
-                    {
-                        if entry.seq == seq {
-                            entry.next_retry = now + pending_enoent_backoff(entry.retry_attempts);
-                        }
+                        .get(&ino)
+                        .and_then(|pmap| pmap.get(&cidx))
+                        .filter(|e| e.seq == seq)
+                        .map(|e| now + pending_enoent_backoff(e.retry_attempts));
+                    if let Some(deadline) = new_deadline {
+                        st.reschedule_pending_enoent(ino, cidx, seq, deadline, false);
                     }
                 }
                 if !committed_inos.is_empty() {
@@ -3582,6 +4413,9 @@ impl DataEngine {
                 self.metrics
                     .pending_enoent_chunks
                     .store(st.pending_enoent_count(), Ordering::Relaxed);
+                self.metrics
+                    .dirty_bytes
+                    .store(st.total_dirty_bytes(), Ordering::Relaxed);
             }
 
             drop(_guard);
@@ -3640,23 +4474,15 @@ impl DataEngine {
     ) -> BTreeMap<u64, DirtyInode> {
         let skip_inflight = !is_barrier;
         let holdback = !is_barrier && holdback_young_partials;
-        let inflight_inos: HashSet<u64> = if skip_inflight {
-            let mut set = HashSet::new();
-            for b in &st.inflight {
-                set.extend(b.inodes.keys().copied());
-            }
-            set.extend(st.inflight_enoent.keys().copied());
-            set
-        } else {
-            HashSet::new()
-        };
         let keys: Vec<u64> = if target_ino == 0 {
             st.dirty
                 .keys()
                 .copied()
-                .filter(|k| !inflight_inos.contains(k))
+                .filter(|&k| !skip_inflight || !st.is_ino_inflight(k))
                 .collect()
-        } else if st.dirty.contains_key(&target_ino) && !inflight_inos.contains(&target_ino) {
+        } else if st.dirty.contains_key(&target_ino)
+            && (!skip_inflight || !st.is_ino_inflight(target_ino))
+        {
             vec![target_ino]
         } else {
             Vec::new()
@@ -3721,7 +4547,7 @@ impl DataEngine {
                 None => continue,
             };
             if di_chunks == 0 {
-                st.dirty.remove(&k);
+                st.remove_dirty_inode(k);
                 st.unmark_dirty_ref(k, 1, &self.dirty_ino_count, &self.active_inodes);
                 continue;
             }
@@ -3748,7 +4574,7 @@ impl DataEngine {
                 }
                 let mut part_chunks: BTreeMap<u64, DirtyChunk> = BTreeMap::new();
                 let mut part_max_end = 0u64;
-                let (di_empty, meta_fields) = {
+                let (di_empty, taken_count, meta_fields) = {
                     let di = st.dirty.get_mut(&k).expect("checked contains_key");
                     let full_keys: Vec<u64> = di
                         .chunks
@@ -3756,10 +4582,13 @@ impl DataEngine {
                         .filter(|(_, dc)| dc.is_full_chunk())
                         .map(|(&cidx, _)| cidx)
                         .collect();
+                    let mut removed_from_di = 0usize;
                     for cidx in full_keys {
                         let Some(dc) = di.chunks.remove(&cidx) else {
                             continue;
                         };
+                        removed_from_di += 1;
+                        di.full_chunk_count = di.full_chunk_count.saturating_sub(1);
                         let c_bytes = dc.ram_bytes() + dc.disk_bytes();
                         let c_end = cidx
                             .saturating_mul(CHUNK as u64)
@@ -3782,6 +4611,7 @@ impl DataEngine {
                     }
                     (
                         di.chunks.is_empty(),
+                        removed_from_di,
                         (
                             di.max_size,
                             orig_truncated_to,
@@ -3792,14 +4622,18 @@ impl DataEngine {
                         ),
                     )
                 };
+                st.dirty_chunk_count = st.dirty_chunk_count.saturating_sub(taken_count);
                 if di_empty {
-                    if let Some(mut di) = st.dirty.remove(&k) {
+                    if let Some(mut di) = st.remove_dirty_inode(k) {
                         di.chunks = part_chunks;
+                        di.recompute_full_chunk_count();
                         taken.insert(k, di);
                     }
                 } else {
+                    st.sync_dirty_full_flag(k);
                     let (max_size, truncated_to, mtime_mode, mtime_ns, last_touched, mount_id) =
                         meta_fields;
+                    let part_full_count = part_chunks.len();
                     let wave_di = DirtyInode {
                         chunks: part_chunks,
                         max_size: part_max_end.min(max_size),
@@ -3810,6 +4644,8 @@ impl DataEngine {
                         mtime_ns,
                         last_touched,
                         mount_id,
+                        full_chunk_count: part_full_count,
+                        touch_seq: 0,
                     };
                     // Inode remains in `st.dirty` AND now enters `st.inflight` -> +1 ref.
                     st.mark_dirty_ref(k, &self.dirty_ino_count, &self.active_inodes);
@@ -3829,7 +4665,7 @@ impl DataEngine {
                     || (wave_bytes + di_bytes <= MAX_FLUSH_BATCH_BYTES
                         && wave_chunks + di_chunks <= MAX_FLUSH_BATCH_CHUNKS));
             if fits_whole {
-                if let Some(di) = st.dirty.remove(&k) {
+                if let Some(di) = st.remove_dirty_inode(k) {
                     // Net `dirty_ino_refs` change is 0: inode leaves `st.dirty` and enters `st.inflight`.
                     taken.insert(k, di);
                     wave_bytes += di_bytes;
@@ -3849,9 +4685,16 @@ impl DataEngine {
                 // prefix of chunks in ascending `chunk_index` order.
                 let mut part_chunks: BTreeMap<u64, DirtyChunk> = BTreeMap::new();
                 let mut part_max_end = 0u64;
-                let (di_empty, meta_fields) = {
+                let (di_empty, taken_count, part_full_count, meta_fields) = {
                     let di = st.dirty.get_mut(&k).expect("checked contains_key");
+                    let mut removed_from_di = 0usize;
+                    let mut p_full = 0usize;
                     while let Some((cidx, dc)) = di.chunks.pop_first() {
+                        removed_from_di += 1;
+                        if dc.is_full_chunk() {
+                            di.full_chunk_count = di.full_chunk_count.saturating_sub(1);
+                            p_full += 1;
+                        }
                         let c_bytes = dc.ram_bytes() + dc.disk_bytes();
                         let c_end = cidx
                             .saturating_mul(CHUNK as u64)
@@ -3874,6 +4717,8 @@ impl DataEngine {
                     }
                     (
                         di.chunks.is_empty(),
+                        removed_from_di,
+                        p_full,
                         (
                             di.max_size,
                             orig_truncated_to,
@@ -3884,12 +4729,15 @@ impl DataEngine {
                         ),
                     )
                 };
+                st.dirty_chunk_count = st.dirty_chunk_count.saturating_sub(taken_count);
                 if di_empty {
-                    if let Some(mut di) = st.dirty.remove(&k) {
+                    if let Some(mut di) = st.remove_dirty_inode(k) {
                         di.chunks = part_chunks;
+                        di.full_chunk_count = part_full_count;
                         taken.insert(k, di);
                     }
                 } else {
+                    st.sync_dirty_full_flag(k);
                     let (max_size, truncated_to, mtime_mode, mtime_ns, last_touched, mount_id) =
                         meta_fields;
                     let wave_di = DirtyInode {
@@ -3902,6 +4750,8 @@ impl DataEngine {
                         mtime_ns,
                         last_touched,
                         mount_id,
+                        full_chunk_count: part_full_count,
+                        touch_seq: 0,
                     };
                     // Inode remains in `st.dirty` AND now enters `st.inflight` -> +1 ref.
                     st.mark_dirty_ref(k, &self.dirty_ino_count, &self.active_inodes);
@@ -3932,15 +4782,121 @@ impl DataEngine {
     /// When `is_barrier` is true (`DATA_BARRIER(FLUSH)` / `ENDMOUNT`), waits for any prior
     /// in-flight flush touching `target_ino`, commits all pending ENOENT and dirty writes,
     /// and fails closed if any required write cannot be committed.
+    ///
+    /// For `target_ino != 0`, also surfaces and clears any quarantined permanent writeback
+    /// error recorded for `target_ino` from an earlier background flush wave.
     pub async fn flush(&self, target_ino: u64, is_barrier: bool) -> Result<()> {
         // O(1) lock-free fast path for single-inode BARRIER_FLUSH (e.g. FICLONE / fsync
-        // on an already-clean inode): avoids waking waiters or touching WriteState Mutex.
-        if is_barrier && target_ino != 0 && !self.has_dirty_inode(target_ino) {
-            return Ok(());
+        // on an already-clean inode): avoids waking waiters or touching WriteState Mutex
+        // unless `target_ino` has a recorded sticky writeback error.
+        if target_ino != 0 && !self.has_dirty_inode(target_ino) {
+            if self.writeback_errors_count.load(Ordering::Acquire) > 0 {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(err) =
+                    st.take_writeback_error(target_ino, &self.writeback_errors_count)
+                {
+                    return Err(err);
+                }
+            }
+            if is_barrier {
+                return Ok(());
+            }
         }
-        self.flush_inner(target_ino, is_barrier, false)
-            .await
-            .map(|_| ())
+        let res = self.flush_inner(target_ino, is_barrier, false).await;
+        if target_ino != 0 && self.writeback_errors_count.load(Ordering::Acquire) > 0 {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let sticky = st.take_writeback_error(target_ino, &self.writeback_errors_count);
+            drop(st);
+            if res.is_ok() {
+                if let Some(err) = sticky {
+                    return Err(err);
+                }
+            }
+        }
+        res.map(|_| ())
+    }
+
+    /// Quarantine inodes that suffered permanent per-inode writeback errors (`EACCES`,
+    /// `EFBIG`, `EISDIR`, `EINVAL`, `EROFS`, `EPERM`, etc.):
+    /// - Reclaims any same-epoch dirty/pending chunks for those inodes so they can NEVER
+    ///   re-enter a flush wave and livelock.
+    /// - Increments `dtfs_clientd_writeback_permanent_errors_total`.
+    /// - Records `(ino -> err)` in bounded `st.writeback_errors` (unless `target_ino == ino`,
+    ///   where the error is returned directly to the caller right now).
+    fn quarantine_permanent_errors_locked(
+        &self,
+        st: &mut WriteState,
+        batch: &FlushingBatch,
+        permanent_errors: &HashMap<u64, Error>,
+        target_ino: u64,
+        dropped_files: &mut Vec<Arc<SpillFile>>,
+    ) -> (Option<Error>, Option<Error>) {
+        let mut target_err: Option<Error> = None;
+        let mut first_err: Option<Error> = None;
+        if permanent_errors.is_empty() {
+            return (None, None);
+        }
+        for (&ino, err) in permanent_errors {
+            let cur_dep = st.discard_epochs.get(&ino).copied().unwrap_or(0);
+            let snap_dep = batch.discard_epochs.get(&ino).copied().unwrap_or(0);
+            let cur_tep = st.truncate_epochs.get(&ino).copied().unwrap_or(0);
+            let snap_tep = batch.truncate_epochs.get(&ino).copied().unwrap_or(0);
+            if cur_dep != snap_dep {
+                // Inode was unlinked/discarded while flush was running; no sticky error needed.
+                continue;
+            }
+            if cur_tep == snap_tep {
+                if st.remove_pending_enoent_ino(ino, &self.dirty_ino_count, &self.active_inodes) > 0
+                {
+                    self.metrics
+                        .pending_enoent_chunks
+                        .store(st.pending_enoent_count(), Ordering::Relaxed);
+                }
+                if let Some(inode) = st.remove_dirty_inode(ino) {
+                    st.unmark_dirty_ref(ino, 1, &self.dirty_ino_count, &self.active_inodes);
+                    let mut ram_freed = 0u64;
+                    let mut spilling_freed = 0u64;
+                    let mut disk_freed = 0u64;
+                    for dc in inode.chunks.values() {
+                        ram_freed += dc.ram_bytes();
+                        spilling_freed += dc.spilling_ram_bytes();
+                        disk_freed += dc.disk_bytes();
+                        if let Some(f) = dc.spill_file() {
+                            dropped_files.push(f);
+                        }
+                    }
+                    st.ram_dirty_bytes = st.ram_dirty_bytes.saturating_sub(ram_freed);
+                    st.spilling_ram_bytes = st.spilling_ram_bytes.saturating_sub(spilling_freed);
+                    st.staged_disk_bytes = st.staged_disk_bytes.saturating_sub(disk_freed);
+                    self.metrics
+                        .discarded_dirty_bytes_total
+                        .fetch_add(ram_freed + disk_freed, Ordering::Relaxed);
+                }
+            }
+            self.metrics
+                .writeback_permanent_errors_total
+                .fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "dtfs-clientd quarantined permanent writeback error: ino={ino} errno={} msg={}",
+                err.code, err.message
+            );
+            if first_err.is_none() {
+                first_err = Some(err.clone());
+            }
+            if target_ino == ino {
+                st.clear_writeback_error(ino, &self.writeback_errors_count);
+                target_err = Some(err.clone());
+            } else {
+                st.record_writeback_error(ino, err.clone(), &self.writeback_errors_count);
+            }
+        }
+        self.metrics
+            .dirty_bytes
+            .store(st.total_dirty_bytes(), Ordering::Relaxed);
+        self.metrics
+            .staged_bytes
+            .store(st.staged_disk_bytes, Ordering::Relaxed);
+        (target_err, first_err)
     }
 
     /// Background-flusher wave entry point: claims at most one non-overlapping wave of
@@ -3982,6 +4938,7 @@ impl DataEngine {
         };
 
         let mut flushed_any = false;
+        let mut first_barrier_perm_err: Option<Error> = None;
         loop {
             if is_barrier {
                 self.wait_inflight_ino(target_ino).await;
@@ -4040,7 +4997,7 @@ impl DataEngine {
                         discard_epochs,
                         truncate_epochs,
                     });
-                    st.inflight.push(Arc::clone(&batch));
+                    st.push_inflight_batch(Arc::clone(&batch));
                     (Some(batch), remaining)
                 }
             };
@@ -4053,6 +5010,9 @@ impl DataEngine {
                     self.retry_pending_enoent_commits(target_ino, None, true)
                         .await?;
                 }
+                if let Some(err) = first_barrier_perm_err {
+                    return Err(err);
+                }
                 return Ok(flushed_any);
             };
 
@@ -4063,17 +5023,46 @@ impl DataEngine {
                 .values()
                 .any(|di| di.chunks.values().any(|dc| dc.spill_file().is_some()));
             match res {
-                Ok(FlushBatchOutcome::Complete) => {
-                    let (any_dirty_left, all_idle) = {
-                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.inflight.retain(|b| b.id != batch.id);
-                        for &ino in batch.inodes.keys() {
-                            st.unmark_dirty_ref(ino, 1, &self.dirty_ino_count, &self.active_inodes);
-                        }
-                        let any_dirty = !st.dirty.is_empty();
-                        let idle = !any_dirty && st.inflight.is_empty();
-                        (any_dirty, idle)
-                    };
+                Ok(outcome) => {
+                    let (target_perm_err, first_perm_err, any_dirty_left, all_idle) =
+                        if outcome.restore_uncommitted {
+                            self.restore_uncommitted_batch(
+                                &batch,
+                                &outcome.resolved_chunks,
+                                &outcome.permanent_errors,
+                                target_ino,
+                            )
+                            .await
+                        } else {
+                            let mut dropped_files: Vec<Arc<SpillFile>> = Vec::new();
+                            let (t_err, f_err, any_dirty, idle) = {
+                                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                                st.remove_inflight_batch(batch.id);
+                                for &ino in batch.inodes.keys() {
+                                    st.unmark_dirty_ref(
+                                        ino,
+                                        1,
+                                        &self.dirty_ino_count,
+                                        &self.active_inodes,
+                                    );
+                                }
+                                let (t_err, f_err) = self.quarantine_permanent_errors_locked(
+                                    &mut st,
+                                    &batch,
+                                    &outcome.permanent_errors,
+                                    target_ino,
+                                    &mut dropped_files,
+                                );
+                                let any_dirty = !st.dirty.is_empty();
+                                let idle = !any_dirty && st.inflight.is_empty();
+                                (t_err, f_err, any_dirty, idle)
+                            };
+                            if !dropped_files.is_empty() {
+                                let _ =
+                                    tokio::task::spawn_blocking(move || drop(dropped_files)).await;
+                            }
+                            (t_err, f_err, any_dirty, idle)
+                        };
                     self.inflight_done.notify_waiters();
                     if all_idle {
                         self.buf_pool.trim_idle();
@@ -4085,6 +5074,21 @@ impl DataEngine {
                         let _ = tokio::task::spawn_blocking(move || drop(batch)).await;
                     } else {
                         drop(batch);
+                    }
+                    if let Some(err) = target_perm_err {
+                        return Err(err);
+                    }
+                    if let Some(err) = outcome.retryable_error {
+                        return Err(err);
+                    }
+                    if outcome.barrier_uncommitted_enoent {
+                        return Err(Error::new(
+                            libc::ENOENT,
+                            "barrier flush exhausted ENOENT retries with uncommitted writes",
+                        ));
+                    }
+                    if is_barrier && target_ino == 0 && first_barrier_perm_err.is_none() {
+                        first_barrier_perm_err = first_perm_err;
                     }
                     if !is_barrier {
                         if has_more_dirty
@@ -4100,24 +5104,12 @@ impl DataEngine {
                         self.flush_trigger.notify_one();
                     }
                 }
-                Ok(FlushBatchOutcome::DeferredError(err)) => {
-                    {
-                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.inflight.retain(|b| b.id != batch.id);
-                        for &ino in batch.inodes.keys() {
-                            st.unmark_dirty_ref(ino, 1, &self.dirty_ino_count, &self.active_inodes);
-                        }
-                    }
-                    self.inflight_done.notify_waiters();
-                    if has_spilled {
-                        let _ = tokio::task::spawn_blocking(move || drop(batch)).await;
-                    } else {
-                        drop(batch);
-                    }
-                    return Err(err);
-                }
                 Err(err) => {
-                    self.restore_failed_batch(&batch).await;
+                    let empty_resolved = HashSet::new();
+                    let empty_perm = HashMap::new();
+                    let _ = self
+                        .restore_uncommitted_batch(&batch, &empty_resolved, &empty_perm, target_ino)
+                        .await;
                     self.inflight_done.notify_waiters();
                     if has_spilled {
                         let _ = tokio::task::spawn_blocking(move || drop(batch)).await;
@@ -4130,14 +5122,23 @@ impl DataEngine {
         }
     }
 
-    async fn restore_failed_batch(&self, batch: &FlushingBatch) {
-        // Preload any spilled chunks from `batch` and any colliding newer `st.dirty` chunks
-        // via `tokio::task::spawn_blocking` strictly OUTSIDE `self.state.lock()`.
+    /// Restore ONLY uncommitted retryable chunks from `batch` back into `st.dirty`
+    /// (NEVER already-committed chunks, NEVER unlinked/discarded/pending_enoent chunks,
+    /// NEVER quarantined `permanent_errors` inodes), and quarantine any `permanent_errors`.
+    async fn restore_uncommitted_batch(
+        &self,
+        batch: &FlushingBatch,
+        resolved_chunks: &HashSet<(u64, u64)>,
+        permanent_errors: &HashMap<u64, Error>,
+        target_ino: u64,
+    ) -> (Option<Error>, Option<Error>, bool, bool) {
+        // Preload any spilled uncommitted retryable chunks from `batch` and any colliding newer
+        // `st.dirty` chunks via `tokio::task::spawn_blocking` strictly OUTSIDE `self.state.lock()`.
         let mut preloaded: HashMap<PathBuf, DirtySpans> = HashMap::new();
         let mut failed_paths: HashSet<PathBuf> = HashSet::new();
-        let dropped_files: Vec<Arc<SpillFile>> = loop {
+        let (dropped_files, target_perm_err, first_perm_err, any_dirty, idle) = loop {
             let mut dropped_files: Vec<Arc<SpillFile>> = Vec::new();
-            let missing_files: Vec<Arc<SpillFile>> = {
+            let step: std::result::Result<(Option<Error>, Option<Error>, bool, bool), Vec<Arc<SpillFile>>> = {
                 let mut st_guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let st = &mut *st_guard;
 
@@ -4147,6 +5148,9 @@ impl DataEngine {
                 let mut need_files: Vec<Arc<SpillFile>> = Vec::new();
                 let mut seen_paths: HashSet<PathBuf> = HashSet::new();
                 for (&ino, old_di) in &batch.inodes {
+                    if permanent_errors.contains_key(&ino) {
+                        continue;
+                    }
                     let cur_ep = st.discard_epochs.get(&ino).copied().unwrap_or(0);
                     let snap_ep = batch.discard_epochs.get(&ino).copied().unwrap_or(0);
                     if cur_ep != snap_ep {
@@ -4154,6 +5158,9 @@ impl DataEngine {
                     }
                     if let Some(newer_di) = st.dirty.get(&ino) {
                         for (&cidx, old_dc) in &old_di.chunks {
+                            if resolved_chunks.contains(&(ino, cidx)) {
+                                continue;
+                            }
                             if let Some(newer_dc) = newer_di.chunks.get(&cidx) {
                                 if let Some(f) = old_dc.spill_file() {
                                     if !preloaded.contains_key(&f.path)
@@ -4176,10 +5183,15 @@ impl DataEngine {
                     }
                 }
                 if !need_files.is_empty() {
-                    need_files
+                    Err(need_files)
                 } else {
-                    st.inflight.retain(|b| b.id != batch.id);
+                    st.remove_inflight_batch(batch.id);
                     for (&ino, old_di) in &batch.inodes {
+                        if permanent_errors.contains_key(&ino) {
+                            // Quarantined permanent error: NEVER restore back to `st.dirty`!
+                            st.unmark_dirty_ref(ino, 1, &self.dirty_ino_count, &self.active_inodes);
+                            continue;
+                        }
                         let cur_ep = st.discard_epochs.get(&ino).copied().unwrap_or(0);
                         let snap_ep = batch.discard_epochs.get(&ino).copied().unwrap_or(0);
                         if cur_ep != snap_ep {
@@ -4195,135 +5207,214 @@ impl DataEngine {
                             st.unmark_dirty_ref(ino, 1, &self.dirty_ino_count, &self.active_inodes);
                             continue;
                         }
+                        let uncommitted_cidxs: Vec<u64> = old_di
+                            .chunks
+                            .keys()
+                            .copied()
+                            .filter(|&cidx| !resolved_chunks.contains(&(ino, cidx)))
+                            .collect();
+                        if uncommitted_cidxs.is_empty() {
+                            // Every chunk of this inode in `batch` was already committed/resolved!
+                            st.unmark_dirty_ref(ino, 1, &self.dirty_ino_count, &self.active_inodes);
+                            continue;
+                        }
                         if st.dirty.contains_key(&ino) {
                             // `st.dirty` already holds its own dirty ref; release the in-flight batch ref.
                             st.unmark_dirty_ref(ino, 1, &self.dirty_ino_count, &self.active_inodes);
-                            let newer_di = st.dirty.get_mut(&ino).expect("checked contains_key");
-                            if newer_di.mount_id == 0 && old_di.mount_id != 0 {
-                                newer_di.mount_id = old_di.mount_id;
-                            }
-                            // Preserve older `truncated_to` on `newer_di` AND on any chunk written
-                            // after `old_di` that does not collide with `old_di.chunks`.
-                            if let Some(ts_old) = old_di.truncated_to {
-                                for (&cidx, newer_dc) in &mut newer_di.chunks {
-                                    if !old_di.chunks.contains_key(&cidx) {
-                                        let c_start = cidx * (CHUNK as u64);
-                                        if c_start >= ts_old {
-                                            newer_dc.base_truncated_at = Some(0);
-                                        } else if c_start + (CHUNK as u64) > ts_old {
-                                            let lim = (ts_old - c_start) as usize;
-                                            newer_dc.base_truncated_at = Some(
-                                                newer_dc
-                                                    .base_truncated_at
-                                                    .map_or(lim, |old| old.min(lim)),
-                                            );
+                            let mut added_chunks = 0usize;
+                            let mut new_spill_cands: Vec<(u64, u64)> = Vec::new();
+                            {
+                                let newer_di = st.dirty.get_mut(&ino).expect("checked contains_key");
+                                if newer_di.mount_id == 0 && old_di.mount_id != 0 {
+                                    newer_di.mount_id = old_di.mount_id;
+                                }
+                                // Preserve older `truncated_to` on `newer_di` AND on any chunk written
+                                // after `old_di` that does not collide with uncommitted `old_di.chunks`.
+                                if let Some(ts_old) = old_di.truncated_to {
+                                    for (&cidx, newer_dc) in &mut newer_di.chunks {
+                                        if !old_di.chunks.contains_key(&cidx) {
+                                            let c_start = cidx * (CHUNK as u64);
+                                            if c_start >= ts_old {
+                                                newer_dc.base_truncated_at = Some(0);
+                                            } else if c_start + (CHUNK as u64) > ts_old {
+                                                let lim = (ts_old - c_start) as usize;
+                                                newer_dc.base_truncated_at = Some(
+                                                    newer_dc
+                                                        .base_truncated_at
+                                                        .map_or(lim, |old| old.min(lim)),
+                                                );
+                                            }
                                         }
                                     }
+                                    newer_di.truncated_to = Some(
+                                        newer_di
+                                            .truncated_to
+                                            .map_or(ts_old, |old| old.min(ts_old)),
+                                    );
                                 }
-                                newer_di.truncated_to = Some(
-                                    newer_di
-                                        .truncated_to
-                                        .map_or(ts_old, |old| old.min(ts_old)),
-                                );
-                            }
-                            // Merge older chunks beneath newer dirty writes so newer bytes win.
-                            for (&cidx, old_dc) in &old_di.chunks {
-                                if let Some(newer_dc) = newer_di.chunks.get_mut(&cidx) {
-                                    let old_spans_opt = match &old_dc.storage {
-                                        ChunkStorage::Ram(s) => Some(s.clone()),
-                                        ChunkStorage::Frozen(spans) => Some(spans.to_dirty_spans()),
-                                        ChunkStorage::Spilling { spans, .. } => {
-                                            Some(spans.to_dirty_spans())
-                                        }
-                                        ChunkStorage::Spilled { file, .. } => {
-                                            preloaded.get(&file.path).cloned()
-                                        }
+                                // Merge ONLY uncommitted older chunks beneath newer dirty writes.
+                                for cidx in uncommitted_cidxs {
+                                    let Some(old_dc) = old_di.chunks.get(&cidx) else {
+                                        continue;
                                     };
-                                    let new_spans_opt = match &newer_dc.storage {
-                                        ChunkStorage::Ram(s) => Some(s.clone()),
-                                        ChunkStorage::Frozen(spans) => Some(spans.to_dirty_spans()),
-                                        ChunkStorage::Spilling { spans, .. } => {
-                                            Some(spans.to_dirty_spans())
-                                        }
-                                        ChunkStorage::Spilled { file, .. } => {
-                                            preloaded.get(&file.path).cloned()
-                                        }
-                                    };
-                                    if let (Some(mut old_spans), Some(new_spans)) =
-                                        (old_spans_opt, new_spans_opt)
-                                    {
-                                        if let Some(lim) = newer_dc.base_truncated_at {
-                                            old_spans.truncate(lim);
-                                        }
-                                        for (&s, v) in &new_spans.spans {
-                                            old_spans.insert(s, v);
-                                        }
-                                        let prev_ram = newer_dc.ram_bytes();
-                                        let prev_spilling = newer_dc.spilling_ram_bytes();
-                                        let prev_disk = newer_dc.disk_bytes();
-                                        if let Some(f) = newer_dc.spill_file() {
-                                            dropped_files.push(f);
-                                        }
-                                        let new_ram = old_spans.byte_len() as u64;
-                                        newer_dc.storage = ChunkStorage::Ram(old_spans);
-                                        newer_dc.base_truncated_at = match (
-                                            old_dc.base_truncated_at,
-                                            newer_dc.base_truncated_at,
-                                        ) {
-                                            (Some(a), Some(b)) => Some(a.min(b)),
-                                            (Some(a), None) => Some(a),
-                                            (None, b) => b,
+                                    if let Some(newer_dc) = newer_di.chunks.get_mut(&cidx) {
+                                        let was_full = newer_dc.is_full_chunk();
+                                        let old_spans_opt = match &old_dc.storage {
+                                            ChunkStorage::Ram(s) => Some(s.clone()),
+                                            ChunkStorage::Frozen(spans) => {
+                                                Some(spans.to_dirty_spans())
+                                            }
+                                            ChunkStorage::Spilling { spans, .. } => {
+                                                Some(spans.to_dirty_spans())
+                                            }
+                                            ChunkStorage::Spilled { file, .. } => {
+                                                preloaded.get(&file.path).cloned()
+                                            }
                                         };
+                                        let new_spans_opt = match &newer_dc.storage {
+                                            ChunkStorage::Ram(s) => Some(s.clone()),
+                                            ChunkStorage::Frozen(spans) => {
+                                                Some(spans.to_dirty_spans())
+                                            }
+                                            ChunkStorage::Spilling { spans, .. } => {
+                                                Some(spans.to_dirty_spans())
+                                            }
+                                            ChunkStorage::Spilled { file, .. } => {
+                                                preloaded.get(&file.path).cloned()
+                                            }
+                                        };
+                                        if let (Some(mut old_spans), Some(new_spans)) =
+                                            (old_spans_opt, new_spans_opt)
+                                        {
+                                            if let Some(lim) = newer_dc.base_truncated_at {
+                                                old_spans.truncate(lim);
+                                            }
+                                            for (&s, v) in &new_spans.spans {
+                                                old_spans.insert(s, v);
+                                            }
+                                            let prev_ram = newer_dc.ram_bytes();
+                                            let prev_spilling = newer_dc.spilling_ram_bytes();
+                                            let prev_disk = newer_dc.disk_bytes();
+                                            if let Some(f) = newer_dc.spill_file() {
+                                                dropped_files.push(f);
+                                            }
+                                            let new_ram = old_spans.byte_len() as u64;
+                                            newer_dc.storage = ChunkStorage::Ram(old_spans);
+                                            newer_dc.base_truncated_at = match (
+                                                old_dc.base_truncated_at,
+                                                newer_dc.base_truncated_at,
+                                            ) {
+                                                (Some(a), Some(b)) => Some(a.min(b)),
+                                                (Some(a), None) => Some(a),
+                                                (None, b) => b,
+                                            };
+                                            let now_full = newer_dc.is_full_chunk();
+                                            if now_full && !was_full {
+                                                newer_di.full_chunk_count =
+                                                    newer_di.full_chunk_count.saturating_add(1);
+                                            } else if !now_full && was_full {
+                                                newer_di.full_chunk_count =
+                                                    newer_di.full_chunk_count.saturating_sub(1);
+                                            }
+                                            if !newer_dc.in_spill_queue {
+                                                newer_dc.in_spill_queue = true;
+                                                new_spill_cands.push((ino, cidx));
+                                            }
+                                            st.ram_dirty_bytes = st
+                                                .ram_dirty_bytes
+                                                .saturating_sub(prev_ram)
+                                                .saturating_add(new_ram);
+                                            st.spilling_ram_bytes = st
+                                                .spilling_ram_bytes
+                                                .saturating_sub(prev_spilling);
+                                            st.staged_disk_bytes =
+                                                st.staged_disk_bytes.saturating_sub(prev_disk);
+                                        }
+                                    } else {
+                                        let mut restored_dc = old_dc.clone();
+                                        if restored_dc.is_full_chunk() {
+                                            newer_di.full_chunk_count =
+                                                newer_di.full_chunk_count.saturating_add(1);
+                                        }
+                                        if matches!(
+                                            restored_dc.storage,
+                                            ChunkStorage::Ram(_) | ChunkStorage::Frozen(_)
+                                        ) {
+                                            restored_dc.in_spill_queue = true;
+                                            new_spill_cands.push((ino, cidx));
+                                        } else {
+                                            restored_dc.in_spill_queue = false;
+                                        }
                                         st.ram_dirty_bytes = st
                                             .ram_dirty_bytes
-                                            .saturating_sub(prev_ram)
-                                            .saturating_add(new_ram);
-                                        st.spilling_ram_bytes =
-                                            st.spilling_ram_bytes.saturating_sub(prev_spilling);
-                                        st.staged_disk_bytes =
-                                            st.staged_disk_bytes.saturating_sub(prev_disk);
+                                            .saturating_add(restored_dc.ram_bytes());
+                                        st.staged_disk_bytes = st
+                                            .staged_disk_bytes
+                                            .saturating_add(restored_dc.disk_bytes());
+                                        newer_di.chunks.insert(cidx, restored_dc);
+                                        added_chunks += 1;
                                     }
-                                } else {
-                                    st.ram_dirty_bytes =
-                                        st.ram_dirty_bytes.saturating_add(old_dc.ram_bytes());
-                                    st.staged_disk_bytes =
-                                        st.staged_disk_bytes.saturating_add(old_dc.disk_bytes());
-                                    newer_di.chunks.insert(cidx, old_dc.clone());
                                 }
+                                newer_di.max_size = newer_di.max_size.max(old_di.max_size);
+                                newer_di.exact_size |= old_di.exact_size;
                             }
-                            newer_di.max_size = newer_di.max_size.max(old_di.max_size);
-                            newer_di.exact_size |= old_di.exact_size;
+                            st.dirty_chunk_count =
+                                st.dirty_chunk_count.saturating_add(added_chunks);
+                            for cand in new_spill_cands {
+                                st.push_ram_spill_candidate(cand.0, cand.1);
+                            }
+                            st.sync_dirty_full_flag(ino);
                         } else {
                             // Net ref change is 0: leaving `inflight` (-1) and re-entering `st.dirty` (+1).
-                            for dc in old_di.chunks.values() {
-                                st.ram_dirty_bytes =
-                                    st.ram_dirty_bytes.saturating_add(dc.ram_bytes());
-                                st.staged_disk_bytes =
-                                    st.staged_disk_bytes.saturating_add(dc.disk_bytes());
+                            let mut restored_chunks = BTreeMap::new();
+                            for cidx in uncommitted_cidxs {
+                                if let Some(dc) = old_di.chunks.get(&cidx) {
+                                    st.ram_dirty_bytes =
+                                        st.ram_dirty_bytes.saturating_add(dc.ram_bytes());
+                                    st.staged_disk_bytes =
+                                        st.staged_disk_bytes.saturating_add(dc.disk_bytes());
+                                    restored_chunks.insert(cidx, dc.clone());
+                                }
                             }
-                            st.dirty.insert(ino, old_di.clone());
+                            let mut restored_di = old_di.clone();
+                            restored_di.chunks = restored_chunks;
+                            restored_di.touch_seq = 0;
+                            st.insert_dirty_inode(ino, restored_di);
                         }
                     }
+                    let (t_err, f_err) = self.quarantine_permanent_errors_locked(
+                        st,
+                        batch,
+                        permanent_errors,
+                        target_ino,
+                        &mut dropped_files,
+                    );
                     self.metrics
                         .dirty_bytes
                         .store(st.total_dirty_bytes(), Ordering::Relaxed);
                     self.metrics
                         .staged_bytes
                         .store(st.staged_disk_bytes, Ordering::Relaxed);
-                    Vec::new()
+                    let any_dirty = !st.dirty.is_empty();
+                    let idle = !any_dirty && st.inflight.is_empty();
+                    Ok((t_err, f_err, any_dirty, idle))
                 }
             };
-            if missing_files.is_empty() {
-                break dropped_files;
-            }
-            for f in missing_files {
-                let key_path = f.path.clone();
-                match load_spill_file_async(f).await {
-                    Ok(spans) => {
-                        preloaded.insert(key_path, spans);
-                    }
-                    Err(_) => {
-                        failed_paths.insert(key_path);
+            match step {
+                Ok((t_err, f_err, any_dirty, idle)) => {
+                    break (dropped_files, t_err, f_err, any_dirty, idle);
+                }
+                Err(missing_files) => {
+                    for f in missing_files {
+                        let key_path = f.path.clone();
+                        match load_spill_file_async(f).await {
+                            Ok(spans) => {
+                                preloaded.insert(key_path, spans);
+                            }
+                            Err(_) => {
+                                failed_paths.insert(key_path);
+                            }
+                        }
                     }
                 }
             }
@@ -4332,6 +5423,7 @@ impl DataEngine {
         if !dropped_files.is_empty() {
             let _ = tokio::task::spawn_blocking(move || drop(dropped_files)).await;
         }
+        (target_perm_err, first_perm_err, any_dirty, idle)
     }
 
     fn is_batch_inode_discarded(&self, batch: &FlushingBatch, ino: u64) -> bool {
@@ -4359,7 +5451,7 @@ impl DataEngine {
         &self,
         batch: &FlushingBatch,
         is_barrier: bool,
-    ) -> Result<FlushBatchOutcome> {
+    ) -> Result<FlushBatchResult> {
         self.metrics
             .flush_cycles_total
             .fetch_add(1, Ordering::Relaxed);
@@ -4377,6 +5469,12 @@ impl DataEngine {
             mount_id: u64,
         }
 
+        let mut resolved_chunks: HashSet<(u64, u64)> = HashSet::new();
+        let mut permanent_errors: HashMap<u64, Error> = HashMap::new();
+        let mut restore_uncommitted = false;
+        let mut retryable_error: Option<Error> = None;
+        let mut invalidate_read_plan_inos: HashSet<u64> = HashSet::new();
+
         // Step 1: Collect sorted (ino, chunk_index) entries (single-lock discard filter)
         // and batch-load any NVMe-spilled spans on bounded persistent Tokio blocking tasks.
         let discarded_step1 = self.discarded_inodes_in_batch(batch);
@@ -4387,6 +5485,9 @@ impl DataEngine {
         let mut live_inodes: Vec<(u64, &DirtyInode)> = Vec::with_capacity(batch.inodes.len());
         for (&ino, di) in &batch.inodes {
             if discarded_step1.contains(&ino) {
+                for &cidx in di.chunks.keys() {
+                    resolved_chunks.insert((ino, cidx));
+                }
                 continue;
             }
             if fallback_mount_id == 0 && di.mount_id != 0 {
@@ -4460,6 +5561,7 @@ impl DataEngine {
                         .ok_or_else(|| Error::new(libc::EIO, "missing preloaded spill file"))?,
                 };
                 if spans.is_empty() {
+                    resolved_chunks.insert((ino, cidx));
                     continue;
                 }
                 pending.push(PendingChunk {
@@ -4477,7 +5579,7 @@ impl DataEngine {
             }
         }
         if pending.is_empty() {
-            return Ok(FlushBatchOutcome::Complete);
+            return Ok(FlushBatchResult::complete());
         }
 
         // Step 2: Partial-chunk RMW — fetch committed base chunks only for chunks that did NOT
@@ -4496,6 +5598,7 @@ impl DataEngine {
         }
 
         let mut base_chunks: HashMap<usize, Vec<u8>> = HashMap::new();
+        let mut skip_pending_indices: HashSet<usize> = HashSet::new();
         if !rmw_plan_reqs.is_empty() {
             let plans = self.meta.get_read_plan_batch(rmw_plan_reqs, true).await?;
             let mut needed_locs: Vec<DirectObjectLoc> = Vec::new();
@@ -4511,21 +5614,39 @@ impl DataEngine {
                     continue;
                 }
                 if plan.errno != 0 {
-                    return Err(Error::new(
+                    skip_pending_indices.insert(p_idx);
+                    let err = Error::new(
                         plan.errno,
                         format!("RMW read-plan failed for ino {}", plan.ino),
-                    ));
+                    );
+                    if is_permanent_writeback_errno(plan.errno) {
+                        permanent_errors.entry(plan.ino).or_insert(err);
+                        invalidate_read_plan_inos.insert(plan.ino);
+                    } else {
+                        restore_uncommitted = true;
+                        if retryable_error.is_none() {
+                            retryable_error = Some(err);
+                        }
+                    }
+                    continue;
                 }
                 if plan.read_size == 0 || plan.extents.is_empty() {
                     continue;
                 }
                 let mut base = vec![0u8; plan.read_size];
-                materialize_extents(
+                if let Err(e) = materialize_extents(
                     &plan.extents,
                     pending[p_idx].chunk_index * (CHUNK as u64),
                     &fetched_objs,
                     &mut base,
-                )?;
+                ) {
+                    skip_pending_indices.insert(p_idx);
+                    restore_uncommitted = true;
+                    if retryable_error.is_none() {
+                        retryable_error = Some(e);
+                    }
+                    continue;
+                }
                 base_chunks.insert(p_idx, base);
             }
         }
@@ -4544,6 +5665,13 @@ impl DataEngine {
         let mut finalized_arc: Vec<(FinalChunk, Arc<Vec<u8>>)> =
             Vec::with_capacity(pending.len());
         for (idx, p) in pending.into_iter().enumerate() {
+            if permanent_errors.contains_key(&p.ino) {
+                resolved_chunks.insert((p.ino, p.chunk_index));
+                continue;
+            }
+            if skip_pending_indices.contains(&idx) {
+                continue;
+            }
             let bytes_arc: Arc<Vec<u8>> = if p.full_chunk {
                 p.spans
                     .single_zero_span()
@@ -4588,10 +5716,53 @@ impl DataEngine {
             ));
         }
 
+        if finalized_arc.is_empty() {
+            if !invalidate_read_plan_inos.is_empty() {
+                self.meta
+                    .invalidate_read_plan_batch(invalidate_read_plan_inos);
+            }
+            return Ok(FlushBatchResult {
+                resolved_chunks,
+                permanent_errors,
+                restore_uncommitted,
+                retryable_error,
+                barrier_uncommitted_enoent: false,
+            });
+        }
+
+        // Helper for pre-commit failures when Step 2 already quarantined some inodes:
+        // preserve `permanent_errors` so quarantined inodes are never restored.
+        macro_rules! fail_pre_commit {
+            ($err:expr) => {{
+                let e = $err;
+                if !invalidate_read_plan_inos.is_empty() {
+                    self.meta
+                        .invalidate_read_plan_batch(invalidate_read_plan_inos);
+                }
+                if permanent_errors.is_empty() && resolved_chunks.is_empty() {
+                    return Err(e);
+                }
+                restore_uncommitted = true;
+                if retryable_error.is_none() {
+                    retryable_error = Some(e);
+                }
+                return Ok(FlushBatchResult {
+                    resolved_chunks,
+                    permanent_errors,
+                    restore_uncommitted,
+                    retryable_error,
+                    barrier_uncommitted_enoent: false,
+                });
+            }};
+        }
+
         // Step 3: Parallel multi-core SHA-256 hashing + Client-Side Deduplication.
         let buffers_for_hash: Vec<Arc<Vec<u8>>> =
             finalized_arc.iter().map(|(_, b)| Arc::clone(b)).collect();
-        let digests = parallel_sha256(buffers_for_hash).await?;
+        let digests = match parallel_sha256(buffers_for_hash).await {
+            Ok(d) => d,
+            Err(e) => fail_pre_commit!(e),
+        };
 
         let mut unique_payloads: HashMap<String, Arc<Vec<u8>>> =
             HashMap::with_capacity(finalized_arc.len());
@@ -4631,7 +5802,10 @@ impl DataEngine {
         let server_durable: HashSet<String> = if unknown_digests.is_empty() {
             HashSet::new()
         } else {
-            let durable = self.meta.check_digests(unknown_digests.clone()).await?;
+            let durable = match self.meta.check_digests(unknown_digests.clone()).await {
+                Ok(d) => d,
+                Err(e) => fail_pre_commit!(e),
+            };
             self.cache.mark_known_durable(durable.iter().cloned());
             for d in &durable {
                 if let Some(p) = unique_payloads.get(d) {
@@ -4654,30 +5828,46 @@ impl DataEngine {
         // Step 4: Two-pass exact PackBufPool assembly + fused L1-striped pack SHA-256
         // (zero pack reallocs, zero minor page faults, zero second DRAM read pass).
         let (put_objects, pack_commits, mut digest_to_loc, total_pack_members) =
-            assemble_and_hash_packs_fused(&self.buf_pool, self.pack_limit, &to_upload, &unique_payloads)
-                .await?;
+            match assemble_and_hash_packs_fused(
+                &self.buf_pool,
+                self.pack_limit,
+                &to_upload,
+                &unique_payloads,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => fail_pre_commit!(e),
+            };
 
         // Populate Tier-1 RAM Read LRU (single lock on streaming/bulk waves) and apply
         // Tier-3 NVMe CAS write-admission filtering to eliminate ~100 GiB streaming NVMe thrash.
+        // Retain `retained_payloads` (`Arc<Vec<u8>>`) until `commit_batch` (+ ESTALE/ENOENT
+        // recovery) completes so Tier-1 RAM LRU eviction when `skip_disk_cas = true` can NEVER
+        // drop bytes needed for ESTALE re-upload or `pending_enoent` stashing!
         let wave_unique_bytes: u64 = unique_payloads.values().map(|b| b.len() as u64).sum();
         let skip_disk_cas = self.metrics.staged_bytes.load(Ordering::Relaxed) > 0
             || wave_unique_bytes >= CAS_WRITE_ADMIT_MAX_WAVE_BYTES
             || unique_payloads.len() >= CAS_WRITE_ADMIT_MAX_CHUNKS;
         if skip_disk_cas {
-            self.cache.put_ram_batch(unique_payloads.drain());
+            self.cache.put_ram_batch(
+                unique_payloads
+                    .iter()
+                    .map(|(d, b)| (d.clone(), Arc::clone(b))),
+            );
         } else {
-            for (d, b) in unique_payloads.drain() {
-                self.cache.put_ram_and_try_spawn_disk(d, b);
+            for (d, b) in &unique_payloads {
+                self.cache
+                    .put_ram_and_try_spawn_disk(d.clone(), Arc::clone(b));
             }
         }
-        drop(unique_payloads);
+        let retained_payloads = unique_payloads;
 
-        // Extract lightweight metadata commit descriptors and drop local Arc refs
-        // BEFORE awaiting BOS PUTs.
+        // Extract lightweight metadata commit descriptors (chunk bytes stay pinned in
+        // `retained_payloads` until commit finishes).
         let mut raw_writes: Vec<TaggedWrite> = Vec::with_capacity(finalized_arc.len());
         for ((fc, data), digest) in finalized_arc.into_iter().zip(digests.into_iter()) {
             let chunk_len = data.len();
-            drop(data);
             let chunk_end = fc.chunk_index * (CHUNK as u64) + chunk_len as u64;
             let file_size = if fc.exact_size {
                 fc.inode_max_size
@@ -4709,11 +5899,11 @@ impl DataEngine {
                 .await
             {
                 lease_guard.release_all().await;
-                return Err(e);
+                fail_pre_commit!(e);
             }
             if let Err(e) = self.bos.put_packs_batch(put_objects).await {
                 lease_guard.release_all().await;
-                return Err(e);
+                fail_pre_commit!(e);
             }
             self.metrics
                 .pack_blobs_written_total
@@ -4725,24 +5915,39 @@ impl DataEngine {
 
         // Step 6: Filter out any inodes discarded while BOS PUTs were in flight (single lock).
         let discarded_step6 = self.discarded_inodes_in_batch(batch);
-        let writes: Vec<TaggedWrite> = raw_writes
-            .into_iter()
-            .filter(|tw| !discarded_step6.contains(&tw.write.ino))
-            .collect();
+        let mut writes: Vec<TaggedWrite> = Vec::with_capacity(raw_writes.len());
+        for tw in raw_writes {
+            if discarded_step6.contains(&tw.write.ino) {
+                resolved_chunks.insert((tw.write.ino, tw.write.chunk_index));
+            } else {
+                writes.push(tw);
+            }
+        }
 
         if writes.is_empty() {
             lease_guard.release_all().await;
-            return Ok(FlushBatchOutcome::Complete);
+            drop(retained_payloads);
+            if !invalidate_read_plan_inos.is_empty() {
+                self.meta
+                    .invalidate_read_plan_batch(invalidate_read_plan_inos);
+            }
+            return Ok(FlushBatchResult {
+                resolved_chunks,
+                permanent_errors,
+                restore_uncommitted,
+                retryable_error,
+                barrier_uncommitted_enoent: false,
+            });
         }
 
         // Send batched commit(s) keeping packs registered before writes, grouping writes
         // strictly by `(mount_id, claim_epoch)`, and holding leases until all batches finish.
+        // Per-item errors NEVER abort remaining healthy items or subsequent 512-write sub-batches!
         let mut retry_enoent_writes: Vec<TaggedWrite> = Vec::new();
         let mut stale_writes: Vec<TaggedWrite> = Vec::new();
         let mut all_committed_inos: HashSet<u64> = HashSet::new();
         let mut committed_max_chunk_end: HashMap<u64, u64> = HashMap::new();
         let mut committed_digests: Vec<String> = Vec::with_capacity(writes.len());
-        let mut invalidate_read_plan_inos: HashSet<u64> = HashSet::new();
         let mut committed_by_ino: HashMap<u64, (u64, u64, u64, Vec<(u64, usize, DirectObjectLoc)>)> =
             HashMap::new();
 
@@ -4750,112 +5955,20 @@ impl DataEngine {
             .into_iter()
             .map(|tw| (tw.mount_id, tw.write, tw.mount_id))
             .collect();
-        self.commit_packs_and_writes_aligned(
-            pack_commits,
-            aligned_items,
-            lease_guard,
-            |w, item_mount_id, res| {
-                if res.errno == 0 {
-                    all_committed_inos.insert(w.ino);
-                    let next_chunk_off =
-                        w.chunk_index.saturating_add(1).saturating_mul(CHUNK as u64);
-                    let e = committed_max_chunk_end.entry(w.ino).or_insert(0);
-                    *e = (*e).max(next_chunk_off);
-                    committed_digests.push(w.digest.clone());
-                    if w.exact_size {
-                        invalidate_read_plan_inos.insert(w.ino);
-                    } else if let Some(loc) = digest_to_loc.get(&w.digest) {
-                        let entry = committed_by_ino.entry(w.ino).or_insert((0, 0, 0, Vec::new()));
-                        entry.0 = entry.0.max(res.file_size);
-                        entry.1 = entry.1.max(res.generation);
-                        entry.2 += 1;
-                        entry.3.push((w.chunk_index, w.chunk_len as usize, loc.clone()));
-                    } else {
-                        invalidate_read_plan_inos.insert(w.ino);
-                    }
-                    Ok(())
-                } else if res.errno == libc::ENOENT {
-                    if res.unlinked {
-                        invalidate_read_plan_inos.insert(w.ino);
-                        self.metrics
-                            .discarded_dirty_bytes_total
-                            .fetch_add(w.chunk_len as u64, Ordering::Relaxed);
-                    } else if !self.is_batch_inode_discarded(batch, w.ino) {
-                        retry_enoent_writes.push(TaggedWrite {
-                            write: w.clone(),
-                            mount_id: item_mount_id,
-                        });
-                    }
-                    Ok(())
-                } else if res.errno == libc::ESTALE {
-                    if !self.is_batch_inode_discarded(batch, w.ino) {
-                        stale_writes.push(TaggedWrite {
-                            write: w.clone(),
-                            mount_id: item_mount_id,
-                        });
-                    }
-                    Ok(())
-                } else {
-                    Err(Error::new(
-                        res.errno,
-                        format!(
-                            "commit-batch failed for ino={} chunk={}",
-                            res.ino, res.chunk_index
-                        ),
-                    ))
-                }
-            },
-        )
-        .await?;
-        if !committed_digests.is_empty() {
-            self.cache.mark_known_durable(committed_digests);
-        }
-
-        // Self-healing re-upload for any ESTALE writes (swept by server data-gc).
-        if !stale_writes.is_empty() {
-            let mut stale_pairs: Vec<(DirectWriteCommit, Arc<Vec<u8>>)> =
-                Vec::with_capacity(stale_writes.len());
-            for tw in &stale_writes {
-                let bytes = match self.cache.get(&tw.write.digest).await {
-                    Some(b) => b,
-                    None => {
-                        self.cache.evict_known_durable([tw.write.digest.as_str()]);
-                        return Err(Error::new(
-                            libc::ESTALE,
-                            format!(
-                                "stale digest {} missing from local cache; retrying batch",
-                                tw.write.digest
-                            ),
-                        ));
-                    }
-                };
-                stale_pairs.push((tw.write.clone(), bytes));
-            }
-            let stale_fallback_mid = stale_writes
-                .iter()
-                .find_map(|tw| (tw.mount_id != 0).then_some(tw.mount_id))
-                .unwrap_or(fallback_mount_id);
-            let (stale_packs, stale_lease_guard, stale_locs) = self
-                .reupload_stale_writes(stale_fallback_mid, &stale_pairs)
-                .await?;
-            digest_to_loc.extend(stale_locs);
-
-            let aligned_stale: Vec<(u64, DirectWriteCommit, u64)> = stale_writes
-                .into_iter()
-                .map(|tw| (tw.mount_id, tw.write, tw.mount_id))
-                .collect();
-            self.commit_packs_and_writes_aligned(
-                stale_packs,
-                aligned_stale,
-                stale_lease_guard,
+        if let Err(e) = self
+            .commit_packs_and_writes_aligned(
+                pack_commits,
+                aligned_items,
+                lease_guard,
                 |w, item_mount_id, res| {
                     if res.errno == 0 {
+                        resolved_chunks.insert((w.ino, w.chunk_index));
                         all_committed_inos.insert(w.ino);
                         let next_chunk_off =
                             w.chunk_index.saturating_add(1).saturating_mul(CHUNK as u64);
                         let e = committed_max_chunk_end.entry(w.ino).or_insert(0);
                         *e = (*e).max(next_chunk_off);
-                        self.cache.mark_known_durable([w.digest.clone()]);
+                        committed_digests.push(w.digest.clone());
                         if w.exact_size {
                             invalidate_read_plan_inos.insert(w.ino);
                         } else if let Some(loc) = digest_to_loc.get(&w.digest) {
@@ -4870,32 +5983,209 @@ impl DataEngine {
                         } else {
                             invalidate_read_plan_inos.insert(w.ino);
                         }
-                        Ok(())
                     } else if res.errno == libc::ENOENT {
                         if res.unlinked {
+                            resolved_chunks.insert((w.ino, w.chunk_index));
                             invalidate_read_plan_inos.insert(w.ino);
                             self.metrics
                                 .discarded_dirty_bytes_total
                                 .fetch_add(w.chunk_len as u64, Ordering::Relaxed);
-                        } else if !self.is_batch_inode_discarded(batch, w.ino) {
+                        } else if self.is_batch_inode_discarded(batch, w.ino) {
+                            resolved_chunks.insert((w.ino, w.chunk_index));
+                        } else {
                             retry_enoent_writes.push(TaggedWrite {
                                 write: w.clone(),
                                 mount_id: item_mount_id,
                             });
                         }
-                        Ok(())
+                    } else if res.errno == libc::ESTALE {
+                        if self.is_batch_inode_discarded(batch, w.ino) {
+                            resolved_chunks.insert((w.ino, w.chunk_index));
+                        } else {
+                            stale_writes.push(TaggedWrite {
+                                write: w.clone(),
+                                mount_id: item_mount_id,
+                            });
+                        }
+                    } else if is_permanent_writeback_errno(res.errno) {
+                        resolved_chunks.insert((w.ino, w.chunk_index));
+                        invalidate_read_plan_inos.insert(w.ino);
+                        permanent_errors.entry(w.ino).or_insert_with(|| {
+                            Error::new(
+                                res.errno,
+                                format!(
+                                    "commit-batch permanent error for ino={} chunk={}",
+                                    res.ino, res.chunk_index
+                                ),
+                            )
+                        });
                     } else {
-                        Err(Error::new(
-                            res.errno,
-                            format!(
-                                "commit-batch stale re-upload failed for ino={} chunk={}",
-                                res.ino, res.chunk_index
-                            ),
-                        ))
+                        // Retryable per-item error (e.g. ENOSPC / EAGAIN / EBUSY / EIO):
+                        // leave `(w.ino, w.chunk_index)` unresolved so ONLY this chunk restores,
+                        // and keep processing all remaining healthy items and sub-batches!
+                        restore_uncommitted = true;
+                        if retryable_error.is_none() {
+                            retryable_error = Some(Error::new(
+                                res.errno,
+                                format!(
+                                    "commit-batch failed for ino={} chunk={}",
+                                    res.ino, res.chunk_index
+                                ),
+                            ));
+                        }
                     }
+                    Ok(())
                 },
             )
-            .await?;
+            .await
+        {
+            // Whole sub-batch RPC failure: earlier sub-batches already recorded in
+            // `resolved_chunks` and `all_committed_inos` will NOT be restored or replayed!
+            restore_uncommitted = true;
+            if retryable_error.is_none() {
+                retryable_error = Some(e);
+            }
+        }
+        if !committed_digests.is_empty() {
+            self.cache.mark_known_durable(committed_digests);
+        }
+
+        // Self-healing re-upload for any ESTALE writes (swept by server data-gc).
+        if !stale_writes.is_empty() {
+            let mut stale_pairs: Vec<(DirectWriteCommit, Arc<Vec<u8>>)> =
+                Vec::with_capacity(stale_writes.len());
+            let mut usable_stale: Vec<TaggedWrite> = Vec::with_capacity(stale_writes.len());
+            for tw in stale_writes {
+                let bytes = match retained_payloads.get(&tw.write.digest).cloned() {
+                    Some(b) => Some(b),
+                    None => self.cache.get(&tw.write.digest).await,
+                };
+                match bytes {
+                    Some(b) => {
+                        stale_pairs.push((tw.write.clone(), b));
+                        usable_stale.push(tw);
+                    }
+                    None => {
+                        self.cache.evict_known_durable([tw.write.digest.as_str()]);
+                        restore_uncommitted = true;
+                        if retryable_error.is_none() {
+                            retryable_error = Some(Error::new(
+                                libc::ESTALE,
+                                format!(
+                                    "stale digest {} missing from local cache; retrying batch",
+                                    tw.write.digest
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            if !usable_stale.is_empty() {
+                let stale_fallback_mid = usable_stale
+                    .iter()
+                    .find_map(|tw| (tw.mount_id != 0).then_some(tw.mount_id))
+                    .unwrap_or(fallback_mount_id);
+                match self
+                    .reupload_stale_writes(stale_fallback_mid, &stale_pairs)
+                    .await
+                {
+                    Ok((stale_packs, stale_lease_guard, stale_locs)) => {
+                        digest_to_loc.extend(stale_locs);
+                        let aligned_stale: Vec<(u64, DirectWriteCommit, u64)> = usable_stale
+                            .into_iter()
+                            .map(|tw| (tw.mount_id, tw.write, tw.mount_id))
+                            .collect();
+                        if let Err(e) = self
+                            .commit_packs_and_writes_aligned(
+                                stale_packs,
+                                aligned_stale,
+                                stale_lease_guard,
+                                |w, item_mount_id, res| {
+                                    if res.errno == 0 {
+                                        resolved_chunks.insert((w.ino, w.chunk_index));
+                                        all_committed_inos.insert(w.ino);
+                                        let next_chunk_off = w
+                                            .chunk_index
+                                            .saturating_add(1)
+                                            .saturating_mul(CHUNK as u64);
+                                        let e = committed_max_chunk_end.entry(w.ino).or_insert(0);
+                                        *e = (*e).max(next_chunk_off);
+                                        self.cache.mark_known_durable([w.digest.clone()]);
+                                        if w.exact_size {
+                                            invalidate_read_plan_inos.insert(w.ino);
+                                        } else if let Some(loc) = digest_to_loc.get(&w.digest) {
+                                            let entry = committed_by_ino
+                                                .entry(w.ino)
+                                                .or_insert((0, 0, 0, Vec::new()));
+                                            entry.0 = entry.0.max(res.file_size);
+                                            entry.1 = entry.1.max(res.generation);
+                                            entry.2 += 1;
+                                            entry.3.push((
+                                                w.chunk_index,
+                                                w.chunk_len as usize,
+                                                loc.clone(),
+                                            ));
+                                        } else {
+                                            invalidate_read_plan_inos.insert(w.ino);
+                                        }
+                                    } else if res.errno == libc::ENOENT {
+                                        if res.unlinked {
+                                            resolved_chunks.insert((w.ino, w.chunk_index));
+                                            invalidate_read_plan_inos.insert(w.ino);
+                                            self.metrics
+                                                .discarded_dirty_bytes_total
+                                                .fetch_add(w.chunk_len as u64, Ordering::Relaxed);
+                                        } else if self.is_batch_inode_discarded(batch, w.ino) {
+                                            resolved_chunks.insert((w.ino, w.chunk_index));
+                                        } else {
+                                            retry_enoent_writes.push(TaggedWrite {
+                                                write: w.clone(),
+                                                mount_id: item_mount_id,
+                                            });
+                                        }
+                                    } else if is_permanent_writeback_errno(res.errno) {
+                                        resolved_chunks.insert((w.ino, w.chunk_index));
+                                        invalidate_read_plan_inos.insert(w.ino);
+                                        permanent_errors.entry(w.ino).or_insert_with(|| {
+                                            Error::new(
+                                                res.errno,
+                                                format!(
+                                                    "commit-batch stale re-upload permanent error for ino={} chunk={}",
+                                                    res.ino, res.chunk_index
+                                                ),
+                                            )
+                                        });
+                                    } else {
+                                        restore_uncommitted = true;
+                                        if retryable_error.is_none() {
+                                            retryable_error = Some(Error::new(
+                                                res.errno,
+                                                format!(
+                                                    "commit-batch stale re-upload failed for ino={} chunk={}",
+                                                    res.ino, res.chunk_index
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                    Ok(())
+                                },
+                            )
+                            .await
+                        {
+                            restore_uncommitted = true;
+                            if retryable_error.is_none() {
+                                retryable_error = Some(e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        restore_uncommitted = true;
+                        if retryable_error.is_none() {
+                            retryable_error = Some(e);
+                        }
+                    }
+                }
+            }
         }
 
         // ENOENT handling:
@@ -4904,14 +6194,22 @@ impl DataEngine {
         // - Barrier flushes (`is_barrier`): retry bounded (chunked by `DIRECT_MAX_COMMIT_WRITES`
         //   and grouped by `(mount_id, claim_epoch)`), self-healing `ESTALE` once via BOS
         //   re-upload; if still uncommitted after retries, stash into `st.pending_enoent` (so
-        //   read-your-writes is never lost) AND return `DeferredError(ENOENT)`.
+        //   read-your-writes is never lost) AND surface `ENOENT`.
         let mut barrier_uncommitted_enoent = false;
         if !retry_enoent_writes.is_empty() {
             let mut remaining = retry_enoent_writes;
             if is_barrier {
                 let mut healed_stale_keys: HashSet<(u64, u64)> = HashSet::new();
-                for _ in 0..BARRIER_ENOENT_RETRIES {
-                    remaining.retain(|tw| !self.is_batch_inode_discarded(batch, tw.write.ino));
+                'barrier_enoent: for _ in 0..BARRIER_ENOENT_RETRIES {
+                    let mut live_rem = Vec::with_capacity(remaining.len());
+                    for tw in remaining {
+                        if self.is_batch_inode_discarded(batch, tw.write.ino) {
+                            resolved_chunks.insert((tw.write.ino, tw.write.chunk_index));
+                        } else {
+                            live_rem.push(tw);
+                        }
+                    }
+                    remaining = live_rem;
                     if remaining.is_empty() {
                         break;
                     }
@@ -4925,6 +6223,7 @@ impl DataEngine {
                         let key = self.resolve_mount_and_epoch(tw.mount_id);
                         by_mount_epoch.entry(key).or_default().push(tw);
                     }
+                    let mut rpc_failed = false;
                     for ((eff_mount_id, claim_epoch), group) in by_mount_epoch {
                         for chunk in group.chunks(DIRECT_MAX_COMMIT_WRITES) {
                             let mut req = DirectCommitBatchRequest {
@@ -4938,15 +6237,31 @@ impl DataEngine {
                             self.metrics
                                 .enoent_commit_retries_total
                                 .fetch_add(req.writes.len() as u64, Ordering::Relaxed);
-                            let reply = self.commit_batch_with_epoch_retry(&mut req).await?;
+                            let reply = match self.commit_batch_with_epoch_retry(&mut req).await {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    restore_uncommitted = true;
+                                    if retryable_error.is_none() {
+                                        retryable_error = Some(e);
+                                    }
+                                    rpc_failed = true;
+                                    break;
+                                }
+                            };
                             if reply.results.len() != chunk.len() {
-                                return Err(Error::new(
-                                    libc::EIO,
-                                    "barrier ENOENT retry reply count mismatch",
-                                ));
+                                restore_uncommitted = true;
+                                if retryable_error.is_none() {
+                                    retryable_error = Some(Error::new(
+                                        libc::EIO,
+                                        "barrier ENOENT retry reply count mismatch",
+                                    ));
+                                }
+                                rpc_failed = true;
+                                break;
                             }
                             for (tw, res) in chunk.iter().zip(reply.results.iter()) {
                                 if res.errno == 0 {
+                                    resolved_chunks.insert((tw.write.ino, tw.write.chunk_index));
                                     all_committed_inos.insert(tw.write.ino);
                                     let next_chunk_off = tw
                                         .write
@@ -4975,146 +6290,226 @@ impl DataEngine {
                                         invalidate_read_plan_inos.insert(tw.write.ino);
                                     }
                                 } else if res.errno == libc::ENOENT && res.unlinked {
+                                    resolved_chunks.insert((tw.write.ino, tw.write.chunk_index));
                                     invalidate_read_plan_inos.insert(tw.write.ino);
                                     self.metrics
                                         .discarded_dirty_bytes_total
                                         .fetch_add(tw.write.chunk_len as u64, Ordering::Relaxed);
-                                } else if res.errno == libc::ENOENT
-                                    && !self.is_batch_inode_discarded(batch, tw.write.ino)
-                                {
+                                } else if self.is_batch_inode_discarded(batch, tw.write.ino) {
+                                    resolved_chunks.insert((tw.write.ino, tw.write.chunk_index));
+                                } else if res.errno == libc::ENOENT {
                                     next_remaining.push(tw.clone());
-                                } else if res.errno == libc::ESTALE
-                                    && !self.is_batch_inode_discarded(batch, tw.write.ino)
-                                {
+                                } else if res.errno == libc::ESTALE {
                                     if !healed_stale_keys
                                         .insert((tw.write.ino, tw.write.chunk_index))
                                     {
-                                        return Err(Error::new(
-                                            libc::ESTALE,
+                                        restore_uncommitted = true;
+                                        if retryable_error.is_none() {
+                                            retryable_error = Some(Error::new(
+                                                libc::ESTALE,
+                                                format!(
+                                                    "barrier ENOENT retry persistent ESTALE for ino={} chunk={}",
+                                                    tw.write.ino, tw.write.chunk_index
+                                                ),
+                                            ));
+                                        }
+                                    } else {
+                                        barrier_stale.push(tw.clone());
+                                    }
+                                } else if is_permanent_writeback_errno(res.errno) {
+                                    resolved_chunks.insert((tw.write.ino, tw.write.chunk_index));
+                                    invalidate_read_plan_inos.insert(tw.write.ino);
+                                    permanent_errors.entry(tw.write.ino).or_insert_with(|| {
+                                        Error::new(
+                                            res.errno,
                                             format!(
-                                                "barrier ENOENT retry persistent ESTALE for ino={} chunk={}",
+                                                "commit-batch ENOENT retry permanent error for ino={} chunk={}",
                                                 tw.write.ino, tw.write.chunk_index
                                             ),
-                                        ));
-                                    }
-                                    barrier_stale.push(tw.clone());
-                                } else if !self.is_batch_inode_discarded(batch, tw.write.ino) {
+                                        )
+                                    });
+                                } else {
                                     eprintln!(
                                         "dtfs-clientd ENOENT retry commit failed: ino={} chunk={} errno={}",
                                         tw.write.ino, tw.write.chunk_index, res.errno
                                     );
-                                    return Err(Error::new(
-                                        res.errno,
-                                        format!(
-                                            "commit-batch ENOENT retry failed for ino={} chunk={}",
-                                            tw.write.ino, tw.write.chunk_index
-                                        ),
-                                    ));
+                                    restore_uncommitted = true;
+                                    if retryable_error.is_none() {
+                                        retryable_error = Some(Error::new(
+                                            res.errno,
+                                            format!(
+                                                "commit-batch ENOENT retry failed for ino={} chunk={}",
+                                                tw.write.ino, tw.write.chunk_index
+                                            ),
+                                        ));
+                                    }
                                 }
                             }
+                        }
+                        if rpc_failed {
+                            break;
                         }
                     }
 
                     // Self-heal any ESTALE writes observed during barrier ENOENT retries once.
-                    if !barrier_stale.is_empty() {
+                    if !barrier_stale.is_empty() && !rpc_failed {
                         let mut stale_pairs: Vec<(DirectWriteCommit, Arc<Vec<u8>>)> =
                             Vec::with_capacity(barrier_stale.len());
-                        for tw in &barrier_stale {
-                            let bytes = match self.cache.get(&tw.write.digest).await {
-                                Some(b) => b,
+                        let mut usable_stale: Vec<TaggedWrite> =
+                            Vec::with_capacity(barrier_stale.len());
+                        for tw in barrier_stale {
+                            let bytes = match retained_payloads.get(&tw.write.digest).cloned() {
+                                Some(b) => Some(b),
+                                None => self.cache.get(&tw.write.digest).await,
+                            };
+                            match bytes {
+                                Some(b) => {
+                                    stale_pairs.push((tw.write.clone(), b));
+                                    usable_stale.push(tw);
+                                }
                                 None => {
                                     self.cache.evict_known_durable([tw.write.digest.as_str()]);
-                                    return Err(Error::new(
-                                        libc::ESTALE,
-                                        format!(
-                                            "barrier ENOENT stale digest {} missing from local cache",
-                                            tw.write.digest
-                                        ),
-                                    ));
-                                }
-                            };
-                            stale_pairs.push((tw.write.clone(), bytes));
-                        }
-                        let stale_mid = barrier_stale
-                            .iter()
-                            .find_map(|tw| (tw.mount_id != 0).then_some(tw.mount_id))
-                            .unwrap_or(fallback_mount_id);
-                        let (stale_packs, stale_lease_guard, stale_locs) =
-                            self.reupload_stale_writes(stale_mid, &stale_pairs).await?;
-                        digest_to_loc.extend(stale_locs);
-
-                        let aligned_stale: Vec<(u64, DirectWriteCommit, u64)> = barrier_stale
-                            .into_iter()
-                            .map(|tw| (tw.mount_id, tw.write, tw.mount_id))
-                            .collect();
-                        self.commit_packs_and_writes_aligned(
-                            stale_packs,
-                            aligned_stale,
-                            stale_lease_guard,
-                            |w, item_mount_id, res| {
-                                if res.errno == 0 {
-                                    all_committed_inos.insert(w.ino);
-                                    let next_chunk_off = w
-                                        .chunk_index
-                                        .saturating_add(1)
-                                        .saturating_mul(CHUNK as u64);
-                                    let e = committed_max_chunk_end.entry(w.ino).or_insert(0);
-                                    *e = (*e).max(next_chunk_off);
-                                    self.cache.mark_known_durable([w.digest.clone()]);
-                                    if w.exact_size {
-                                        invalidate_read_plan_inos.insert(w.ino);
-                                    } else if let Some(loc) = digest_to_loc.get(&w.digest) {
-                                        let entry = committed_by_ino
-                                            .entry(w.ino)
-                                            .or_insert((0, 0, 0, Vec::new()));
-                                        entry.0 = entry.0.max(res.file_size);
-                                        entry.1 = entry.1.max(res.generation);
-                                        entry.2 += 1;
-                                        entry.3.push((
-                                            w.chunk_index,
-                                            w.chunk_len as usize,
-                                            loc.clone(),
+                                    restore_uncommitted = true;
+                                    if retryable_error.is_none() {
+                                        retryable_error = Some(Error::new(
+                                            libc::ESTALE,
+                                            format!(
+                                                "barrier ENOENT stale digest {} missing from local cache",
+                                                tw.write.digest
+                                            ),
                                         ));
-                                    } else {
-                                        invalidate_read_plan_inos.insert(w.ino);
                                     }
-                                    Ok(())
-                                } else if res.errno == libc::ENOENT && res.unlinked {
-                                    invalidate_read_plan_inos.insert(w.ino);
-                                    self.metrics
-                                        .discarded_dirty_bytes_total
-                                        .fetch_add(w.chunk_len as u64, Ordering::Relaxed);
-                                    Ok(())
-                                } else if res.errno == libc::ENOENT
-                                    && !self.is_batch_inode_discarded(batch, w.ino)
-                                {
-                                    next_remaining.push(TaggedWrite {
-                                        write: w.clone(),
-                                        mount_id: item_mount_id,
-                                    });
-                                    Ok(())
-                                } else if !self.is_batch_inode_discarded(batch, w.ino) {
-                                    Err(Error::new(
-                                        res.errno,
-                                        format!(
-                                            "barrier ENOENT stale re-upload failed for ino={} chunk={}",
-                                            res.ino, res.chunk_index
-                                        ),
-                                    ))
-                                } else {
-                                    Ok(())
                                 }
-                            },
-                        )
-                        .await?;
+                            }
+                        }
+                        if !usable_stale.is_empty() {
+                            let stale_mid = usable_stale
+                                .iter()
+                                .find_map(|tw| (tw.mount_id != 0).then_some(tw.mount_id))
+                                .unwrap_or(fallback_mount_id);
+                            match self
+                                .reupload_stale_writes(stale_mid, &stale_pairs)
+                                .await
+                            {
+                                Ok((stale_packs, stale_lease_guard, stale_locs)) => {
+                                    digest_to_loc.extend(stale_locs);
+                                    let aligned_stale: Vec<(u64, DirectWriteCommit, u64)> =
+                                        usable_stale
+                                            .into_iter()
+                                            .map(|tw| (tw.mount_id, tw.write, tw.mount_id))
+                                            .collect();
+                                    if let Err(e) = self
+                                        .commit_packs_and_writes_aligned(
+                                            stale_packs,
+                                            aligned_stale,
+                                            stale_lease_guard,
+                                            |w, item_mount_id, res| {
+                                                if res.errno == 0 {
+                                                    resolved_chunks.insert((w.ino, w.chunk_index));
+                                                    all_committed_inos.insert(w.ino);
+                                                    let next_chunk_off = w
+                                                        .chunk_index
+                                                        .saturating_add(1)
+                                                        .saturating_mul(CHUNK as u64);
+                                                    let e = committed_max_chunk_end
+                                                        .entry(w.ino)
+                                                        .or_insert(0);
+                                                    *e = (*e).max(next_chunk_off);
+                                                    self.cache.mark_known_durable([w.digest.clone()]);
+                                                    if w.exact_size {
+                                                        invalidate_read_plan_inos.insert(w.ino);
+                                                    } else if let Some(loc) =
+                                                        digest_to_loc.get(&w.digest)
+                                                    {
+                                                        let entry = committed_by_ino
+                                                            .entry(w.ino)
+                                                            .or_insert((0, 0, 0, Vec::new()));
+                                                        entry.0 = entry.0.max(res.file_size);
+                                                        entry.1 = entry.1.max(res.generation);
+                                                        entry.2 += 1;
+                                                        entry.3.push((
+                                                            w.chunk_index,
+                                                            w.chunk_len as usize,
+                                                            loc.clone(),
+                                                        ));
+                                                    } else {
+                                                        invalidate_read_plan_inos.insert(w.ino);
+                                                    }
+                                                } else if res.errno == libc::ENOENT && res.unlinked {
+                                                    resolved_chunks.insert((w.ino, w.chunk_index));
+                                                    invalidate_read_plan_inos.insert(w.ino);
+                                                    self.metrics
+                                                        .discarded_dirty_bytes_total
+                                                        .fetch_add(
+                                                            w.chunk_len as u64,
+                                                            Ordering::Relaxed,
+                                                        );
+                                                } else if self.is_batch_inode_discarded(batch, w.ino)
+                                                {
+                                                    resolved_chunks.insert((w.ino, w.chunk_index));
+                                                } else if res.errno == libc::ENOENT {
+                                                    next_remaining.push(TaggedWrite {
+                                                        write: w.clone(),
+                                                        mount_id: item_mount_id,
+                                                    });
+                                                } else if is_permanent_writeback_errno(res.errno) {
+                                                    resolved_chunks.insert((w.ino, w.chunk_index));
+                                                    invalidate_read_plan_inos.insert(w.ino);
+                                                    permanent_errors.entry(w.ino).or_insert_with(
+                                                        || {
+                                                            Error::new(
+                                                                res.errno,
+                                                                format!(
+                                                                    "barrier ENOENT stale re-upload permanent error for ino={} chunk={}",
+                                                                    res.ino, res.chunk_index
+                                                                ),
+                                                            )
+                                                        },
+                                                    );
+                                                } else {
+                                                    restore_uncommitted = true;
+                                                    if retryable_error.is_none() {
+                                                        retryable_error = Some(Error::new(
+                                                            res.errno,
+                                                            format!(
+                                                                "barrier ENOENT stale re-upload failed for ino={} chunk={}",
+                                                                res.ino, res.chunk_index
+                                                            ),
+                                                        ));
+                                                    }
+                                                }
+                                                Ok(())
+                                            },
+                                        )
+                                        .await
+                                    {
+                                        restore_uncommitted = true;
+                                        if retryable_error.is_none() {
+                                            retryable_error = Some(e);
+                                        }
+                                        rpc_failed = true;
+                                    }
+                                }
+                                Err(e) => {
+                                    restore_uncommitted = true;
+                                    if retryable_error.is_none() {
+                                        retryable_error = Some(e);
+                                    }
+                                    rpc_failed = true;
+                                }
+                            }
+                        }
                     }
                     remaining = next_remaining;
+                    if rpc_failed {
+                        break 'barrier_enoent;
+                    }
                 }
             }
 
             // NEVER silently drop remaining ENOENT writes that weren't discarded:
-            // store them indexed in `st.pending_enoent` WITH their chunk bytes and initial
-            // backoff armed so:
+            // store them indexed in `st.pending_enoent` WITH their chunk bytes (capped by
+            // `max_pending_enoent_bytes`) and initial backoff armed so:
             //   1. `read_batch` serves 100% exact read-your-writes immediately (never zeros);
             //   2. `write`/`truncate`/`discard` stay ordered against them;
             //   3. Background/read/barrier retries commit them with bounded backoff.
@@ -5124,12 +6519,17 @@ impl DataEngine {
                     Vec::with_capacity(remaining.len());
                 for tw in remaining {
                     if self.is_batch_inode_discarded(batch, tw.write.ino) {
+                        resolved_chunks.insert((tw.write.ino, tw.write.chunk_index));
                         continue;
                     }
-                    let bytes = match self.cache.get(&tw.write.digest).await {
-                        Some(b) => b,
-                        None => {
-                            return Err(Error::new(
+                    let bytes = match retained_payloads.get(&tw.write.digest).cloned() {
+                        Some(b) => Some(b),
+                        None => self.cache.get(&tw.write.digest).await,
+                    };
+                    let Some(bytes) = bytes else {
+                        restore_uncommitted = true;
+                        if retryable_error.is_none() {
+                            retryable_error = Some(Error::new(
                                 libc::ENOENT,
                                 format!(
                                     "pending ENOENT chunk {} missing from local cache; retrying batch",
@@ -5137,6 +6537,7 @@ impl DataEngine {
                                 ),
                             ));
                         }
+                        continue;
                     };
                     invalidate_read_plan_inos.insert(tw.write.ino);
                     prepared.push((tw, bytes));
@@ -5149,6 +6550,7 @@ impl DataEngine {
                     let mut failed_spill_paths: HashSet<PathBuf> = HashSet::new();
                     let mut dropped_files: Vec<Arc<SpillFile>> = Vec::new();
                     let mut stashed_any_live = false;
+                    let max_pending_cap = self.max_pending_enoent_bytes.load(Ordering::Acquire);
                     loop {
                         let missing_files: Vec<Arc<SpillFile>> = {
                             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -5178,19 +6580,20 @@ impl DataEngine {
                                 for (tw, bytes) in prepared_drain {
                                     let w = tw.write;
                                     let item_mount_id = tw.mount_id;
-                                    let cur_dep = st.discard_epochs.get(&w.ino).copied().unwrap_or(0);
+                                    let ino = w.ino;
+                                    let cidx = w.chunk_index;
+                                    resolved_chunks.insert((ino, cidx));
+                                    let cur_dep = st.discard_epochs.get(&ino).copied().unwrap_or(0);
                                     let snap_dep =
-                                        batch.discard_epochs.get(&w.ino).copied().unwrap_or(0);
+                                        batch.discard_epochs.get(&ino).copied().unwrap_or(0);
                                     let cur_tep =
-                                        st.truncate_epochs.get(&w.ino).copied().unwrap_or(0);
+                                        st.truncate_epochs.get(&ino).copied().unwrap_or(0);
                                     let snap_tep =
-                                        batch.truncate_epochs.get(&w.ino).copied().unwrap_or(0);
+                                        batch.truncate_epochs.get(&ino).copied().unwrap_or(0);
                                     if cur_dep != snap_dep || cur_tep != snap_tep {
                                         continue;
                                     }
                                     stashed_any_live = true;
-                                    let ino = w.ino;
-                                    let cidx = w.chunk_index;
                                     // If a newer write already entered `st.dirty` for this exact
                                     // chunk while this wave was in flight, merge `bytes` BENEATH
                                     // the newer partial spans so newer bytes win on overlap and
@@ -5203,8 +6606,10 @@ impl DataEngine {
                                         let mut ram_delta: i64 = 0;
                                         let mut spilling_delta: i64 = 0;
                                         let mut disk_delta: i64 = 0;
+                                        let mut enqueue_merged = false;
                                         if let Some(di) = st.dirty.get_mut(&ino) {
                                             if let Some(dc) = di.chunks.get_mut(&cidx) {
+                                                let was_full = dc.is_full_chunk();
                                                 match &dc.storage {
                                                     ChunkStorage::Ram(_) => {}
                                                     ChunkStorage::Frozen(_) => {
@@ -5254,9 +6659,27 @@ impl DataEngine {
                                                         ram_delta += new_ram - prev_ram;
                                                     }
                                                 }
+                                                let now_full = dc.is_full_chunk();
+                                                if now_full && !was_full {
+                                                    di.full_chunk_count =
+                                                        di.full_chunk_count.saturating_add(1);
+                                                } else if !now_full && was_full {
+                                                    di.full_chunk_count =
+                                                        di.full_chunk_count.saturating_sub(1);
+                                                }
+                                                if !dc.in_spill_queue
+                                                    && matches!(dc.storage, ChunkStorage::Ram(_))
+                                                {
+                                                    dc.in_spill_queue = true;
+                                                    enqueue_merged = true;
+                                                }
                                             }
                                             di.max_size = di.max_size.max(w.file_size);
                                         }
+                                        if enqueue_merged {
+                                            st.push_ram_spill_candidate(ino, cidx);
+                                        }
+                                        st.sync_dirty_full_flag(ino);
                                         st.ram_dirty_bytes =
                                             (st.ram_dirty_bytes as i64 + ram_delta).max(0) as u64;
                                         st.spilling_ram_bytes =
@@ -5269,7 +6692,8 @@ impl DataEngine {
                                     }
                                     let seq = st.next_pending_seq;
                                     st.next_pending_seq = st.next_pending_seq.wrapping_add(1);
-                                    let prev = st.pending_enoent.entry(ino).or_default().insert(
+                                    st.insert_pending_enoent(
+                                        ino,
                                         cidx,
                                         PendingEnoentCommit {
                                             seq,
@@ -5282,15 +6706,17 @@ impl DataEngine {
                                             truncate_epoch: snap_tep,
                                             bytes,
                                         },
+                                        &self.dirty_ino_count,
+                                        &self.active_inodes,
                                     );
-                                    if prev.is_none() {
-                                        st.mark_dirty_ref(
-                                            ino,
-                                            &self.dirty_ino_count,
-                                            &self.active_inodes,
-                                        );
-                                    }
                                 }
+                                // Enforce hard byte cap on `pending_enoent` (oldest-first LRU/FIFO).
+                                st.evict_pending_enoent_to_cap(
+                                    max_pending_cap,
+                                    &self.dirty_ino_count,
+                                    &self.active_inodes,
+                                    &self.metrics,
+                                );
                                 self.metrics
                                     .dirty_bytes
                                     .store(st.total_dirty_bytes(), Ordering::Relaxed);
@@ -5328,6 +6754,9 @@ impl DataEngine {
             }
         }
 
+        // Release wave-local payload references now that commit + ESTALE + ENOENT finished.
+        drop(retained_payloads);
+
         // Record committed inodes into recent_commits BEFORE returning Ok (so before
         // `st.inflight` drops `batch`), guaranteeing zero gap for `BARRIER_PENDING_SIZE`.
         // Also detect any inode with newer `st.dirty` or `st.pending_enoent` entries so
@@ -5353,8 +6782,8 @@ impl DataEngine {
         }
 
         // Invalidate any inode that had a dedup-hit commit (loc=None), exact_size truncate,
-        // pending_enoent chunk, or concurrent newer dirty write — NEVER overwrite it afterwards
-        // with a partial `committed_by_ino` file_size!
+        // pending_enoent chunk, permanent error, or concurrent newer dirty write — NEVER
+        // overwrite it afterwards with a partial `committed_by_ino` file_size!
         for &ino in &invalidate_read_plan_inos {
             committed_by_ino.remove(&ino);
         }
@@ -5374,14 +6803,13 @@ impl DataEngine {
             );
         }
 
-        if barrier_uncommitted_enoent {
-            return Ok(FlushBatchOutcome::DeferredError(Error::new(
-                libc::ENOENT,
-                "barrier flush exhausted ENOENT retries with uncommitted writes",
-            )));
-        }
-
-        Ok(FlushBatchOutcome::Complete)
+        Ok(FlushBatchResult {
+            resolved_chunks,
+            permanent_errors,
+            restore_uncommitted,
+            retryable_error,
+            barrier_uncommitted_enoent,
+        })
     }
 
     /// Direct chunk/pack upload helper for `dtfs-s3` and cross-client reuse:
@@ -6346,6 +7774,7 @@ impl DataEngine {
                                     FrozenSpans::from_single_zero(Arc::clone(&item.bytes)),
                                 )),
                                 base_truncated_at: Some(0),
+                                in_spill_queue: false,
                             },
                         );
                     }
@@ -6466,6 +7895,7 @@ fn commit_spill_transition(
         .get_mut(&job.ino)
         .and_then(|di| di.chunks.get_mut(&job.cidx))
     {
+        dc.in_spill_queue = false;
         dc.storage = ChunkStorage::Spilled {
             file,
             disk_bytes: disk_len,
@@ -6506,12 +7936,20 @@ fn revert_spilling_on_error(
             )
         });
     if matched {
+        let mut re_enqueue = false;
         if let Some(dc) = st
             .dirty
             .get_mut(&ino)
             .and_then(|di| di.chunks.get_mut(&cidx))
         {
             let _ = dc.detach_spilling_into_ram();
+            if !dc.in_spill_queue {
+                dc.in_spill_queue = true;
+                re_enqueue = true;
+            }
+        }
+        if re_enqueue {
+            st.push_ram_spill_candidate(ino, cidx);
         }
         st.spilling_ram_bytes = st.spilling_ram_bytes.saturating_sub(ram_bytes);
     }
@@ -7391,6 +8829,9 @@ mod tests {
         commit_calls: u64,
         committed_writes: Vec<(u64, u64, u32)>,
         read_plan_calls: u64,
+        forced_commit_errno: HashMap<u64, i32>,
+        forced_commit_errno_once: HashMap<u64, i32>,
+        fail_commit_http_on_call: HashSet<u64>,
     }
 
     async fn spawn_wave2_mock_server() -> (
@@ -7446,59 +8887,96 @@ mod tests {
                         DIRECT_COMMIT_BATCH_PATH => {
                             let req: DirectCommitBatchRequest =
                                 serde_json::from_slice(&body).unwrap();
-                            let reply = {
+                            let reply_or_err: std::result::Result<DirectCommitBatchReply, ()> = {
                                 let mut st = st_arc.lock().unwrap();
                                 st.commit_calls += 1;
-                                for p in &req.packs {
-                                    for m in &p.members {
-                                        st.durable.insert(m.id.clone());
-                                        st.pack_index.insert(
-                                            m.id.clone(),
-                                            (p.pack.clone(), m.offset, m.len),
+                                let call_no = st.commit_calls;
+                                if st.fail_commit_http_on_call.remove(&call_no) {
+                                    Err(())
+                                } else {
+                                    for p in &req.packs {
+                                        for m in &p.members {
+                                            st.durable.insert(m.id.clone());
+                                            st.pack_index.insert(
+                                                m.id.clone(),
+                                                (p.pack.clone(), m.offset, m.len),
+                                            );
+                                        }
+                                    }
+                                    let mut results = Vec::with_capacity(req.writes.len());
+                                    let mut committed = 0usize;
+                                    let mut failed = 0usize;
+                                    for w in &req.writes {
+                                        let forced = st
+                                            .forced_commit_errno_once
+                                            .remove(&w.ino)
+                                            .or_else(|| st.forced_commit_errno.get(&w.ino).copied());
+                                        if let Some(errno) = forced {
+                                            failed += 1;
+                                            results.push(DirectWriteCommitResult {
+                                                ino: w.ino,
+                                                chunk_index: w.chunk_index,
+                                                errno,
+                                                generation: 0,
+                                                file_size: 0,
+                                                unlinked: false,
+                                            });
+                                            continue;
+                                        }
+                                        committed += 1;
+                                        st.committed_writes.push((w.ino, w.chunk_index, w.chunk_len));
+                                        let entry = st
+                                            .inodes
+                                            .entry(w.ino)
+                                            .or_insert_with(|| (0, 0, BTreeMap::new()));
+                                        entry.2.insert(
+                                            w.chunk_index,
+                                            (w.digest.clone(), w.chunk_len as usize),
                                         );
+                                        if w.exact_size {
+                                            entry.0 = w.file_size;
+                                        } else {
+                                            entry.0 = entry.0.max(w.file_size);
+                                        }
+                                        entry.1 += 1;
+                                        let (sz, gen) = (entry.0, entry.1);
+                                        results.push(DirectWriteCommitResult {
+                                            ino: w.ino,
+                                            chunk_index: w.chunk_index,
+                                            errno: 0,
+                                            generation: gen,
+                                            file_size: sz,
+                                            unlinked: false,
+                                        });
                                     }
-                                }
-                                let mut results = Vec::with_capacity(req.writes.len());
-                                for w in &req.writes {
-                                    st.committed_writes.push((w.ino, w.chunk_index, w.chunk_len));
-                                    let entry = st
-                                        .inodes
-                                        .entry(w.ino)
-                                        .or_insert_with(|| (0, 0, BTreeMap::new()));
-                                    entry.2.insert(
-                                        w.chunk_index,
-                                        (w.digest.clone(), w.chunk_len as usize),
-                                    );
-                                    if w.exact_size {
-                                        entry.0 = w.file_size;
-                                    } else {
-                                        entry.0 = entry.0.max(w.file_size);
-                                    }
-                                    entry.1 += 1;
-                                    let (sz, gen) = (entry.0, entry.1);
-                                    results.push(DirectWriteCommitResult {
-                                        ino: w.ino,
-                                        chunk_index: w.chunk_index,
-                                        errno: 0,
-                                        generation: gen,
-                                        file_size: sz,
-                                        unlinked: false,
-                                    });
-                                }
-                                DirectCommitBatchReply {
-                                    packs_registered: req.packs.len(),
-                                    durable_marked: results.len(),
-                                    committed: results.len(),
-                                    failed: 0,
-                                    results,
+                                    Ok(DirectCommitBatchReply {
+                                        packs_registered: req.packs.len(),
+                                        durable_marked: committed,
+                                        committed,
+                                        failed,
+                                        results,
+                                    })
                                 }
                             };
-                            write_http_json(
-                                &mut sock,
-                                "200 OK",
-                                &serde_json::to_string(&reply).unwrap(),
-                            )
-                            .await;
+                            match reply_or_err {
+                                Ok(reply) => {
+                                    write_http_json(
+                                        &mut sock,
+                                        "200 OK",
+                                        &serde_json::to_string(&reply).unwrap(),
+                                    )
+                                    .await;
+                                }
+                                Err(()) => {
+                                    let err_json = serde_json::json!({
+                                        "ok": false,
+                                        "error": {"code": libc::EIO, "message": "injected commit_batch HTTP error"}
+                                    })
+                                    .to_string();
+                                    write_http_json(&mut sock, "500 Internal Server Error", &err_json)
+                                        .await;
+                                }
+                            }
                         }
                         DIRECT_READ_PLAN_BATCH_PATH => {
                             let req: DirectReadPlanBatchRequest =
@@ -8510,6 +9988,437 @@ mod tests {
             eng.try_read_from_ram_sync(ino, 0, 4096).is_none(),
             "ReadPlanCache miss must return None"
         );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+
+    #[tokio::test]
+    async fn single_item_permanent_error_isolates_wave_quarantines_bad_inode_and_surfaces_on_fsync() {
+        let (meta_url, mock_state, srv) = spawn_wave2_mock_server().await;
+        let workdir = std::env::temp_dir().join(format!(
+            "dtfs-writebuf-wave-isolation-{}-{}",
+            std::process::id(),
+            STAGE_SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let (eng, _meta) = build_test_engine(meta_url.clone(), &workdir);
+
+        // 1. Write 600 distinct inodes split across TWO `commit_batch` sub-batches
+        //    (512 writes on mount 1 + 88 writes on mount 2) inside ONE flush wave.
+        //    Poison inode #10 in sub-batch 1 with EACCES and inode #550 in sub-batch 2 with EINVAL.
+        let base_ino = 50_000u64;
+        let bad_ino_eacces = base_ino + 10;
+        let bad_ino_einval = base_ino + 550;
+        {
+            let mut st = mock_state.lock().unwrap();
+            st.forced_commit_errno.insert(bad_ino_eacces, libc::EACCES);
+            st.forced_commit_errno.insert(bad_ino_einval, libc::EINVAL);
+        }
+        for i in 0..600u64 {
+            let ino = base_ino + i;
+            let mount_id = if i < 512 { 1 } else { 2 };
+            let mut buf = vec![((i & 0xFF) as u8).wrapping_add(1); 4096];
+            buf[0..8].copy_from_slice(&ino.to_le_bytes());
+            eng.mark_fresh_inode(ino);
+            eng.write_async(ino, 0, &buf, DirectMtimeMode::Now, 0, mount_id)
+                .await
+                .unwrap();
+        }
+
+        // Background flush MUST commit ALL 598 healthy inodes across BOTH sub-batches,
+        // quarantine ONLY the 2 bad inodes, and leave `st.dirty` completely drained!
+        eng.flush(0, false).await.unwrap();
+        assert_eq!(
+            mock_state.lock().unwrap().commit_calls,
+            2,
+            "wave must span 2 commit_batch sub-batches and NOT abort sub-batch 2 after sub-batch 1 EACCES"
+        );
+        assert_eq!(eng.dirty_bytes(), 0, "quarantined inodes must not remain in st.dirty");
+        assert!(!eng.has_dirty_inode(bad_ino_eacces));
+        assert!(!eng.has_dirty_inode(bad_ino_einval));
+        {
+            let st = mock_state.lock().unwrap();
+            assert_eq!(
+                st.inodes.len(),
+                598,
+                "all 598 healthy inodes across both 512-write sub-batches must commit"
+            );
+            assert!(!st.inodes.contains_key(&bad_ino_eacces));
+            assert!(!st.inodes.contains_key(&bad_ino_einval));
+        }
+        assert_eq!(
+            eng.metrics()
+                .writeback_permanent_errors_total
+                .load(Ordering::Relaxed),
+            2
+        );
+        assert!(
+            eng.metrics()
+                .render_prometheus()
+                .contains("dtfs_clientd_writeback_permanent_errors_total 2")
+        );
+
+        // Next background wave MUST NOT livelock or re-issue any commit_batch RPCs!
+        let calls_after_wave1 = mock_state.lock().unwrap().commit_calls;
+        assert!(!eng.flush_bg_wave().await.unwrap());
+        assert_eq!(mock_state.lock().unwrap().commit_calls, calls_after_wave1);
+
+        // Quarantined errno MUST surface on that inode's next flush/fsync, then clear!
+        let err1 = eng.flush(bad_ino_eacces, true).await.unwrap_err();
+        assert_eq!(err1.code, libc::EACCES);
+        eng.flush(bad_ino_eacces, true)
+            .await
+            .expect("second flush after surfacing quarantined error must succeed");
+
+        // `discard(bad_ino_einval)` MUST clear the sticky writeback error!
+        eng.discard(bad_ino_einval);
+        eng.flush(bad_ino_einval, true)
+            .await
+            .expect("discard must clear quarantined writeback error");
+
+        // 2. Partial-commit restore on mid-wave RPC failure:
+        //    Write 600 fresh inodes across 2 sub-batches (512 on mount 1 + 88 on mount 2),
+        //    inject HTTP 500 EIO on the 2nd sub-batch.
+        //    Sub-batch 1's 512 committed inodes MUST NOT be restored or replayed!
+        let base_ino2 = 60_000u64;
+        let next_commit_call = mock_state.lock().unwrap().commit_calls + 1;
+        mock_state
+            .lock()
+            .unwrap()
+            .fail_commit_http_on_call
+            .insert(next_commit_call + 1); // 2nd sub-batch fails
+        for i in 0..600u64 {
+            let ino = base_ino2 + i;
+            let mount_id = if i < 512 { 1 } else { 2 };
+            let mut buf = vec![((i & 0xFF) as u8).wrapping_add(7); 4096];
+            buf[0..8].copy_from_slice(&ino.to_le_bytes());
+            eng.mark_fresh_inode(ino);
+            eng.write_async(ino, 0, &buf, DirectMtimeMode::Now, 0, mount_id)
+                .await
+                .unwrap();
+        }
+        let writes_before = mock_state.lock().unwrap().committed_writes.len();
+        let mid_err = eng.flush(0, true).await.unwrap_err();
+        assert_eq!(mid_err.code, libc::EIO);
+        assert_eq!(
+            mock_state.lock().unwrap().committed_writes.len() - writes_before,
+            512,
+            "first sub-batch of 512 inodes committed cleanly"
+        );
+        assert_eq!(
+            eng.dirty_bytes(),
+            88 * 4096,
+            "restore_uncommitted_batch must restore ONLY the 88 uncommitted inodes, NEVER the 512 committed ones"
+        );
+        // Retry commits ONLY the remaining 88 inodes (ZERO duplicate replay of the first 512!).
+        eng.flush(0, true).await.unwrap();
+        assert_eq!(eng.dirty_bytes(), 0);
+        assert_eq!(
+            mock_state.lock().unwrap().committed_writes.len() - writes_before,
+            600,
+            "total committed writes across partial failure + retry must equal exactly 600 (no replay)"
+        );
+
+        // 3. Premature drop(data) regression guard: when `skip_disk_cas = true` (>= 512 chunks)
+        //    AND `ram_read_bytes = 0` (RAM LRU evicts everything immediately), an ESTALE commit
+        //    response MUST still self-heal from retained chunk bytes!
+        let workdir_nocache = workdir.join("nocache");
+        let cache_dir_nc = workdir_nocache.join("cache");
+        let bos_dir_nc = workdir_nocache.join("bos");
+        std::fs::create_dir_all(&cache_dir_nc).unwrap();
+        std::fs::create_dir_all(&bos_dir_nc).unwrap();
+        let mut cfg_nc = Config::for_embedded(
+            meta_url.clone(),
+            "tok".to_owned(),
+            cache_dir_nc.to_string_lossy().to_string(),
+        );
+        cfg_nc.ram_read_bytes = 0;
+        cfg_nc.disk_cache_bytes = 0;
+        cfg_nc.normalize_embedded().unwrap();
+        let cfg_nc = Arc::new(cfg_nc);
+        let metrics_nc = Arc::new(Metrics::default());
+        let cache_nc = CacheManager::open(&cache_dir_nc, 0, 0, Arc::clone(&metrics_nc)).unwrap();
+        let meta_nc = Arc::new(
+            MetaClient::new(meta_url, "tok".to_owned(), 1000, Arc::clone(&metrics_nc)).unwrap(),
+        );
+        let bos_nc = Arc::new(BosPool::new_local(bos_dir_nc, 8, Arc::clone(&metrics_nc)).unwrap());
+        let eng_nc = DataEngine::new(
+            cfg_nc,
+            meta_nc,
+            bos_nc,
+            cache_nc,
+            Arc::clone(&metrics_nc),
+            DIRECT_MAX_PACK_BYTES,
+        )
+        .unwrap();
+
+        let base_ino3 = 70_000u64;
+        mock_state
+            .lock()
+            .unwrap()
+            .forced_commit_errno_once
+            .insert(base_ino3 + 5, libc::ESTALE);
+        for i in 0..520u64 {
+            let ino = base_ino3 + i;
+            let mut buf = vec![((i & 0xFF) as u8).wrapping_add(13); 4096];
+            buf[0..8].copy_from_slice(&ino.to_le_bytes());
+            eng_nc.mark_fresh_inode(ino);
+            eng_nc
+                .write_async(ino, 0, &buf, DirectMtimeMode::Now, 0, 1)
+                .await
+                .unwrap();
+        }
+        eng_nc
+            .flush(0, true)
+            .await
+            .expect("ESTALE self-healing must succeed via retained chunk bytes even when ram_read_bytes=0 and skip_disk_cas=true");
+        assert!(
+            metrics_nc
+                .stale_digest_reuploads_total
+                .load(Ordering::Relaxed)
+                >= 1
+        );
+        assert!(mock_state.lock().unwrap().inodes.contains_key(&(base_ino3 + 5)));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+
+    #[tokio::test]
+    async fn pending_enoent_enforces_hard_byte_cap_and_evicts_oldest_entries() {
+        // 1. Verify default byte-cap formula clamping `[16 MiB, 128 MiB]`.
+        assert_eq!(
+            compute_max_pending_enoent_bytes(8 * 1024 * 1024),
+            16 * 1024 * 1024
+        );
+        assert_eq!(
+            compute_max_pending_enoent_bytes(128 * 1024 * 1024),
+            64 * 1024 * 1024
+        );
+        assert_eq!(
+            compute_max_pending_enoent_bytes(512 * 1024 * 1024),
+            128 * 1024 * 1024
+        );
+
+        let (meta_url, mock_state, srv) = spawn_wave2_mock_server().await;
+        let workdir = std::env::temp_dir().join(format!(
+            "dtfs-writebuf-pending-enoent-cap-{}-{}",
+            std::process::id(),
+            STAGE_SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let (eng, _meta) = build_test_engine(meta_url, &workdir);
+        assert_eq!(eng.max_pending_enoent_bytes(), 128 * 1024 * 1024);
+
+        // Configure tight 32 KiB cap and enqueue 12 x 4 KiB ENOENT chunks (48 KiB total).
+        eng.set_max_pending_enoent_bytes_for_test(32 * 1024);
+        let base_ino = 80_000u64;
+        for i in 0..12u64 {
+            let ino = base_ino + i;
+            mock_state
+                .lock()
+                .unwrap()
+                .forced_commit_errno
+                .insert(ino, libc::ENOENT);
+            let mut buf = vec![(i as u8).wrapping_add(0x30); 4096];
+            buf[0..8].copy_from_slice(&ino.to_le_bytes());
+            eng.mark_fresh_inode(ino);
+            eng.write_async(ino, 0, &buf, DirectMtimeMode::Now, 0, 1)
+                .await
+                .unwrap();
+        }
+        // Non-barrier flush parks ENOENT items in `st.pending_enoent` and enforces the 32 KiB cap.
+        eng.flush(0, false).await.unwrap();
+
+        assert!(
+            eng.pending_enoent_bytes() <= 32 * 1024,
+            "pending_enoent_bytes={} must be <= 32 KiB cap",
+            eng.pending_enoent_bytes()
+        );
+        assert_eq!(eng.pending_enoent_bytes(), 32 * 1024);
+        assert_eq!(
+            eng.metrics().pending_enoent_chunks.load(Ordering::Relaxed),
+            8
+        );
+        assert_eq!(
+            eng.metrics()
+                .enoent_commit_drops_total
+                .load(Ordering::Relaxed),
+            4,
+            "oldest 4 entries must be evicted to honor 32 KiB cap"
+        );
+        assert_eq!(
+            eng.dirty_bytes(),
+            32 * 1024,
+            "total_dirty_bytes must account for pending_enoent_bytes"
+        );
+        // Oldest 4 inodes evicted; newest 8 inodes still retain exact read-your-writes!
+        for i in 0..4u64 {
+            assert!(!eng.has_dirty_inode(base_ino + i));
+        }
+        for i in 4..12u64 {
+            let ino = base_ino + i;
+            assert!(eng.has_dirty_inode(ino));
+            let got = eng
+                .read_batch(&[ReadRequest {
+                    ino,
+                    offset: 0,
+                    size: 4096,
+                }])
+                .await
+                .pop()
+                .unwrap()
+                .unwrap();
+            let mut expected = vec![(i as u8).wrapping_add(0x30); 4096];
+            expected[0..8].copy_from_slice(&ino.to_le_bytes());
+            assert_eq!(got, expected);
+        }
+
+        // Clear ENOENT -> barrier flush commits all 8 surviving entries and zeroes byte tracking!
+        mock_state.lock().unwrap().forced_commit_errno.clear();
+        eng.flush(0, true).await.unwrap();
+        assert_eq!(eng.pending_enoent_bytes(), 0);
+        assert_eq!(eng.dirty_bytes(), 0);
+        assert_eq!(
+            eng.metrics().pending_enoent_chunks.load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(mock_state.lock().unwrap().inodes.len(), 8);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+
+    #[tokio::test]
+    async fn long_run_50k_inode_churn_keeps_write_state_and_spill_queue_strictly_bounded() {
+        let (meta_url, _mock_state, srv) = spawn_wave2_mock_server().await;
+        let workdir = std::env::temp_dir().join(format!(
+            "dtfs-writebuf-50k-churn-{}-{}",
+            std::process::id(),
+            STAGE_SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let (eng, _meta) = build_test_engine(meta_url, &workdir);
+
+        // Pin ONE anchor inode in `st.dirty` so `st.dirty` NEVER becomes empty across the
+        // entire 50,000-inode churn cycle (this previously caused `ram_spill_queue` to grow
+        // linearly without bound whenever total dirty RAM stayed below `ram_write_bytes`!).
+        let anchor_ino = 90_000u64;
+        let anchor_data = vec![0xA5u8; 512];
+        eng.mark_fresh_inode(anchor_ino);
+        eng.write_async(anchor_ino, 0, &anchor_data, DirectMtimeMode::Now, 0, 1)
+            .await
+            .unwrap();
+
+        let payload = vec![0x42u8; 128];
+        let mut max_spill_queue_len = 0usize;
+        for i in 0..50_000u64 {
+            let ino = 100_000 + i;
+            eng.mark_fresh_inode(ino);
+            eng.write_async(ino, 0, &payload, DirectMtimeMode::Now, 0, 1)
+                .await
+                .unwrap();
+            if i % 5 == 0 {
+                eng.truncate(ino, 0).await.unwrap();
+            }
+            if i % 100 == 0 {
+                // Periodically exercise flush + recent_commits + recent_commit_order!
+                eng.flush(ino, true).await.unwrap();
+            } else {
+                eng.discard(ino);
+            }
+            if i % 5_000 == 4_999 {
+                let st = eng.state.lock().unwrap();
+                max_spill_queue_len = max_spill_queue_len.max(st.ram_spill_queue.len());
+            }
+        }
+
+        // Before maintenance: `ram_spill_queue` must already be bounded by amortized compaction
+        // (far below 50,000!).
+        assert!(
+            max_spill_queue_len <= 8_192,
+            "ram_spill_queue leaked under continuous non-empty dirty churn: max_len={max_spill_queue_len}"
+        );
+
+        // Run maintenance and assert every map/queue in WriteState, ActiveInodeShards,
+        // and FreshInodeShards is strictly bounded!
+        eng.run_maintenance();
+
+        {
+            let st = eng.state.lock().unwrap();
+            assert_eq!(st.dirty.len(), 1, "only anchor inode should remain dirty");
+            assert!(
+                st.ram_spill_queue.len() <= 2,
+                "ram_spill_queue after maintenance should hold only live anchor chunk, got {}",
+                st.ram_spill_queue.len()
+            );
+            assert!(
+                st.ram_spill_queue.capacity() <= 4_096,
+                "ram_spill_queue capacity should stay bounded, got {}",
+                st.ram_spill_queue.capacity()
+            );
+            assert!(st.discard_epochs.is_empty());
+            assert!(st.truncate_epochs.is_empty());
+            assert_eq!(st.dirty_ino_refs.len(), 1);
+            assert!(st.inflight_inos.is_empty());
+            assert!(st.pending_enoent.is_empty());
+            assert!(st.recent_commits.len() <= RECENT_COMMIT_MAX_ENTRIES);
+            assert!(st.recent_commit_order.len() <= RECENT_COMMIT_MAX_ENTRIES * 2);
+        }
+        {
+            let dirty_mirror_total: usize = eng
+                .active_inodes
+                .shards
+                .iter()
+                .map(|s| s.read().unwrap().dirty.len())
+                .sum();
+            let recent_mirror_total: usize = eng
+                .active_inodes
+                .shards
+                .iter()
+                .map(|s| s.read().unwrap().recent.len())
+                .sum();
+            assert_eq!(dirty_mirror_total, 1, "active_inodes.dirty_inos leaked");
+            assert!(recent_mirror_total <= RECENT_COMMIT_MAX_ENTRIES);
+        }
+        {
+            let fresh_total: usize = eng
+                .fresh_inodes
+                .shards
+                .iter()
+                .map(|s| s.read().unwrap().fresh.len())
+                .sum();
+            let kzf_total: usize = eng
+                .fresh_inodes
+                .shards
+                .iter()
+                .map(|s| s.read().unwrap().known_zero_from.len())
+                .sum();
+            let kzf_order_total: usize = eng
+                .fresh_inodes
+                .shards
+                .iter()
+                .map(|s| s.read().unwrap().known_zero_from_order.len())
+                .sum();
+            assert!(fresh_total <= 2, "fresh_inodes leaked: {fresh_total}");
+            // Only the 500 flushed inodes + 1 dirty anchor remain (all 49,500 discarded inodes cleaned!).
+            assert_eq!(kzf_total, 501, "known_zero_from leaked: {kzf_total}");
+            assert!(
+                kzf_order_total <= KNOWN_ZERO_FROM_PER_SHARD_MAX * INODE_STATE_SHARDS * 2,
+                "known_zero_from_order leaked: {kzf_order_total}"
+            );
+        }
+
+        // Anchor inode must still read back exact bytes!
+        let got_anchor = eng
+            .read_batch(&[ReadRequest {
+                ino: anchor_ino,
+                offset: 0,
+                size: 512,
+            }])
+            .await
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_anchor, anchor_data);
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&workdir);

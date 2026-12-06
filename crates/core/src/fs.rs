@@ -22,6 +22,8 @@ use crate::{
         is_page, page_key, page_range, page_start, GROUP_BYTES as OVERLAY_GROUP,
         PAGE_BYTES as OVERLAY_PAGE, PAGE_TAG,
     },
+    page_codec::{self, ColdPageRef},
+    paged_inodes::{ColdMetaStats, ColdPageDirectory},
     storage::{digest, Chunks, DurableChunks, PeerPageRequest, VolatilePut, MAX_PEER_PAGE_BATCH},
     Error, Result,
 };
@@ -34,6 +36,67 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+pub use crate::model::HotOrColdInode;
+
+/// Single directory entry returned by [`Fs::list_cookie_page_hot_or_cold`].
+///
+/// Hot children carry their ready `(stat, generation, xattr_hint)` directly;
+/// evicted children carry their immutable `(page_id, digest, child_ino)` ref so
+/// callers can batch point-read them off-lock without promoting 4,096-inode
+/// cold pages into `Fs::tree.inodes`.
+#[derive(Debug, Clone)]
+pub enum ListCookieEntryHotOrCold {
+    Hot {
+        name: String,
+        stat: Stat,
+        generation: u64,
+        xattr_hint: u8,
+        cookie: u64,
+    },
+    Cold {
+        name: String,
+        child_ino: u64,
+        page_id: u64,
+        digest: String,
+        cookie: u64,
+    },
+}
+
+/// Single directory entry returned by [`Fs::list_page_hot_or_cold`] for legacy
+/// offset-based directory listing without promoting cold child pages.
+#[derive(Debug, Clone)]
+pub enum ListEntryHotOrCold {
+    Hot {
+        name: String,
+        stat: Stat,
+        generation: u64,
+        xattr_hint: u8,
+    },
+    Cold {
+        name: String,
+        child_ino: u64,
+        page_id: u64,
+        digest: String,
+    },
+}
+
+/// Outcome of [`Fs::open_non_trunc_or_cold`] when attempting a non-truncating
+/// `open` without promoting an evicted 4,096-inode cold page.
+#[derive(Debug, Clone)]
+pub enum ColdOpenOutcome {
+    /// Handle opened cleanly (either `ino` was already hot, or the verified
+    /// cold inode passed all checks and the handle was inserted without
+    /// promoting the cold page).
+    Opened(u64),
+    /// `ino` is cold and either no pre-decoded inode was supplied or the cold
+    /// page digest changed concurrently; caller should point-read `ino`
+    /// off-lock from `(page_id, digest)` and retry.
+    NeedColdRead { page_id: u64, digest: String },
+    /// `ino` is a cold `nlink == 0` zombie; caller should fault its page so
+    /// `close`/`reap` observes the hot inode.
+    NeedPageFault(Vec<(u64, String)>),
+}
 
 const MAX_CHECKPOINT_UPLOAD_LANES: usize = 8;
 const SHARDED_CHECKPOINT_UPLOAD_LANES: usize = 32;
@@ -496,6 +559,7 @@ impl PreparedRawExtentWrite<'_> {
 struct ReadLayout {
     file_size: u64,
     bases: Arc<BTreeMap<u64, String>>,
+    packed: Arc<BTreeMap<u64, PackedLocation>>,
     valid_lens: Arc<BTreeMap<u64, u32>>,
     overlays: Arc<BTreeMap<u64, String>>,
     groups: Arc<BTreeMap<u64, String>>,
@@ -505,6 +569,7 @@ impl From<&Inode> for ReadLayout {
         Self {
             file_size: inode.stat.size,
             bases: inode.chunks.clone(),
+            packed: inode.packed_chunks.clone(),
             valid_lens: inode.chunk_valid_lens.clone(),
             overlays: inode.overlays.clone(),
             groups: inode.overlay_groups.clone(),
@@ -727,6 +792,7 @@ pub fn read_peer_extent_body(chunks: &Chunks, extent: &PeerReadExtent) -> Result
     copy_extent(
         chunks,
         extent.base.as_deref(),
+        None,
         extent.overlay.as_deref(),
         extent.extent_size,
         extent.extent_size,
@@ -745,9 +811,11 @@ fn zeroed_read_buffer(size: usize) -> Result<Vec<u8>> {
     Ok(output)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_extent(
     chunks: &Chunks,
     base: Option<&str>,
+    base_loc: Option<&PackedLocation>,
     overlay: Option<&str>,
     file_extent_size: usize,
     base_valid_len: usize,
@@ -767,7 +835,7 @@ fn copy_extent(
         // beyond the truncated tail read back as zeroes even after extend.
         let valid = base_valid_len.saturating_sub(offset).min(output.len());
         if valid > 0 {
-            let slice = chunks.get_slice(hash, offset, valid)?;
+            let slice = chunks.get_slice_with_location(hash, offset, valid, base_loc)?;
             output[..slice.len()].copy_from_slice(&slice);
         }
     }
@@ -956,6 +1024,37 @@ pub struct PreparedCheckpoint {
     /// captured under `fs.lock()` and staged to the local metadata disk in
     /// `encode_timed()` strictly AFTER `fs.lock()` is released.
     incremental_breadcrumb: Option<(String, Vec<u8>)>,
+    /// `DTFSC003` two-tier cold-metadata incremental checkpoint payload.
+    v3: Option<PreparedV3Checkpoint>,
+    /// Outcome slot for a published `DTFSC003` checkpoint; consumed on finish.
+    v3_outcome: Option<Arc<OnceLock<V3PublishOutcome>>>,
+}
+
+struct PreparedV3Checkpoint {
+    generation: u64,
+    next_ino: u64,
+    root: u64,
+    total_inodes: u64,
+    logical_file_bytes: u64,
+    dirty_pages: Vec<(u64, u64, Arc<BTreeMap<u64, Arc<Inode>>>)>,
+    deleted_pages: Vec<u64>,
+    affected_dir_existing: BTreeMap<u64, BTreeMap<u64, ColdPageRef>>,
+    affected_dir_pack_shards: BTreeMap<u64, BTreeMap<u64, String>>,
+    existing_dir_blocks: BTreeMap<u64, crate::checkpoint_segments::DirBlockRef>,
+    snapshots: BTreeMap<String, Snapshot>,
+    quotas: BTreeMap<u64, u64>,
+    list_limits: BTreeMap<u64, usize>,
+    metadata_store_bytes: u64,
+}
+
+#[derive(Clone)]
+struct V3PublishOutcome {
+    root_digest: String,
+    persisted_pages: Vec<(u64, u64, ColdPageRef)>,
+    deleted_pages: Vec<u64>,
+    pack_shards: BTreeMap<u64, Option<String>>,
+    dir_blocks: BTreeMap<u64, crate::checkpoint_segments::DirBlockRef>,
+    dirty_digests: BTreeSet<String>,
 }
 
 /// Encoded checkpoint bytes awaiting publication. The encode/upload phases
@@ -970,6 +1069,8 @@ pub struct PendingPublish {
     frames: Option<Arc<CheckpointFrames>>,
     /// D11-A: what this publication means for the range-reuse state.
     segments: Option<SegmentsOutcome>,
+    /// `DTFSC003` publish outcome forwarded to `finish_checkpoint`.
+    v3_outcome: Option<V3PublishOutcome>,
 }
 impl PendingPublish {
     /// Size of the root object this publication will PUT (status/bench aid).
@@ -1026,6 +1127,10 @@ pub struct CheckpointTimings {
     pub segments_reused: u64,
     /// Deferred live-set derivation (parallel; runs lock-free in persist).
     pub live: Duration,
+    /// `DTFSC003` cold-metadata incremental checkpoint metrics.
+    pub pages_put: u64,
+    pub pages_dedup: u64,
+    pub dir_blocks_put: u64,
 }
 
 /// Schema flags and chunk hashes of one inode; shared by the serial and
@@ -1552,11 +1657,501 @@ impl PreparedCheckpoint {
             pending.full_stored_bytes,
             pending.frames,
             pending.segments,
+            pending.v3_outcome,
             timings,
         )
     }
 
+    fn persist_v3_phases(
+        &mut self,
+        timings: &mut CheckpointTimings,
+    ) -> Result<Option<PendingPublish>> {
+        use crate::checkpoint_segments::{
+            segment_key, CheckpointManifestV3, DirBlockRef, L1DirBlock, SegmentRef,
+            SnapshotManifest, SnapshotSegments, TreeSegmentView, VERSION, VERSION_V3, WRITE_MINOR,
+            WRITE_MINOR_V3,
+        };
+        let Some(v3) = self.v3.as_ref() else {
+            return Err(Error::new(libc::EIO, "missing v3 checkpoint state"));
+        };
+
+        // 1. Persist any non-durable standalone data chunks referenced by dirty pages.
+        let mut dirty_digests = BTreeSet::new();
+        let mut missing_chunks = BTreeSet::new();
+        let mut schema = CHECKPOINT_SCHEMA_BASE;
+        for (_, _, inodes) in &v3.dirty_pages {
+            for inode in inodes.values() {
+                if inode.overlay_groups.range(PAGE_TAG..).next().is_some() {
+                    schema = CHECKPOINT_SCHEMA_PAGE_OVERLAYS;
+                } else if !inode.overlay_groups.is_empty() {
+                    schema = schema.max(CHECKPOINT_SCHEMA_GROUPED);
+                } else if !inode.overlays.is_empty() {
+                    schema = schema.max(CHECKPOINT_SCHEMA_PACKED);
+                }
+                for (chunk_idx, chunk_hash) in inode.chunks.iter() {
+                    dirty_digests.insert(chunk_hash.clone());
+                    if !inode.packed_chunks.contains_key(chunk_idx)
+                        && !self.durable.contains(chunk_hash)
+                        && !self.chunks.has_pack_location(chunk_hash)?
+                    {
+                        missing_chunks.insert(chunk_hash.clone());
+                    }
+                }
+                for ov in inode.overlays.values().chain(inode.overlay_groups.values()) {
+                    dirty_digests.insert(ov.clone());
+                    if !self.durable.contains(ov) && !self.chunks.has_pack_location(ov)? {
+                        missing_chunks.insert(ov.clone());
+                    }
+                }
+            }
+        }
+        if !missing_chunks.is_empty() {
+            time_checkpoint_phase(&mut timings.data, || {
+                let ids: Vec<&str> = missing_chunks.iter().map(String::as_str).collect();
+                self.persist_pending(
+                    ids.into_iter(),
+                    self.upload_lanes,
+                    CHECKPOINT_UPLOAD_STACK_BYTES,
+                    |id| self.chunks.persist(id),
+                )?;
+                self.chunks.backend().flush_data_barrier()
+            })?;
+        }
+        self.durable = DurableChunks::default();
+
+        // 2. Encode & upload ONLY dirty L0 pages (`metadata/pg/<sha256>`) in parallel.
+        let dirty_count = v3.dirty_pages.len();
+        let parallel = self.segment_parallel.clamp(1, 32).min(dirty_count.max(1));
+        let chunks = self.chunks.clone();
+        let backend = self.chunks.backend().clone();
+        let inflight = self.inflight_metadata.clone();
+        let pending_bytes = self.pending_bytes.clone();
+        let dirty_pages = &v3.dirty_pages;
+        let workers: Vec<(Vec<Result<(u64, u64, ColdPageRef, bool)>>, Duration, Duration)> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(parallel);
+                for worker in 0..parallel {
+                    let chunks = chunks.clone();
+                    let backend = backend.clone();
+                    let inflight = inflight.clone();
+                    let pending_bytes = pending_bytes.clone();
+                    handles.push(scope.spawn(move || {
+                        let mut out = Vec::new();
+                        let mut encode_time = Duration::ZERO;
+                        let mut put_time = Duration::ZERO;
+                        for idx in (worker..dirty_pages.len()).step_by(parallel) {
+                            let (page_id, page_gen, ref inodes) = dirty_pages[idx];
+                            let enc_started = Instant::now();
+                            let encoded = page_codec::encode_page_zstd(page_id, inodes);
+                            encode_time += enc_started.elapsed();
+                            let put_started = Instant::now();
+                            let res = encoded.and_then(|(bytes, cold_ref)| {
+                                let bytes_len = bytes.len() as u64;
+                                pending_bytes.fetch_add(bytes_len, Ordering::Relaxed);
+                                chunks.stage_metadata_blob(&cold_ref.digest, &bytes);
+                                let key = page_codec::page_object_key(&cold_ref.digest);
+                                if let Some(handle) = &inflight {
+                                    if let Ok(mut set) = handle.lock() {
+                                        set.insert(key.clone());
+                                    }
+                                }
+                                let existed = backend.exists(&key).map_err(|error| {
+                                    Error::new(
+                                        error.code,
+                                        format!("cold page dedup probe: {}", error.message),
+                                    )
+                                })?;
+                                if !existed {
+                                    backend.put_owned(&key, bytes)?;
+                                    chunks.record_metadata_put(bytes_len);
+                                }
+                                Ok((page_id, page_gen, cold_ref, existed))
+                            });
+                            put_time += put_started.elapsed();
+                            out.push(res);
+                        }
+                        (out, encode_time, put_time)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            (
+                                vec![Err(Error::new(libc::EIO, "v3 page worker panicked"))],
+                                Duration::ZERO,
+                                Duration::ZERO,
+                            )
+                        })
+                    })
+                    .collect()
+            });
+
+        let mut persisted_pages: Vec<(u64, u64, ColdPageRef)> = Vec::with_capacity(dirty_count);
+        let mut pages_by_dir: BTreeMap<u64, Vec<(u64, ColdPageRef)>> = BTreeMap::new();
+        let mut dirty_pack_updates: BTreeMap<u64, BTreeMap<u64, Vec<String>>> = BTreeMap::new();
+        let mut uploaded_page_bytes: u64 = 0;
+        for (results, encode_time, put_time) in workers {
+            timings.segment_encode += encode_time;
+            timings.segment_put += put_time;
+            for res in results {
+                let (page_id, page_gen, mut cold_ref, existed) = res?;
+                timings.pages_put += 1;
+                timings.segments_put += 1;
+                if existed {
+                    timings.pages_dedup += 1;
+                    timings.segments_dedup += 1;
+                } else {
+                    uploaded_page_bytes =
+                        uploaded_page_bytes.saturating_add(u64::from(cold_ref.compressed_len));
+                }
+                let page_packs = std::mem::take(&mut cold_ref.pack_digests);
+                let shard_id = page_codec::pack_shard_id_for_page(page_id);
+                dirty_pack_updates
+                    .entry(shard_id)
+                    .or_default()
+                    .insert(page_id, page_packs);
+                let dir_id = ColdPageDirectory::dir_id_for_page(page_id);
+                pages_by_dir
+                    .entry(dir_id)
+                    .or_default()
+                    .push((page_id, cold_ref.clone()));
+                persisted_pages.push((page_id, page_gen, cold_ref));
+            }
+        }
+        for &pid in &v3.deleted_pages {
+            let shard_id = page_codec::pack_shard_id_for_page(pid);
+            dirty_pack_updates
+                .entry(shard_id)
+                .or_default()
+                .insert(pid, Vec::new());
+        }
+
+        // 2b. Update & upload ONLY dirty sharded `DTFSPR01` pack summaries (`metadata/pr/<sha256>`).
+        let dirty_shards: Vec<(u64, BTreeMap<u64, Vec<String>>)> =
+            dirty_pack_updates.into_iter().collect();
+        let shard_parallel = self
+            .segment_parallel
+            .clamp(1, 32)
+            .min(dirty_shards.len().max(1));
+        let shard_workers: Vec<(Vec<Result<(u64, Option<String>, u64)>>, Duration, Duration)> =
+            if dirty_shards.is_empty() {
+                Vec::new()
+            } else if shard_parallel == 1 {
+                let mut out = Vec::with_capacity(dirty_shards.len());
+                let mut enc_time = Duration::ZERO;
+                let mut put_time = Duration::ZERO;
+                for (shard_id, page_updates) in &dirty_shards {
+                    let res = persist_one_pack_shard(
+                        &self.chunks,
+                        &self.inflight_metadata,
+                        &self.pending_bytes,
+                        v3,
+                        *shard_id,
+                        page_updates,
+                        &mut enc_time,
+                        &mut put_time,
+                    );
+                    out.push(res);
+                }
+                vec![(out, enc_time, put_time)]
+            } else {
+                let chunks = self.chunks.clone();
+                let inflight = self.inflight_metadata.clone();
+                let pending_bytes = self.pending_bytes.clone();
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(shard_parallel);
+                    for worker in 0..shard_parallel {
+                        let chunks = chunks.clone();
+                        let inflight = inflight.clone();
+                        let pending_bytes = pending_bytes.clone();
+                        let dirty_shards = &dirty_shards;
+                        handles.push(scope.spawn(move || {
+                            let mut out = Vec::new();
+                            let mut enc_time = Duration::ZERO;
+                            let mut put_time = Duration::ZERO;
+                            for idx in (worker..dirty_shards.len()).step_by(shard_parallel) {
+                                let (shard_id, ref page_updates) = dirty_shards[idx];
+                                let res = persist_one_pack_shard(
+                                    &chunks,
+                                    &inflight,
+                                    &pending_bytes,
+                                    v3,
+                                    shard_id,
+                                    page_updates,
+                                    &mut enc_time,
+                                    &mut put_time,
+                                );
+                                out.push(res);
+                            }
+                            (out, enc_time, put_time)
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().unwrap_or_else(|_| {
+                                (
+                                    vec![Err(Error::new(
+                                        libc::EIO,
+                                        "v3 pack shard worker panicked",
+                                    ))],
+                                    Duration::ZERO,
+                                    Duration::ZERO,
+                                )
+                            })
+                        })
+                        .collect()
+                })
+            };
+
+        let mut shard_updates: BTreeMap<u64, Option<String>> = BTreeMap::new();
+        let mut shard_updates_by_dir: BTreeMap<u64, Vec<(u64, Option<String>)>> = BTreeMap::new();
+        let mut uploaded_shard_bytes: u64 = 0;
+        for (results, enc_time, put_time) in shard_workers {
+            timings.segment_encode += enc_time;
+            timings.segment_put += put_time;
+            for res in results {
+                let (shard_id, new_digest, uploaded) = res?;
+                uploaded_shard_bytes = uploaded_shard_bytes.saturating_add(uploaded);
+                let dir_id = ColdPageDirectory::dir_id_for_shard(shard_id);
+                shard_updates_by_dir
+                    .entry(dir_id)
+                    .or_default()
+                    .push((shard_id, new_digest.clone()));
+                shard_updates.insert(shard_id, new_digest);
+            }
+        }
+
+        // 3. Rebuild & upload ONLY affected L1 directory blocks (`metadata/pd/<sha256>`).
+        const V3_BLOCK_ENCODE_LIMIT: usize = 64 << 20;
+        let mut deleted_by_dir: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for &pid in &v3.deleted_pages {
+            deleted_by_dir
+                .entry(ColdPageDirectory::dir_id_for_page(pid))
+                .or_default()
+                .push(pid);
+        }
+        let mut new_dir_blocks = v3.existing_dir_blocks.clone();
+        for (&dir_id, existing_pages) in &v3.affected_dir_existing {
+            let mut merged = existing_pages.clone();
+            let mut block_pack_shards = v3
+                .affected_dir_pack_shards
+                .get(&dir_id)
+                .cloned()
+                .unwrap_or_default();
+            let mut updated_shards_in_dir = BTreeSet::new();
+            if let Some(updates) = shard_updates_by_dir.get(&dir_id) {
+                for (shard_id, new_digest) in updates {
+                    updated_shards_in_dir.insert(*shard_id);
+                    match new_digest {
+                        Some(d) => {
+                            block_pack_shards.insert(*shard_id, d.clone());
+                        }
+                        None => {
+                            block_pack_shards.remove(shard_id);
+                        }
+                    }
+                }
+            }
+            if let Some(dels) = deleted_by_dir.get(&dir_id) {
+                for pid in dels {
+                    merged.remove(pid);
+                }
+            }
+            if let Some(updates) = pages_by_dir.get(&dir_id) {
+                for (pid, cold_ref) in updates {
+                    merged.insert(*pid, cold_ref.clone());
+                }
+            }
+            // Strip inline `pack_digests` for any page whose shard is now backed by
+            // `DTFSPR01` (or was just migrated/emptied), while keeping untouched
+            // legacy shards' inline `pack_digests` intact for backward compatibility.
+            for (&pid, cold_ref) in merged.iter_mut() {
+                if !cold_ref.pack_digests.is_empty() {
+                    let sid = page_codec::pack_shard_id_for_page(pid);
+                    if block_pack_shards.contains_key(&sid)
+                        || updated_shards_in_dir.contains(&sid)
+                    {
+                        cold_ref.pack_digests.clear();
+                    }
+                }
+            }
+            if merged.is_empty() {
+                new_dir_blocks.remove(&dir_id);
+                continue;
+            }
+            let page_count = merged.len() as u32;
+            let inode_count: u64 = merged.values().map(|r| u64::from(r.inode_count)).sum();
+            let logical_bytes: u64 = merged.values().map(|r| r.logical_bytes).sum();
+            let block = L1DirBlock {
+                v: VERSION_V3,
+                dir_id,
+                pages: merged,
+                pack_shards: block_pack_shards,
+            };
+            let encoded = time_checkpoint_phase(&mut timings.encode, || {
+                checkpoint_codec::encode_v3(&block, V3_BLOCK_ENCODE_LIMIT)
+            })?;
+            let encoded_len = encoded.len() as u64;
+            let dir_digest = crate::storage::digest(&encoded);
+            self.chunks.stage_metadata_blob(&dir_digest, &encoded);
+            let dir_key = page_codec::dir_block_object_key(&dir_digest);
+            if let Some(handle) = &self.inflight_metadata {
+                if let Ok(mut set) = handle.lock() {
+                    set.insert(dir_key.clone());
+                }
+            }
+            let existed = self.chunks.backend().exists(&dir_key).map_err(|error| {
+                Error::new(
+                    error.code,
+                    format!("L1 dir block dedup probe: {}", error.message),
+                )
+            })?;
+            if !existed {
+                self.chunks.backend().put_owned(&dir_key, encoded)?;
+                self.chunks.record_metadata_put(encoded_len);
+            }
+            timings.dir_blocks_put += 1;
+            new_dir_blocks.insert(
+                dir_id,
+                DirBlockRef {
+                    dir_id,
+                    digest: dir_digest,
+                    page_count,
+                    inode_count,
+                    logical_bytes,
+                    bytes: encoded_len,
+                },
+            );
+        }
+
+        // 4. Snapshots (hot snapshots reuse v2 segments; snapshots with cold pages fail closed).
+        let mut manifest_snapshots = BTreeMap::new();
+        for (name, snap) in &v3.snapshots {
+            if snap.tree.inodes.has_cold_pages() {
+                return Err(Error::new(
+                    libc::EOPNOTSUPP,
+                    "persisting snapshots containing cold inode pages is not yet supported in v3",
+                ));
+            }
+            let width = self.segment_inodes.max(1) as u64;
+            let mut seg_refs = Vec::new();
+            let mut next = snap.tree.inodes.keys().next().copied();
+            while let Some(ino) = next {
+                let start = (ino / width) * width;
+                let end = start.saturating_add(width);
+                let count = snap.tree.inodes.range(start..end).count() as u64;
+                if count > 0 {
+                    let encoded = checkpoint_codec::encode_v2(
+                        &TreeSegmentView {
+                            v: VERSION,
+                            minor: WRITE_MINOR,
+                            first_ino: start,
+                            inodes: &snap.tree.inodes,
+                            end_ino: end,
+                        },
+                        V3_BLOCK_ENCODE_LIMIT,
+                    )?;
+                    let seg_digest = crate::storage::digest(&encoded);
+                    let seg_len = encoded.len() as u64;
+                    let key = segment_key(&seg_digest);
+                    if let Some(handle) = &self.inflight_metadata {
+                        if let Ok(mut set) = handle.lock() {
+                            set.insert(key.clone());
+                        }
+                    }
+                    if !self.chunks.backend().exists(&key)? {
+                        self.chunks.backend().put_owned(&key, encoded)?;
+                        self.chunks.record_metadata_put(seg_len);
+                    }
+                    seg_refs.push(SegmentRef {
+                        first_ino: start,
+                        count,
+                        digest: seg_digest,
+                        bytes: seg_len,
+                    });
+                }
+                next = snap
+                    .tree
+                    .inodes
+                    .range(end..)
+                    .next()
+                    .map(|(&next_ino, _)| next_ino);
+            }
+            manifest_snapshots.insert(
+                name.clone(),
+                SnapshotManifest::Segmented(SnapshotSegments {
+                    name: snap.name.clone(),
+                    path: snap.path.clone(),
+                    created_ns: snap.created_ns,
+                    root: snap.root,
+                    generation: snap.tree.generation,
+                    inodes: seg_refs,
+                }),
+            );
+        }
+
+        // 5. Build & encode tiny CheckpointManifestV3.
+        let manifest = CheckpointManifestV3 {
+            v: VERSION_V3,
+            minor: WRITE_MINOR_V3,
+            schema,
+            generation: v3.generation,
+            next_ino: v3.next_ino,
+            root: v3.root,
+            total_inodes: v3.total_inodes,
+            logical_file_bytes: v3.logical_file_bytes,
+            dir_blocks: new_dir_blocks.values().cloned().collect(),
+            snapshots: manifest_snapshots,
+            quotas: v3.quotas.clone(),
+            list_limits: v3.list_limits.clone(),
+            dialect: None,
+        };
+        let bytes = time_checkpoint_phase(&mut timings.encode, || {
+            checkpoint_codec::encode_v3(&manifest, V3_BLOCK_ENCODE_LIMIT)
+        })?;
+        self.chunks
+            .stage_metadata_blob(&crate::storage::digest(&bytes), &bytes);
+        self.pending_bytes
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+
+        let dir_blocks_bytes: u64 = new_dir_blocks.values().map(|d| d.bytes).sum();
+        let total_stored_bytes = (bytes.len() as u64)
+            .saturating_add(dir_blocks_bytes)
+            .saturating_add(uploaded_page_bytes)
+            .saturating_add(uploaded_shard_bytes);
+        if v3.metadata_store_bytes > 0 && total_stored_bytes > v3.metadata_store_bytes {
+            return Err(Error::new(
+                libc::EFBIG,
+                "v3 cold metadata checkpoint exceeds metadata_store_bytes budget",
+            ));
+        }
+
+        let full_stored_bytes = total_stored_bytes.min(usize::MAX as u64) as usize;
+        Ok(Some(PendingPublish {
+            bytes,
+            depth: 0,
+            delta_bytes: 0,
+            logical_bound: full_stored_bytes,
+            full_stored_bytes,
+            frames: None,
+            segments: Some(SegmentsOutcome::Reset),
+            v3_outcome: Some(V3PublishOutcome {
+                root_digest: String::new(),
+                persisted_pages,
+                deleted_pages: v3.deleted_pages.clone(),
+                pack_shards: shard_updates,
+                dir_blocks: new_dir_blocks,
+                dirty_digests,
+            }),
+        }))
+    }
+
     fn persist_phases(&mut self, timings: &mut CheckpointTimings) -> Result<Option<PendingPublish>> {
+        if self.v3.is_some() {
+            return self.persist_v3_phases(timings);
+        }
         if self.full.as_ref().is_some_and(|full| full.live.is_none()) {
             // Deferred capture: the frozen clone below is the same inode set
             // the eager path would have visited under the fs write lock, so
@@ -1572,7 +2167,7 @@ impl PreparedCheckpoint {
                 &full.metadata.snapshots,
                 segment_inodes,
                 parallel,
-            );
+            )?;
             timings.live += started.elapsed();
             full.schema = full.schema.max(schema);
             let live = Arc::new(live);
@@ -1692,6 +2287,7 @@ impl PreparedCheckpoint {
                 full_stored_bytes,
                 frames: self.published_head.as_ref().map(|_| Arc::default()),
                 segments: Some(SegmentsOutcome::Publish(Arc::new(published_segments))),
+                v3_outcome: None,
             }));
         } else {
             let bytes = time_checkpoint_phase(&mut timings.encode, || {
@@ -1723,6 +2319,7 @@ impl PreparedCheckpoint {
             full_stored_bytes,
             frames: self.published_head.as_ref().map(|_| Arc::default()),
             segments: Some(SegmentsOutcome::Reset),
+            v3_outcome: None,
         }))
     }
 
@@ -2167,9 +2764,11 @@ impl PreparedCheckpoint {
             full_stored_bytes: draft.full_stored_bytes,
             frames,
             segments: Some(SegmentsOutcome::Keep),
+            v3_outcome: None,
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish_metadata(
         &self,
         bytes: Vec<u8>,
@@ -2179,6 +2778,7 @@ impl PreparedCheckpoint {
         full_stored_bytes: usize,
         frames: Option<Arc<CheckpointFrames>>,
         segments: Option<SegmentsOutcome>,
+        v3_outcome: Option<V3PublishOutcome>,
         timings: &mut CheckpointTimings,
     ) -> Result<()> {
         let hash = time_checkpoint_phase(&mut timings.root_put, || {
@@ -2201,6 +2801,10 @@ impl PreparedCheckpoint {
             }
             result
         })?;
+        if let (Some(mut outcome), Some(slot)) = (v3_outcome, &self.v3_outcome) {
+            outcome.root_digest = hash.clone();
+            let _ = slot.set(outcome);
+        }
         if let Some(head) = &self.published_head {
             let _ = head.set(CheckpointHead {
                 digest: hash,
@@ -2282,7 +2886,212 @@ impl LiveDataSnapshot {
     }
 }
 
-fn derive_live_digests_off_lock(snap: &LiveDataSnapshot, include_durable: bool) -> BTreeSet<String> {
+fn decode_pack_shard_cached(
+    chunks: &Chunks,
+    expected_shard_id: u64,
+    pr_digest: &str,
+) -> Result<BTreeMap<u64, Vec<String>>> {
+    if let Some(staged) = chunks.read_staged_metadata(pr_digest) {
+        if staged.len() >= 16
+            && u64::from_le_bytes(staged[8..16].try_into().expect("fixed slice"))
+                == expected_shard_id
+        {
+            if let Ok((sid, map)) = page_codec::decode_pack_shard(&staged, Some(pr_digest)) {
+                if sid == expected_shard_id {
+                    return Ok(map);
+                }
+            }
+        }
+        chunks.remove_staged_metadata(pr_digest);
+    }
+    let key = page_codec::pack_shard_object_key(pr_digest);
+    let raw = chunks
+        .backend()
+        .get(&key, page_codec::PAGE_DECODE_MAX_BYTES)?;
+    let (sid, map) = page_codec::decode_pack_shard(&raw, Some(pr_digest))?;
+    if sid != expected_shard_id {
+        return Err(Error::new(
+            libc::EIO,
+            format!("DTFSPR01 pack shard id mismatch: expected {expected_shard_id}, got {sid}"),
+        ));
+    }
+    chunks.stage_metadata_blob(pr_digest, &raw);
+    Ok(map)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_one_pack_shard(
+    chunks: &Arc<Chunks>,
+    inflight: &Option<Arc<std::sync::Mutex<BTreeSet<String>>>>,
+    pending_bytes: &Arc<AtomicU64>,
+    v3: &PreparedV3Checkpoint,
+    shard_id: u64,
+    page_updates: &BTreeMap<u64, Vec<String>>,
+    enc_time: &mut Duration,
+    put_time: &mut Duration,
+) -> Result<(u64, Option<String>, u64)> {
+    let dir_id = ColdPageDirectory::dir_id_for_shard(shard_id);
+    let old_pr_digest = v3
+        .affected_dir_pack_shards
+        .get(&dir_id)
+        .and_then(|m| m.get(&shard_id));
+    let mut shard_map = if let Some(old_digest) = old_pr_digest {
+        let load_started = Instant::now();
+        let map = decode_pack_shard_cached(chunks, shard_id, old_digest)?;
+        *enc_time += load_started.elapsed();
+        map
+    } else {
+        let mut map = BTreeMap::new();
+        if let Some(existing) = v3.affected_dir_existing.get(&dir_id) {
+            let start_pid = shard_id << page_codec::PACK_SHARD_SHIFT;
+            let end_pid = start_pid.saturating_add(page_codec::PACK_SHARD_PAGES);
+            for (&pid, cold_ref) in existing.range(start_pid..end_pid) {
+                if !cold_ref.pack_digests.is_empty() {
+                    map.insert(pid, cold_ref.pack_digests.clone());
+                }
+            }
+        }
+        map
+    };
+
+    for (&pid, digests) in page_updates {
+        if digests.is_empty() {
+            shard_map.remove(&pid);
+        } else {
+            shard_map.insert(pid, digests.clone());
+        }
+    }
+
+    if shard_map.is_empty() {
+        return Ok((shard_id, None, 0));
+    }
+
+    let enc_started = Instant::now();
+    let (pr_bytes, pr_digest) = page_codec::encode_pack_shard(shard_id, &shard_map)?;
+    *enc_time += enc_started.elapsed();
+
+    let put_started = Instant::now();
+    let pr_len = pr_bytes.len() as u64;
+    pending_bytes.fetch_add(pr_len, Ordering::Relaxed);
+    chunks.stage_metadata_blob(&pr_digest, &pr_bytes);
+    let pr_key = page_codec::pack_shard_object_key(&pr_digest);
+    if let Some(handle) = inflight {
+        if let Ok(mut set) = handle.lock() {
+            set.insert(pr_key.clone());
+        }
+    }
+    let backend = chunks.backend();
+    let existed = backend.exists(&pr_key).map_err(|error| {
+        Error::new(
+            error.code,
+            format!("pack shard dedup probe: {}", error.message),
+        )
+    })?;
+    let uploaded = if !existed {
+        backend.put_owned(&pr_key, pr_bytes)?;
+        chunks.record_metadata_put(pr_len);
+        pr_len
+    } else {
+        0
+    };
+    *put_time += put_started.elapsed();
+    Ok((shard_id, Some(pr_digest), uploaded))
+}
+
+fn load_one_pack_shard_digests_into(
+    chunks: &Chunks,
+    expected_shard_id: u64,
+    pr_digest: &str,
+    out: &mut HashSet<String>,
+) -> Result<()> {
+    if let Some(staged) = chunks.read_staged_metadata(pr_digest) {
+        if staged.len() >= 16
+            && u64::from_le_bytes(staged[8..16].try_into().expect("fixed slice"))
+                == expected_shard_id
+        {
+            if let Ok(sid) =
+                page_codec::decode_pack_shard_digests_into(&staged, Some(pr_digest), out)
+            {
+                if sid == expected_shard_id {
+                    return Ok(());
+                }
+            }
+        }
+        chunks.remove_staged_metadata(pr_digest);
+    }
+    let key = page_codec::pack_shard_object_key(pr_digest);
+    let raw = chunks
+        .backend()
+        .get(&key, page_codec::PAGE_DECODE_MAX_BYTES)?;
+    let sid = page_codec::decode_pack_shard_digests_into(&raw, Some(pr_digest), out)?;
+    if sid != expected_shard_id {
+        return Err(Error::new(
+            libc::EIO,
+            format!("DTFSPR01 pack shard id mismatch: expected {expected_shard_id}, got {sid}"),
+        ));
+    }
+    chunks.stage_metadata_blob(pr_digest, &raw);
+    Ok(())
+}
+
+/// Fail-closed off-lock loader for `DTFSPR01` pack-summary shards (`metadata/pr/<digest>`).
+///
+/// Reads from local NVMe staged metadata first (zero BOS GETs when warm), falling back to
+/// BOS `backend.get` (and staging locally on miss). Returns `Err` immediately if ANY shard
+/// is missing, corrupted, fails SHA-256 verification, or mismatches its `shard_id`.
+pub fn collect_pack_shard_digests_off_lock(
+    chunks: &Chunks,
+    shards: &BTreeSet<(u64, String)>,
+    parallel: usize,
+    out: &mut HashSet<String>,
+) -> Result<()> {
+    if shards.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<&(u64, String)> = shards.iter().collect();
+    let workers = if list.len() < 4 || parallel <= 1 {
+        1
+    } else {
+        parallel.clamp(1, 16).min(list.len())
+    };
+    if workers == 1 {
+        for &(shard_id, ref pr_digest) in &list {
+            load_one_pack_shard_digests_into(chunks, *shard_id, pr_digest, out)?;
+        }
+        return Ok(());
+    }
+    let results: Vec<Result<HashSet<String>>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for worker in 0..workers {
+            let list = &list;
+            handles.push(scope.spawn(move || {
+                let mut local = HashSet::new();
+                for idx in (worker..list.len()).step_by(workers) {
+                    let (shard_id, ref pr_digest) = list[idx];
+                    load_one_pack_shard_digests_into(chunks, *shard_id, pr_digest, &mut local)?;
+                }
+                Ok(local)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(Error::new(libc::EIO, "pack shard GC worker panicked")))
+            })
+            .collect()
+    });
+    for res in results {
+        let local = res?;
+        out.extend(local);
+    }
+    Ok(())
+}
+
+fn derive_live_digests_and_packs_off_lock(
+    snap: &LiveDataSnapshot,
+    include_durable: bool,
+) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
     let pending_live_ready = snap.pending_live.as_ref().and_then(|slot| slot.get());
     let mut trees = Vec::with_capacity(
         1 + snap.snapshots.len()
@@ -2308,7 +3117,71 @@ fn derive_live_digests_off_lock(snap: &LiveDataSnapshot, include_durable: bool) 
             }
         }
     }
-    let (mut digests, _schema) = Fs::live_chunk_set_for_trees_parallel(&trees, snap.parallel);
+    let has_cold = trees.iter().any(|t| t.inodes.has_cold_pages());
+    let mut digests = BTreeSet::new();
+    let mut pack_keys = BTreeSet::new();
+    if has_cold {
+        // Cold-safe collection: never load cold pages (`metadata/pg/*`) from BOS/NVMe;
+        // combine hot pages' chunks/inline packs with sharded `DTFSPR01` pack summaries
+        // (`metadata/pr/*`, local NVMe first) and any legacy inline `ColdPageRef.pack_digests`.
+        let mut pr_shards: BTreeSet<(u64, String)> = BTreeSet::new();
+        for tree in &trees {
+            for page in tree.inodes.pages() {
+                for inode in page.values() {
+                    digests.extend(inode.chunk_hashes().cloned());
+                    for loc in inode.packed_chunks.values() {
+                        pack_keys.insert(format!("group-packs/{}", loc.pack));
+                    }
+                }
+            }
+            let cold_dir = tree.inodes.cold_directory();
+            cold_dir.for_each_pack_digest(|d| {
+                if d.starts_with("group-packs/") || d.starts_with("chunks/") {
+                    pack_keys.insert(d.to_owned());
+                } else {
+                    digests.insert(d.to_owned());
+                    pack_keys.insert(format!("group-packs/{d}"));
+                }
+            });
+            for pair in cold_dir.all_pack_shard_digests() {
+                pr_shards.insert(pair);
+            }
+        }
+        if !pr_shards.is_empty() {
+            let mut shard_digests = HashSet::new();
+            collect_pack_shard_digests_off_lock(
+                &snap.chunks,
+                &pr_shards,
+                snap.parallel,
+                &mut shard_digests,
+            )?;
+            for d in shard_digests {
+                if d.starts_with("group-packs/") || d.starts_with("chunks/") {
+                    pack_keys.insert(d);
+                } else {
+                    pack_keys.insert(format!("group-packs/{d}"));
+                    digests.insert(d);
+                }
+            }
+        }
+    } else {
+        if let Ok((hot_digests, _schema)) =
+            Fs::live_chunk_set_for_trees_parallel(&trees, snap.parallel)
+        {
+            digests = hot_digests;
+        }
+        // Also collect inline `Inode::packed_chunks` so pack objects remain
+        // protected even if `pack_index` evicted a digest in bounded LRU mode.
+        for tree in &trees {
+            for page in tree.inodes.pages() {
+                for inode in page.values() {
+                    for loc in inode.packed_chunks.values() {
+                        pack_keys.insert(format!("group-packs/{}", loc.pack));
+                    }
+                }
+            }
+        }
+    }
     digests.extend(snap.pending_checkpoint.iter().cloned());
     for pins in &snap.pending_capture_pins {
         digests.extend(pins.iter().cloned());
@@ -2319,6 +3192,9 @@ fn derive_live_digests_off_lock(snap: &LiveDataSnapshot, include_durable: bool) 
     digests.extend(snap.group_write_pins.iter().cloned());
     for inode in &snap.pinned_handle_inodes {
         digests.extend(inode.chunk_hashes().cloned());
+        for loc in inode.packed_chunks.values() {
+            pack_keys.insert(format!("group-packs/{}", loc.pack));
+        }
     }
     for lease in &snap.read_leases {
         let layout = &lease.layout;
@@ -2330,20 +3206,28 @@ fn derive_live_digests_off_lock(snap: &LiveDataSnapshot, include_durable: bool) 
                 .chain(layout.groups.values())
                 .cloned(),
         );
+        for loc in layout.packed.values() {
+            pack_keys.insert(format!("group-packs/{}", loc.pack));
+        }
     }
     digests.extend(snap.staged_chunks.iter().cloned());
     if include_durable {
         snap.durable_chunks.extend_into(&mut digests);
     }
-    digests
+    Ok((digests, pack_keys))
 }
 
 /// Derive all live backend data object keys (`chunks/<id>` and `group-packs/<pack>`)
 /// from a [`LiveDataSnapshot`] completely outside `Fs` locks, parallelized across
-/// COW 4096-inode pages.
-pub fn derive_live_backend_data_keys_off_lock(snap: &LiveDataSnapshot) -> BTreeSet<String> {
-    let digests = derive_live_digests_off_lock(snap, true);
-    backend_data_keys_for_digests_off_lock(&snap.chunks, &digests)
+/// COW 4096-inode pages. Fail-closed if any referenced `DTFSPR01` pack shard cannot
+/// be loaded or verified.
+pub fn derive_live_backend_data_keys_off_lock(
+    snap: &LiveDataSnapshot,
+) -> Result<BTreeSet<String>> {
+    let (digests, pack_keys) = derive_live_digests_and_packs_off_lock(snap, true)?;
+    let mut keys = backend_data_keys_for_digests_off_lock(&snap.chunks, &digests);
+    keys.extend(pack_keys);
+    Ok(keys)
 }
 
 /// Resolve an explicit set of chunk digests into backend object keys
@@ -2380,7 +3264,7 @@ pub fn gc_local_from_snapshot(chunks: &Chunks, snap: &LiveDataSnapshot) -> Resul
     if !chunks.has_local_or_volatile_data() {
         return Ok(0);
     }
-    let live = derive_live_digests_off_lock(snap, false);
+    let (live, _) = derive_live_digests_and_packs_off_lock(snap, false)?;
     chunks.prune_volatile(|id| live.contains(id))?;
     chunks.gc_local(&live)
 }
@@ -2472,6 +3356,11 @@ pub struct Fs {
     /// Outcome slot for the in-flight publication; consumed by
     /// `finish_checkpoint`.
     pending_segments: Option<Arc<OnceLock<SegmentsOutcome>>>,
+    /// Published L1 directory block refs from the last `DTFSC003` publish/recovery
+    /// (`dir_id -> DirBlockRef`; <= 597 entries even at 10B inodes).
+    published_v3_dirs: BTreeMap<u64, crate::checkpoint_segments::DirBlockRef>,
+    /// Outcome slot for an in-flight `DTFSC003` publication.
+    pending_v3_outcome: Option<Arc<OnceLock<V3PublishOutcome>>>,
     pending_checkpoint: Arc<BTreeSet<String>>,
     /// Format of the last decoded checkpoint root: 0 unknown, 1 v1, 2 v2.
     checkpoint_read_format: AtomicU64,
@@ -2535,6 +3424,165 @@ pub struct Fs {
     retain_roots_cap: usize,
     last_clone_at: Option<Instant>,
 }
+/// Lock-free snapshot of `Fs` handles needed to build `DirectReadPlan`s off-lock
+/// from cold-decoded inodes with identical permission, extent, and pack semantics.
+#[derive(Clone)]
+pub struct DirectReadPlanContext {
+    chunks: Arc<Chunks>,
+    hot: Option<Arc<HotCounts>>,
+    max_plan_bytes: usize,
+}
+
+impl DirectReadPlanContext {
+    #[inline]
+    pub fn max_plan_bytes(&self) -> usize {
+        self.max_plan_bytes
+    }
+
+    #[inline]
+    pub fn error_plan(ino: u64, errno: i32) -> DirectReadPlan {
+        DirectReadPlan {
+            ino,
+            errno,
+            file_size: 0,
+            generation: 0,
+            read_size: 0,
+            extents: Vec::new(),
+        }
+    }
+
+    fn resolve_direct_object_loc(&self, digest: &str) -> Result<DirectObjectLoc> {
+        if let Some(loc) = self.chunks.pack_location(digest)? {
+            Ok(DirectObjectLoc::Packed {
+                digest: digest.to_owned(),
+                pack: loc.pack,
+                pack_offset: loc.offset,
+                pack_len: loc.len,
+            })
+        } else {
+            Ok(DirectObjectLoc::Chunk {
+                digest: digest.to_owned(),
+            })
+        }
+    }
+
+    fn resolve_inode_chunk_loc(
+        &self,
+        inode: &Inode,
+        chunk_index: u64,
+        digest: &str,
+    ) -> Result<DirectObjectLoc> {
+        if let Some(loc) = inode.packed_chunks.get(&chunk_index) {
+            return Ok(DirectObjectLoc::Packed {
+                digest: digest.to_owned(),
+                pack: loc.pack.clone(),
+                pack_offset: loc.offset,
+                pack_len: loc.len,
+            });
+        }
+        self.resolve_direct_object_loc(digest)
+    }
+
+    /// Build a [`DirectReadPlan`] for a single already-resolved `Inode`
+    /// (either hot in RAM or point-read off-lock from a cold page).
+    pub fn build_plan_for_inode(
+        &self,
+        inode: &Inode,
+        item: &DirectReadPlanItem,
+        id: &Identity,
+    ) -> DirectReadPlan {
+        match self.try_build_plan_for_inode(inode, item, id) {
+            Ok(plan) => plan,
+            Err(err) => Self::error_plan(item.ino, err.code),
+        }
+    }
+
+    fn try_build_plan_for_inode(
+        &self,
+        inode: &Inode,
+        item: &DirectReadPlanItem,
+        id: &Identity,
+    ) -> Result<DirectReadPlan> {
+        if item.size > self.max_plan_bytes {
+            return Err(Error::new(libc::EFBIG, "read plan exceeds request bound"));
+        }
+        inode.acl.check(id, 4)?;
+        let read_size = Fs::read_size(inode, item.offset, item.size)?;
+        let mut extents = Vec::new();
+        if read_size != 0 {
+            let extent_count =
+                ((item.offset % CHUNK as u64) as usize + read_size).div_ceil(CHUNK);
+            extents
+                .try_reserve_exact(extent_count)
+                .map_err(|_| Error::new(libc::ENOMEM, "direct read plan allocation"))?;
+        }
+        let has_groups = !inode.overlay_groups.is_empty();
+        let mut pos = 0usize;
+        while pos < read_size {
+            let absolute = item.offset + pos as u64;
+            let index = absolute / CHUNK as u64;
+            let inside = (absolute % CHUNK as u64) as usize;
+            let take = (CHUNK - inside).min(read_size - pos);
+            if has_groups
+                && inode
+                    .overlay_groups
+                    .range(group_range(index, inside, take))
+                    .next()
+                    .is_some()
+            {
+                return Err(Error::new(
+                    libc::EOPNOTSUPP,
+                    "legacy 16 KiB group overlay unsupported in direct read plan",
+                ));
+            }
+            let base = match inode.chunks.get(&index) {
+                Some(hash) => Some(self.resolve_inode_chunk_loc(inode, index, hash)?),
+                None => None,
+            };
+            let overlay = match inode.overlays.get(&index) {
+                Some(hash) => Some(self.resolve_direct_object_loc(hash)?),
+                None => None,
+            };
+            let mut overlay_pages = Vec::new();
+            if has_groups {
+                for (&key, hash) in inode.overlay_groups.range(page_range(index, inside, take)) {
+                    let page_in_chunk = ((key & !PAGE_TAG) % PAGES_PER_EXTENT) as u16;
+                    overlay_pages.push(DirectPageOverlay {
+                        page_in_chunk,
+                        loc: self.resolve_direct_object_loc(hash)?,
+                    });
+                }
+            }
+            let valid_len = inode
+                .chunk_valid_lens
+                .get(&index)
+                .map(|&v| v as usize)
+                .unwrap_or(CHUNK);
+            extents.push(DirectReadExtent {
+                chunk_index: index,
+                inside_offset: inside,
+                len: take,
+                extent_size: Fs::extent_size(inode.stat.size, index).min(valid_len),
+                base,
+                overlay,
+                overlay_pages,
+            });
+            pos += take;
+        }
+        if let Some(hot) = &self.hot {
+            hot.note_read(item.ino);
+        }
+        Ok(DirectReadPlan {
+            ino: item.ino,
+            errno: 0,
+            file_size: inode.stat.size,
+            generation: inode.generation,
+            read_size,
+            extents,
+        })
+    }
+}
+
 impl Fs {
     pub fn new(chunks: Arc<Chunks>, limits: Limits) -> Result<Self> {
         limits.validate()?;
@@ -2574,6 +3622,10 @@ impl Fs {
             chunks.backend().clone(),
             fencing::Config::default(),
         ));
+        let durable_chunks = match limits.effective_durable_dedup_window() {
+            Some(cap) => DurableChunks::new_bounded(cap),
+            None => DurableChunks::default(),
+        };
         Ok(Self {
             tree: Tree::new(),
             chunks,
@@ -2601,7 +3653,7 @@ impl Fs {
             list_limits: BTreeMap::new(),
             durable_generation: 0,
             fence,
-            durable_chunks: DurableChunks::default(),
+            durable_chunks,
             active_write_mtime: crate::model::WriteMtime::Now,
             range_epoch: 0,
             range_gen: BTreeMap::new(),
@@ -2610,6 +3662,8 @@ impl Fs {
             staging_handles: BTreeMap::new(),
             published_segments: None,
             pending_segments: None,
+            published_v3_dirs: BTreeMap::new(),
+            pending_v3_outcome: None,
             pending_checkpoint: Arc::default(),
             checkpoint_read_format: AtomicU64::new(0),
             pending_capture_pins: BTreeMap::new(),
@@ -2689,6 +3743,36 @@ impl Fs {
                 }
             }
         }
+        for dir_ref in self.published_v3_dirs.values() {
+            out.insert(page_codec::dir_block_object_key(&dir_ref.digest));
+        }
+        self.tree.inodes.cold_directory().for_each_page_digest(|_, d| {
+            out.insert(page_codec::page_object_key(&d));
+        });
+        for (_, pr_digest) in self.tree.inodes.cold_directory().all_pack_shard_digests() {
+            out.insert(page_codec::pack_shard_object_key(&pr_digest));
+        }
+        self.tree.inodes.for_each_hot_backing_digest(|d| {
+            out.insert(page_codec::page_object_key(d));
+        });
+        for snap in self.snapshots.values() {
+            let cold = snap.tree.inodes.cold_directory();
+            cold.for_each_page_digest(|_, d| {
+                out.insert(page_codec::page_object_key(&d));
+            });
+            for (_, pr_digest) in cold.all_pack_shard_digests() {
+                out.insert(page_codec::pack_shard_object_key(&pr_digest));
+            }
+        }
+        for vtree in self.volatile_snapshot_trees.values() {
+            let cold = vtree.inodes.cold_directory();
+            cold.for_each_page_digest(|_, d| {
+                out.insert(page_codec::page_object_key(&d));
+            });
+            for (_, pr_digest) in cold.all_pack_shard_digests() {
+                out.insert(page_codec::pack_shard_object_key(&pr_digest));
+            }
+        }
         out
     }
     /// Install the bounded hot-file counter (server configuration).
@@ -2716,7 +3800,12 @@ impl Fs {
         self.volatile_snapshot_trees.remove(name);
     }
     fn pack_location_limit(&self) -> usize {
-        self.limits.metadata_bytes as usize / PACK_LOCATION_BYTES
+        let raw = self.limits.metadata_bytes as usize / PACK_LOCATION_BYTES;
+        if self.limits.cold_mode() {
+            raw.clamp(1, 262_144)
+        } else {
+            raw
+        }
     }
     /// True if any direct S3 staging handles are currently tracked for TTL GC.
     pub fn has_staging_handles(&self) -> bool {
@@ -2777,7 +3866,29 @@ impl Fs {
         if key.len() != 64 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err(Error::new(libc::EIO, "invalid checkpoint identity"));
         }
-        let (mut checkpoint, head) = self.load_checkpoint(key)?;
+        let max_bytes = self.limits.metadata_bytes as usize;
+        let tip_limit = if self.limits.cold_mode() {
+            max_bytes.max(64 << 20)
+        } else {
+            max_bytes
+        };
+        let tip_bytes = self
+            .chunks
+            .backend()
+            .get(&format!("metadata/{key}"), tip_limit)?;
+        if digest(&tip_bytes) != key {
+            return Err(Error::new(libc::EIO, "checkpoint checksum mismatch"));
+        }
+        if checkpoint_codec::is_v3(&tip_bytes) {
+            return self.recover_v3_from_bytes(key, &tip_bytes);
+        }
+        if tip_bytes.len() > max_bytes {
+            return Err(Error::new(
+                libc::EFBIG,
+                "checkpoint exceeds stored metadata budget",
+            ));
+        }
+        let (mut checkpoint, head) = self.load_checkpoint_with_tip(key, Some(tip_bytes))?;
         if checkpoint.tree.inodes.len() > self.limits.max_inodes
             || checkpoint.snapshots.len() > self.limits.max_snapshots
         {
@@ -2930,17 +4041,202 @@ impl Fs {
         self.range_gen.clear();
         self.published_segments = None;
         self.pending_segments = None;
+        self.published_v3_dirs.clear();
+        self.pending_v3_outcome = None;
         self.durable_generation = self.tree.generation;
         // Seed the A08 fence with the pointer just read: the first
         // publication must prove this root has not moved underneath it.
         self.fence.note_recovered(key, self.tree.generation);
         self.note_retained_root(key.to_string());
-        self.durable_chunks = DurableChunks::from_full(Arc::new(self.checkpoint_chunks().0));
+        self.durable_chunks = match self.limits.effective_durable_dedup_window() {
+            Some(cap) => DurableChunks::new_bounded(cap),
+            None => DurableChunks::from_full(Arc::new(self.checkpoint_chunks()?.0)),
+        };
         self.sparse_folds = 0;
         // Legacy roots may omit directory backlinks that increase the size of
         // the next full serialization. Establish a new full size baseline.
         self.durable_head = (!normalized_backlinks).then_some(head);
         self.page_edits = Some(BTreeMap::new());
+        Ok(true)
+    }
+
+    /// Sub-100ms cold boot from `DTFSC003`: fetches only the tiny manifest,
+    /// parallel L1 directory blocks (`metadata/pd/*`), and page 0 (containing
+    /// root inode 1) into hot RAM; all other pages stay compactly indexed in
+    /// `InodeMap.cold` and skip all 6 legacy full-tree boot scans.
+    fn recover_v3_from_bytes(&mut self, key: &str, bytes: &[u8]) -> Result<bool> {
+        use crate::checkpoint_segments::{
+            check_version_v3, CheckpointManifestV3, DirBlockRef, L1DirBlock, VERSION_V3,
+        };
+        let v3_read_limit = (self.limits.metadata_bytes as usize).max(64 << 20);
+        let manifest: CheckpointManifestV3 = checkpoint_codec::decode_v3(bytes, v3_read_limit)?;
+        if let Some(dialect) = manifest.dialect.as_deref() {
+            return Err(Error::new(
+                libc::EOPNOTSUPP,
+                format!(
+                    "checkpoint dialect {dialect:?} is not native; \
+                     use the kernel KEP restore path"
+                ),
+            ));
+        }
+        check_version_v3(manifest.v, manifest.minor, "manifest")?;
+        if manifest.total_inodes > self.limits.max_inodes as u64
+            || manifest.snapshots.len() > self.limits.max_snapshots
+        {
+            return Err(Error::new(
+                libc::ENOMEM,
+                "v3 checkpoint exceeds configured metadata limits",
+            ));
+        }
+
+        // Fetch L1 directory blocks in parallel.
+        let refs: Vec<&DirBlockRef> = manifest.dir_blocks.iter().collect();
+        let configured = self.limits.checkpoint_segment_parallel as usize;
+        let parallel = if configured == 0 {
+            8
+        } else {
+            configured.min(32)
+        }
+        .clamp(1, refs.len().max(1));
+        let backend = self.chunks.backend().clone();
+        let blocks: Vec<Result<L1DirBlock>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(parallel);
+            for worker in 0..parallel {
+                let refs = &refs;
+                let backend = backend.clone();
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::new();
+                    for idx in (worker..refs.len()).step_by(parallel) {
+                        let dir_ref = refs[idx];
+                        let dir_key = page_codec::dir_block_object_key(&dir_ref.digest);
+                        let res = backend.get(&dir_key, v3_read_limit).and_then(|raw| {
+                            if digest(&raw) != dir_ref.digest {
+                                return Err(Error::new(
+                                    libc::EIO,
+                                    "v3 L1 dir block checksum mismatch",
+                                ));
+                            }
+                            let block: L1DirBlock =
+                                checkpoint_codec::decode_v3(&raw, v3_read_limit)?;
+                            if block.v != VERSION_V3 || block.dir_id != dir_ref.dir_id {
+                                return Err(Error::new(
+                                    libc::EIO,
+                                    "v3 L1 dir block header mismatch",
+                                ));
+                            }
+                            Ok(block)
+                        });
+                        out.push((idx, res));
+                    }
+                    out
+                }));
+            }
+            let mut slots: Vec<Option<Result<L1DirBlock>>> =
+                (0..refs.len()).map(|_| None).collect();
+            for handle in handles {
+                match handle.join() {
+                    Ok(items) => {
+                        for (idx, res) in items {
+                            slots[idx] = Some(res);
+                        }
+                    }
+                    Err(_) => {
+                        return vec![Err(Error::new(libc::EIO, "v3 L1 recovery worker panicked"))];
+                    }
+                }
+            }
+            slots
+                .into_iter()
+                .map(|s| s.unwrap_or_else(|| Err(Error::new(libc::EIO, "v3 L1 block missing"))))
+                .collect()
+        });
+
+        let mut cold_dir = ColdPageDirectory::new();
+        for block in blocks {
+            cold_dir.insert_l1_block(&block?)?;
+        }
+        let published_v3_dirs: BTreeMap<u64, DirBlockRef> = manifest
+            .dir_blocks
+            .iter()
+            .map(|d| (d.dir_id, d.clone()))
+            .collect();
+
+        // Load ONLY the root page (typically page 0 containing root inode 1) into hot RAM.
+        let root_page_id = manifest.root >> INODE_PAGE_SHIFT;
+        let root_ref = cold_dir
+            .get(root_page_id)
+            .ok_or_else(|| Error::new(libc::EIO, "v3 checkpoint missing root inode page"))?;
+        let root_page_key = page_codec::page_object_key(&root_ref.digest);
+        let root_page_bytes = self
+            .chunks
+            .backend()
+            .get(&root_page_key, page_codec::PAGE_DECODE_MAX_BYTES)?;
+        let (decoded_pid, root_inodes) =
+            page_codec::decode_page_zstd(&root_page_bytes, Some(&root_ref.digest))?;
+        if decoded_pid != root_page_id || !root_inodes.contains_key(&manifest.root) {
+            return Err(Error::new(
+                libc::EIO,
+                "v3 checkpoint root page does not contain root inode",
+            ));
+        }
+
+        let mut inodes = InodeMap::new();
+        inodes.seed_cold_directory(cold_dir);
+        inodes.install_cold_page(root_page_id, root_ref, root_inodes);
+        inodes.reset_boot_fault_counter();
+
+        // Assemble any snapshots (hot v2 segments / inline).
+        let snapshots = if manifest.snapshots.is_empty() {
+            BTreeMap::new()
+        } else {
+            let shim = crate::checkpoint_segments::CheckpointManifest {
+                v: crate::checkpoint_segments::VERSION,
+                minor: crate::checkpoint_segments::WRITE_MINOR,
+                schema: manifest.schema,
+                generation: manifest.generation,
+                next_ino: manifest.next_ino,
+                root: manifest.root,
+                inodes: Vec::new(),
+                snapshots: manifest.snapshots,
+                quotas: BTreeMap::new(),
+                list_limits: BTreeMap::new(),
+                pack_locations: BTreeMap::new(),
+                dialect: None,
+            };
+            self.assemble_snapshot_trees(&shim)?.0
+        };
+
+        self.tree = Tree {
+            root: manifest.root,
+            next_ino: manifest.next_ino,
+            generation: manifest.generation,
+            inodes,
+        };
+        self.logical_file_bytes = manifest.logical_file_bytes;
+        self.snapshots = snapshots;
+        self.snapshot_local_only.clear();
+        self.quotas = manifest.quotas;
+        self.invalidate_subtree_quota_validation();
+        self.list_limits = manifest.list_limits;
+        self.group_entries = 0;
+        self.range_epoch = 0;
+        self.range_gen.clear();
+        self.published_segments = None;
+        self.pending_segments = None;
+        self.published_v3_dirs = published_v3_dirs;
+        self.pending_v3_outcome = None;
+        self.durable_generation = self.tree.generation;
+        self.fence.note_recovered(key, self.tree.generation);
+        self.note_retained_root(key.to_string());
+        self.checkpoint_read_format.store(3, Ordering::Relaxed);
+        let dedup_cap = self
+            .limits
+            .effective_durable_dedup_window()
+            .unwrap_or(262_144);
+        self.durable_chunks = DurableChunks::new_bounded(dedup_cap);
+        self.sparse_folds = 0;
+        self.durable_head = None;
+        self.page_edits = None;
         Ok(true)
     }
 
@@ -3147,7 +4443,11 @@ impl Fs {
         let decoded = checkpoint_codec::decode_v2(&bytes, max_bytes)?;
         Ok((decoded, logical, bytes.len()))
     }
-    fn load_checkpoint(&self, tip: &str) -> Result<(Checkpoint, CheckpointHead)> {
+    fn load_checkpoint_with_tip(
+        &self,
+        tip: &str,
+        mut prefetched_tip: Option<Vec<u8>>,
+    ) -> Result<(Checkpoint, CheckpointHead)> {
         let max_bytes = self.limits.metadata_bytes as usize;
         let delta_headroom = self
             .limits
@@ -3166,13 +4466,18 @@ impl Fs {
             } else {
                 max_bytes
             };
-            let bytes = self
-                .chunks
-                .backend()
-                .get(&format!("metadata/{key}"), limit)?;
-            if digest(&bytes) != key {
-                return Err(Error::new(libc::EIO, "checkpoint checksum mismatch"));
-            }
+            let bytes = if let Some(prefetched) = prefetched_tip.take() {
+                prefetched
+            } else {
+                let bytes = self
+                    .chunks
+                    .backend()
+                    .get(&format!("metadata/{key}"), limit)?;
+                if digest(&bytes) != key {
+                    return Err(Error::new(libc::EIO, "checkpoint checksum mismatch"));
+                }
+                bytes
+            };
             let delta_limit = max_bytes.min(CHECKPOINT_DELTA_CHAIN_BYTES - delta_bytes);
             let Some(delta) = CheckpointDelta::decode(&bytes, delta_limit)? else {
                 if remaining.is_some_and(|depth| depth != 0) {
@@ -3285,17 +4590,148 @@ impl Fs {
     pub fn inode(&self, ino: u64) -> Result<&Inode> {
         self.tree
             .inodes
-            .get(&ino)
+            .get_checked(&ino)?
             .map(AsRef::as_ref)
             .ok_or_else(|| Error::new(libc::ENOENT, "inode missing"))
     }
     fn mutable(&mut self, ino: u64) -> Result<&mut Inode> {
+        self.require_hot_page(ino)?;
         self.mark_range(ino);
         self.tree
             .inodes
-            .get_mut(&ino)
+            .get_mut_checked(&ino)?
             .map(Arc::make_mut)
             .ok_or_else(|| Error::new(libc::ENOENT, "inode missing"))
+    }
+    fn require_hot_page(&self, ino: u64) -> Result<()> {
+        let page_id = ino >> INODE_PAGE_SHIFT;
+        if let Some(digest) = self.tree.inodes.cold_page_digest(page_id) {
+            return Err(Error::page_fault(page_id, digest));
+        }
+        Ok(())
+    }
+    fn require_hot_pages_for_range(&self, start_ino: u64, count: usize) -> Result<()> {
+        if count == 0 || !self.tree.inodes.has_cold_pages() {
+            return Ok(());
+        }
+        let end_ino = start_ino.saturating_add(count.saturating_sub(1) as u64);
+        let first_page = start_ino >> INODE_PAGE_SHIFT;
+        let last_page = end_ino >> INODE_PAGE_SHIFT;
+        let mut missing = Vec::new();
+        for page_id in first_page..=last_page {
+            if let Some(digest) = self.tree.inodes.cold_page_digest(page_id) {
+                missing.push((page_id, digest));
+            }
+        }
+        if !missing.is_empty() {
+            return Err(Error::page_fault_batch(missing));
+        }
+        Ok(())
+    }
+    /// Collect all cold `(page_id, digest)` pairs needed to access `inos`
+    /// (deduplicated and sorted by `page_id`) so callers can batch-fetch cold
+    /// pages in one parallel round-trip before acquiring `fs.lock()`.
+    pub fn missing_cold_pages_for_inodes(&self, inos: &[u64]) -> Vec<(u64, String)> {
+        if !self.tree.inodes.has_cold_pages() || inos.is_empty() {
+            return Vec::new();
+        }
+        let mut seen = BTreeSet::new();
+        let mut missing = Vec::new();
+        for &ino in inos {
+            let page_id = ino >> INODE_PAGE_SHIFT;
+            if seen.insert(page_id) {
+                if let Some(digest) = self.tree.inodes.cold_page_digest(page_id) {
+                    missing.push((page_id, digest));
+                }
+            }
+        }
+        missing.sort_by_key(|(pid, _)| *pid);
+        missing
+    }
+    /// Look up the [`ColdPageRef`] for a currently cold `page_id`, if any.
+    pub fn cold_page_ref(&self, page_id: u64) -> Option<ColdPageRef> {
+        self.tree.inodes.is_page_cold(page_id)
+    }
+    /// Look up `(page_id, ColdPageRef)` for the 4096-inode page containing `ino`,
+    /// if that page is currently evicted cold.
+    pub fn cold_page_ref_for_ino(&self, ino: u64) -> Option<(u64, ColdPageRef)> {
+        let page_id = ino >> INODE_PAGE_SHIFT;
+        self.tree
+            .inodes
+            .is_page_cold(page_id)
+            .map(|cold_ref| (page_id, cold_ref))
+    }
+    /// Inspect `ino` without triggering a cold-page fault.
+    pub fn inode_or_cold_ref(&self, ino: u64) -> HotOrColdInode {
+        self.tree.inodes.get_or_cold(ino)
+    }
+    /// Idempotently install a decoded cold inode page into hot RAM without
+    /// bumping `tree.generation`. Returns `true` if moved from cold to hot.
+    pub fn install_loaded_page(
+        &mut self,
+        page_id: u64,
+        cold_ref: ColdPageRef,
+        inodes: BTreeMap<u64, Arc<Inode>>,
+    ) -> bool {
+        self.tree.inodes.install_cold_page(page_id, cold_ref, inodes)
+    }
+    /// Evict oldest clean hot pages back to the cold directory down to
+    /// `limits.hot_inode_pages_max` (no-op when `hot_inode_pages_max == 0`).
+    pub fn evict_cold_pages(&mut self) -> usize {
+        self.evict_cold_pages_to(self.limits.hot_inode_pages_max)
+    }
+    /// Evict oldest clean hot pages back to the cold directory down to
+    /// `limits.hot_inode_pages_max`, returning the evicted page maps so the
+    /// caller can drop them strictly outside the exclusive `Fs` write lock.
+    pub fn evict_cold_pages_deferred(&mut self) -> Vec<Arc<BTreeMap<u64, Arc<Inode>>>> {
+        self.evict_cold_pages_to_deferred(self.limits.hot_inode_pages_max)
+    }
+    /// Evict oldest clean hot pages back to the cold directory down to
+    /// `target_hot_pages` (page 0 is never evicted).
+    pub fn evict_cold_pages_to(&mut self, target_hot_pages: usize) -> usize {
+        self.tree.inodes.evict_clean_pages(target_hot_pages)
+    }
+    /// Evict oldest clean hot pages back to the cold directory down to
+    /// `target_hot_pages` (page 0 is never evicted), returning the evicted
+    /// page maps so the caller can drop them strictly off-lock.
+    pub fn evict_cold_pages_to_deferred(
+        &mut self,
+        target_hot_pages: usize,
+    ) -> Vec<Arc<BTreeMap<u64, Arc<Inode>>>> {
+        self.tree.inodes.evict_clean_pages_deferred(target_hot_pages)
+    }
+    /// O(1) count of resident hot 4096-inode pages.
+    pub fn hot_page_count(&self) -> usize {
+        self.tree.inodes.hot_page_count()
+    }
+    /// O(1) monotonic count of cold page evictions performed on this `Fs`.
+    pub fn cold_evictions_total(&self) -> u64 {
+        self.tree.inodes.evictions_total()
+    }
+    /// True when one or more 4096-inode pages are currently cold (evicted).
+    pub fn has_cold_pages(&self) -> bool {
+        self.tree.inodes.has_cold_pages()
+    }
+    /// Snapshot of hot/cold metadata page counters and eviction/fault totals.
+    pub fn cold_meta_stats(&self) -> ColdMetaStats {
+        ColdMetaStats {
+            hot_pages: self.tree.inodes.hot_page_count(),
+            cold_pages: self.tree.inodes.cold_page_count(),
+            dirty_pages: self.tree.inodes.dirty_page_count(),
+            total_inodes: self.tree.inodes.len() as u64,
+            evictions_total: self.tree.inodes.evictions_total(),
+            faults_installed_total: self.tree.inodes.faults_installed_total(),
+            l1_dir_blocks: self.tree.inodes.l1_dir_block_count(),
+        }
+    }
+    /// Current number of chunk digests held in `DurableChunks` (RAM dedup set).
+    pub fn durable_chunks_len(&self) -> usize {
+        self.durable_chunks.total_len()
+    }
+    /// Alias for [`Self::finish_checkpoint`] that marks persisted pages clean
+    /// and evicts excess clean hot pages in `DTFSC003` cold mode.
+    pub fn commit_checkpoint(&mut self, generation: u64, success: bool) {
+        self.finish_checkpoint(generation, success);
     }
     pub fn resolve(&self, path: &str, id: &Identity) -> Result<u64> {
         if !path.starts_with('/') || path.len() > 4096 || path.as_bytes().contains(&0) {
@@ -3398,6 +4834,27 @@ impl Fs {
             .get(name)
             .ok_or_else(|| Error::new(libc::ENOENT, "entry missing"))?;
         self.stat(ino)
+    }
+    /// Look up child `name` inside directory `parent` (validating directory kind,
+    /// ACL `X` bit, and entry existence; faulting ONLY `parent` if `parent` itself
+    /// is cold), returning `(child_ino, HotOrColdInode)` WITHOUT faulting the
+    /// child's 4096-inode page.
+    pub fn lookup_child_ino_or_cold(
+        &self,
+        parent: u64,
+        name: &str,
+        id: &Identity,
+    ) -> Result<(u64, HotOrColdInode)> {
+        let n = self.inode(parent)?;
+        if n.stat.kind != Kind::Dir {
+            return Err(Error::new(libc::ENOTDIR, "lookup parent"));
+        }
+        n.acl.check(id, 1)?;
+        let child_ino = *n
+            .children
+            .get(name)
+            .ok_or_else(|| Error::new(libc::ENOENT, "entry missing"))?;
+        Ok((child_ino, self.inode_or_cold_ref(child_ino)))
     }
     /// True when the directory's READDIR_COOKIE(39) ordered index is already
     /// materialized, so the page can be served under the shared read guard.
@@ -3527,6 +4984,13 @@ impl Fs {
         }
         Ok(out)
     }
+    /// Extract `(stat, generation, xattr_hint)` from a resident or cold-decoded
+    /// `Inode` so hot and cold directory-listing paths stay byte-for-byte identical.
+    #[inline]
+    pub fn inode_list_meta(node: &Inode) -> (Stat, u64, u8) {
+        let xattr_hint = if node.xattrs.is_empty() { 1 } else { 2 };
+        (node.stat.clone(), node.generation, xattr_hint)
+    }
     /// Xattr presence hint for a single inode:
     /// `1` = exists with no xattrs, `2` = exists with >= 1 xattr, `0` = missing/unknown.
     pub fn xattr_hint_for_ino(&self, ino: u64) -> u8 {
@@ -3573,17 +5037,113 @@ impl Fs {
         }
         if n.dir_cookies.is_none() {
             if cookie == 0 && n.children.len() < max_entries {
+                if self.has_cold_pages() {
+                    let child_inos: Vec<u64> = n.children.values().copied().collect();
+                    let missing = self.missing_cold_pages_for_inodes(&child_inos);
+                    if !missing.is_empty() {
+                        return Err(Error::page_fault_batch(missing));
+                    }
+                }
                 let mut out = Vec::with_capacity(n.children.len());
                 for (idx, (name, &child_ino)) in n.children.iter().enumerate() {
-                    let child = self.inode(child_ino)?;
-                    let xattr_hint = if child.xattrs.is_empty() { 1 } else { 2 };
-                    out.push((
-                        name.clone(),
-                        child.stat.clone(),
-                        child.generation,
-                        xattr_hint,
-                        (idx as u64) + 1,
-                    ));
+                    let (stat, generation, xattr_hint) = Self::inode_list_meta(self.inode(child_ino)?);
+                    out.push((name.clone(), stat, generation, xattr_hint, (idx as u64) + 1));
+                }
+                return Ok(Some(out));
+            }
+            return Ok(None);
+        }
+        let Some(index) = n.dir_cookies.as_ref().filter(|index| index.ordered) else {
+            return Ok(None);
+        };
+        if self.has_cold_pages() {
+            let mut child_inos = Vec::with_capacity(max_entries.min(n.children.len()));
+            for (_, name) in index
+                .by_cookie
+                .range((Bound::Excluded(cookie), Bound::Unbounded))
+                .take(max_entries)
+            {
+                if let Some(&child_ino) = n.children.get(name) {
+                    child_inos.push(child_ino);
+                }
+            }
+            let missing = self.missing_cold_pages_for_inodes(&child_inos);
+            if !missing.is_empty() {
+                return Err(Error::page_fault_batch(missing));
+            }
+        }
+        let mut out = Vec::with_capacity(max_entries.min(n.children.len()));
+        for (&entry_cookie, name) in index
+            .by_cookie
+            .range((Bound::Excluded(cookie), Bound::Unbounded))
+        {
+            if out.len() >= max_entries {
+                break;
+            }
+            let child_ino = *n
+                .children
+                .get(name)
+                .ok_or_else(|| Error::new(libc::EIO, "readdir cookie index out of sync"))?;
+            let (stat, generation, xattr_hint) = Self::inode_list_meta(self.inode(child_ino)?);
+            out.push((name.clone(), stat, generation, xattr_hint, entry_cookie));
+        }
+        Ok(Some(out))
+    }
+    /// Zero-promotion variant of [`Self::list_cookie_page_with_meta`]:
+    /// faults ONLY `dir_ino` if the directory itself is cold, while returning
+    /// [`ListCookieEntryHotOrCold::Cold`] references for evicted children so
+    /// the server can batch point-read them off-lock without promoting 4,096-inode
+    /// child pages into `Fs::tree.inodes`.
+    pub fn list_cookie_page_hot_or_cold(
+        &self,
+        dir_ino: u64,
+        cookie: u64,
+        max_entries: usize,
+        id: &Identity,
+    ) -> Result<Option<Vec<ListCookieEntryHotOrCold>>> {
+        let n = self.inode(dir_ino)?;
+        if n.stat.kind != Kind::Dir {
+            return Err(Error::new(libc::ENOTDIR, "readdir"));
+        }
+        n.acl.check(id, 5)?;
+        if n.children.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        if n.children.len() > self.list_limit(dir_ino) {
+            return Err(Error::new(libc::EOVERFLOW, "DirectoryListingDisabled"));
+        }
+        if max_entries == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if n.dir_cookies.is_none() {
+            if cookie == 0 && n.children.len() < max_entries {
+                let mut out = Vec::with_capacity(n.children.len());
+                for (idx, (name, &child_ino)) in n.children.iter().enumerate() {
+                    let entry_cookie = (idx as u64) + 1;
+                    match self.tree.inodes.get_or_cold(child_ino) {
+                        HotOrColdInode::Hot(child) => {
+                            let (stat, generation, xattr_hint) = Self::inode_list_meta(&child);
+                            out.push(ListCookieEntryHotOrCold::Hot {
+                                name: name.clone(),
+                                stat,
+                                generation,
+                                xattr_hint,
+                                cookie: entry_cookie,
+                            });
+                        }
+                        HotOrColdInode::Cold { page_id, digest } => {
+                            out.push(ListCookieEntryHotOrCold::Cold {
+                                name: name.clone(),
+                                child_ino,
+                                page_id,
+                                digest,
+                                cookie: entry_cookie,
+                            });
+                        }
+                        HotOrColdInode::Missing => {
+                            return Err(Error::new(libc::ENOENT, "inode missing"));
+                        }
+                    }
                 }
                 return Ok(Some(out));
             }
@@ -3604,17 +5164,88 @@ impl Fs {
                 .children
                 .get(name)
                 .ok_or_else(|| Error::new(libc::EIO, "readdir cookie index out of sync"))?;
-            let child = self.inode(child_ino)?;
-            let xattr_hint = if child.xattrs.is_empty() { 1 } else { 2 };
-            out.push((
-                name.clone(),
-                child.stat.clone(),
-                child.generation,
-                xattr_hint,
-                entry_cookie,
-            ));
+            match self.tree.inodes.get_or_cold(child_ino) {
+                HotOrColdInode::Hot(child) => {
+                    let (stat, generation, xattr_hint) = Self::inode_list_meta(&child);
+                    out.push(ListCookieEntryHotOrCold::Hot {
+                        name: name.clone(),
+                        stat,
+                        generation,
+                        xattr_hint,
+                        cookie: entry_cookie,
+                    });
+                }
+                HotOrColdInode::Cold { page_id, digest } => {
+                    out.push(ListCookieEntryHotOrCold::Cold {
+                        name: name.clone(),
+                        child_ino,
+                        page_id,
+                        digest,
+                        cookie: entry_cookie,
+                    });
+                }
+                HotOrColdInode::Missing => {
+                    return Err(Error::new(libc::ENOENT, "inode missing"));
+                }
+            }
         }
         Ok(Some(out))
+    }
+    /// Zero-promotion offset-based directory page listing: faults ONLY `ino` if
+    /// the directory itself is cold, returning [`ListEntryHotOrCold::Cold`] refs
+    /// for evicted children.
+    pub fn list_page_hot_or_cold(
+        &self,
+        ino: u64,
+        offset: u64,
+        max_bytes: usize,
+        id: &Identity,
+    ) -> Result<Vec<ListEntryHotOrCold>> {
+        let n = self.inode(ino)?;
+        if n.stat.kind != Kind::Dir {
+            return Err(Error::new(libc::ENOTDIR, "readdir"));
+        }
+        n.acl.check(id, 5)?;
+        if n.children.len() > self.list_limit(ino) {
+            return Err(Error::new(libc::EOVERFLOW, "DirectoryListingDisabled"));
+        }
+        let offset =
+            usize::try_from(offset).map_err(|_| Error::new(libc::EINVAL, "directory offset"))?;
+        let mut used = 4usize;
+        let mut out = Vec::new();
+        for (name, &child_ino) in n.children.iter().skip(offset) {
+            let size = 68 + name.len();
+            if used + size > max_bytes {
+                if out.is_empty() {
+                    return Err(Error::new(libc::ERANGE, "directory response too small"));
+                }
+                break;
+            }
+            match self.tree.inodes.get_or_cold(child_ino) {
+                HotOrColdInode::Hot(child) => {
+                    let (stat, generation, xattr_hint) = Self::inode_list_meta(&child);
+                    out.push(ListEntryHotOrCold::Hot {
+                        name: name.clone(),
+                        stat,
+                        generation,
+                        xattr_hint,
+                    });
+                }
+                HotOrColdInode::Cold { page_id, digest } => {
+                    out.push(ListEntryHotOrCold::Cold {
+                        name: name.clone(),
+                        child_ino,
+                        page_id,
+                        digest,
+                    });
+                }
+                HotOrColdInode::Missing => {
+                    return Err(Error::new(libc::ENOENT, "inode missing"));
+                }
+            }
+            used += size;
+        }
+        Ok(out)
     }
     pub fn list_page(
         &self,
@@ -3639,6 +5270,22 @@ impl Fs {
         }
         let offset =
             usize::try_from(offset).map_err(|_| Error::new(libc::EINVAL, "directory offset"))?;
+        if self.has_cold_pages() {
+            let mut used_est = 4usize;
+            let mut child_inos = Vec::new();
+            for (name, &child) in n.children.iter().skip(offset) {
+                let size = 68 + name.len();
+                if used_est + size > max_bytes && !child_inos.is_empty() {
+                    break;
+                }
+                child_inos.push(child);
+                used_est += size;
+            }
+            let missing = self.missing_cold_pages_for_inodes(&child_inos);
+            if !missing.is_empty() {
+                return Err(Error::page_fault_batch(missing));
+            }
+        }
         let mut used = 4;
         let mut out = Vec::new();
         for (name, child) in n.children.iter().skip(offset) {
@@ -3680,6 +5327,13 @@ impl Fs {
                 .unwrap_or(self.limits.list_entries)
         {
             return Err(Error::new(libc::EOVERFLOW, "DirectoryListingDisabled"));
+        }
+        if self.has_cold_pages() {
+            let child_inos: Vec<u64> = n.children.values().copied().collect();
+            let missing = self.missing_cold_pages_for_inodes(&child_inos);
+            if !missing.is_empty() {
+                return Err(Error::page_fault_batch(missing));
+            }
         }
         n.children
             .iter()
@@ -3817,8 +5471,9 @@ impl Fs {
         if stat.size != 0 && self.dir_has_ancestor_quota(parent)? {
             self.debit_or_invalidate_subtree_quota_headroom(stat.size);
         }
+        self.require_hot_page(ino)?;
         self.tree.next_ino = next;
-        self.tree.inodes.insert(ino, Arc::new(inode));
+        self.tree.inodes.insert_checked(ino, Arc::new(inode))?;
         self.mark_range(ino);
         let p = self.mutable(parent)?;
         p.dirent_cookie_assign(name)?;
@@ -3972,8 +5627,9 @@ impl Fs {
                 .insert(crate::acl::ACCESS.into(), crate::acl::encode(&inode.acl));
         }
         let stat = inode.stat.clone();
+        self.require_hot_page(ino)?;
         self.tree.next_ino = next_ino;
-        self.tree.inodes.insert(ino, Arc::new(inode));
+        self.tree.inodes.insert_checked(ino, Arc::new(inode))?;
         self.mark_range(ino);
         let p = self.mutable(parent)?;
         p.dirent_cookie_assign(name)?;
@@ -4078,7 +5734,7 @@ impl Fs {
                 "journal create conflict",
             ));
         }
-        if self.tree.inodes.contains_key(&ino) {
+        if self.tree.inodes.contains_key_checked(&ino)? {
             return Err(Error::new(
                 if v2 { libc::ESTALE } else { libc::EEXIST },
                 "journal inode collision",
@@ -4138,7 +5794,7 @@ impl Fs {
         if ino >= self.tree.next_ino {
             self.tree.next_ino = ino.saturating_add(1);
         }
-        self.tree.inodes.insert(ino, Arc::new(inode));
+        self.tree.inodes.insert_checked(ino, Arc::new(inode))?;
         self.mark_range(ino);
         let p = self.mutable(dir_ino)?;
         p.dirent_cookie_assign(name)?;
@@ -4264,11 +5920,13 @@ impl Fs {
         if flags & 2 != 0 && nde.is_none() {
             return Err(Error::new(libc::ENOENT, "exchange target missing"));
         }
-        if flags & 4 != 0
-            && (self.tree.inodes.len() >= self.limits.max_inodes
-                || self.tree.next_ino.checked_add(1).is_none())
-        {
-            return Err(Error::new(libc::ENOSPC, "inode quota exceeded"));
+        if flags & 4 != 0 {
+            if self.tree.inodes.len() >= self.limits.max_inodes
+                || self.tree.next_ino.checked_add(1).is_none()
+            {
+                return Err(Error::new(libc::ENOSPC, "inode quota exceeded"));
+            }
+            self.require_hot_page(self.tree.next_ino.max(2))?;
         }
         let is_dir = self.inode(ino)?.stat.kind == Kind::Dir;
         if is_dir && self.is_dir_ancestor(ino, new_dir)? {
@@ -4356,7 +6014,7 @@ impl Fs {
                 let mut whiteout = Inode::new(wino, Kind::Char, 0, &root);
                 whiteout.parent = old_dir;
                 whiteout.name = old_name.to_owned();
-                self.tree.inodes.insert(wino, Arc::new(whiteout));
+                self.tree.inodes.insert_checked(wino, Arc::new(whiteout))?;
                 self.mark_range(wino);
                 let sp = self.mutable(old_dir)?;
                 sp.dirent_cookie_assign(old_name)?;
@@ -4512,6 +6170,68 @@ impl Fs {
             },
         );
         Ok(fh)
+    }
+    /// Non-truncating `open` that avoids promoting evicted 4,096-inode cold
+    /// pages into `Fs::tree.inodes`.
+    ///
+    /// When `ino` is hot, delegates directly to [`Self::open`]. When `ino` is
+    /// cold and `decoded_cold` supplies the matching `(page_id, digest, inode)`
+    /// point-read off-lock, validates ACL/kind/handle limits against that
+    /// immutable snapshot and inserts the handle with zero page promotion.
+    pub fn open_non_trunc_or_cold(
+        &mut self,
+        ino: u64,
+        flags: i32,
+        id: &Identity,
+        decoded_cold: Option<(u64, &str, Option<&Inode>)>,
+    ) -> Result<ColdOpenOutcome> {
+        let access = match flags & libc::O_ACCMODE {
+            libc::O_RDONLY => 4,
+            libc::O_WRONLY => 2,
+            _ => 6,
+        };
+        if flags & libc::O_TRUNC != 0 && access & 2 != 0 {
+            return self.open(ino, flags, id).map(ColdOpenOutcome::Opened);
+        }
+        match self.tree.inodes.get_or_cold(ino) {
+            HotOrColdInode::Hot(_) => self.open(ino, flags, id).map(ColdOpenOutcome::Opened),
+            HotOrColdInode::Missing => Err(Error::new(libc::ENOENT, "inode missing")),
+            HotOrColdInode::Cold { page_id, digest } => {
+                let Some((dec_pid, dec_dig, dec_opt)) = decoded_cold else {
+                    return Ok(ColdOpenOutcome::NeedColdRead { page_id, digest });
+                };
+                if dec_pid != page_id || dec_dig != digest {
+                    return Ok(ColdOpenOutcome::NeedColdRead { page_id, digest });
+                }
+                let Some(n) = dec_opt else {
+                    return Err(Error::new(libc::ENOENT, "inode missing"));
+                };
+                if n.stat.nlink == 0 || self.zombies.contains_key(&ino) {
+                    return Ok(ColdOpenOutcome::NeedPageFault(vec![(page_id, digest)]));
+                }
+                n.acl.check(id, access)?;
+                if n.stat.kind == Kind::Dir && access & 2 != 0 {
+                    return Err(Error::new(libc::EISDIR, "directory write open"));
+                }
+                if self.handles.len() >= self.limits.max_handles {
+                    return Err(Error::new(libc::EMFILE, "handle limit"));
+                }
+                let fh = self.next_handle;
+                self.next_handle = fh
+                    .checked_add(1)
+                    .ok_or_else(|| Error::new(libc::EMFILE, "handle overflow"))?;
+                self.insert_handle(
+                    fh,
+                    Handle {
+                        ino,
+                        uid: id.uid,
+                        flags,
+                        view: None,
+                    },
+                );
+                Ok(ColdOpenOutcome::Opened(fh))
+            }
+        }
     }
     pub fn handle_inode(&self, fh: u64, id: &Identity, write: bool) -> Result<u64> {
         let h = self
@@ -4820,6 +6540,9 @@ impl Fs {
             if entry.since != since {
                 continue;
             }
+            if self.tree.inodes.cold_page_digest(ino >> INODE_PAGE_SHIFT).is_some() {
+                continue;
+            }
             if self.tree.inodes.get(&ino).is_none_or(|n| n.stat.nlink > 0) {
                 self.zombies.remove(&ino);
                 continue;
@@ -4887,7 +6610,7 @@ impl Fs {
         let view = self
             .tree
             .inodes
-            .get(&ino)
+            .get_checked(&ino)?
             .cloned()
             .ok_or_else(|| Error::new(libc::ENOENT, "inode missing"))?;
         view.acl.check(id, 4)?;
@@ -4910,16 +6633,18 @@ impl Fs {
             return Err(Error::new(libc::ENOSPC, "inode quota"));
         }
         let ino = self.tree.next_ino;
-        self.tree.next_ino = ino
+        let next = ino
             .checked_add(1)
             .ok_or_else(|| Error::new(libc::ENOSPC, "inode overflow"))?;
+        self.require_hot_page(ino)?;
+        self.tree.next_ino = next;
         let mut n = Inode::new(ino, Kind::File, 0o600, id);
         if let Some(gid) = inherited_gid {
             n.stat.gid = gid;
             n.acl.group = gid;
         }
         n.stat.nlink = 0;
-        self.tree.inodes.insert(ino, Arc::new(n));
+        self.tree.inodes.insert_checked(ino, Arc::new(n))?;
         self.mark_range(ino);
         match self.open(ino, libc::O_RDWR, id) {
             Ok(fh) => Ok((ino, fh)),
@@ -5165,6 +6890,9 @@ impl Fs {
                     return Ok(None);
                 }
             }
+            if inode.packed_chunks.contains_key(&index) {
+                return Ok(None);
+            }
             let file_extent_size = Self::extent_size(inode.stat.size, index);
             let valid_len = inode
                 .chunk_valid_lens
@@ -5251,7 +6979,7 @@ impl Fs {
         let inode = self
             .tree
             .inodes
-            .get(&ino)
+            .get_checked(&ino)?
             .ok_or_else(|| Error::new(libc::ENOENT, "inode missing"))?;
         if fh.is_none() {
             inode.acl.check(id, 4)?;
@@ -5340,6 +7068,7 @@ impl Fs {
         output: &mut [u8],
     ) -> Result<()> {
         let base = layout.bases.get(&index).map(String::as_str);
+        let base_loc = layout.packed.get(&index);
         let file_extent_size = Self::extent_size(layout.file_size, index);
         let valid_len = layout
             .valid_lens
@@ -5360,6 +7089,7 @@ impl Fs {
                 copy_extent(
                     chunks,
                     base,
+                    base_loc,
                     None,
                     file_extent_size,
                     base_valid_len,
@@ -5373,6 +7103,7 @@ impl Fs {
         copy_extent(
             chunks,
             base,
+            base_loc,
             layout.overlays.get(&index).map(String::as_str),
             file_extent_size,
             base_valid_len,
@@ -5416,7 +7147,7 @@ impl Fs {
         mut block: Vec<u8>,
     ) -> Result<Vec<u8>> {
         if let Some(hash) = layout.bases.get(&index) {
-            let base = chunks.get(hash)?;
+            let base = chunks.get_with_location(hash, layout.packed.get(&index))?;
             let valid_len = layout
                 .valid_lens
                 .get(&index)
@@ -5703,7 +7434,22 @@ impl Fs {
             let mut staged = self.chunks.put_volatile(bytes)?;
             if !self.limits.page_overwrites {
                 if let VolatilePut::Pressure(bytes) = staged {
-                    let mut live = self.checkpoint_chunks().0;
+                    let mut live = if self.has_cold_pages()
+                        || self.snapshots.values().any(|s| s.tree.inodes.has_cold_pages())
+                    {
+                        let mut set = BTreeSet::new();
+                        for page in self.tree.inodes.pages() {
+                            for inode in page.values() {
+                                set.extend(inode.chunk_hashes().cloned());
+                            }
+                        }
+                        for d in self.cold_safe_live_pack_digests()? {
+                            set.insert(d);
+                        }
+                        set
+                    } else {
+                        self.checkpoint_chunks()?.0
+                    };
                     self.extend_live_pins(&mut live);
                     self.chunks.prune_volatile(|id| live.contains(id))?;
                     staged = self.chunks.put_volatile(bytes)?;
@@ -6135,7 +7881,11 @@ impl Fs {
         let inode = self.mutable(ino)?;
         let layout_usage = layout.map(|update| {
             if let Some(base) = update.new_base {
-                Arc::make_mut(&mut inode.chunks).insert(offset / CHUNK as u64, base);
+                let idx = offset / CHUNK as u64;
+                Arc::make_mut(&mut inode.chunks).insert(idx, base);
+                if inode.packed_chunks.contains_key(&idx) {
+                    Arc::make_mut(&mut inode.packed_chunks).remove(&idx);
+                }
             }
             let growth = update.size.saturating_sub(inode.stat.size);
             inode.stat.size = update.size;
@@ -6312,6 +8062,9 @@ impl Fs {
             .mutable(ino)
             .expect("validated donor is live under the namespace lock");
         Arc::make_mut(&mut inode.chunks).insert(extent, hash);
+        if inode.packed_chunks.contains_key(&extent) {
+            Arc::make_mut(&mut inode.packed_chunks).remove(&extent);
+        }
         if inode.chunk_valid_lens.contains_key(&extent) {
             Arc::make_mut(&mut inode.chunk_valid_lens).remove(&extent);
         }
@@ -6424,9 +8177,14 @@ impl Fs {
             Some(&v) => Arc::new(BTreeMap::from([(extent, v)])),
             None => Arc::default(),
         };
+        let packed = match inode.packed_chunks.get(&extent) {
+            Some(loc) => Arc::new(BTreeMap::from([(extent, loc.clone())])),
+            None => Arc::default(),
+        };
         let layout = ReadLayout {
             file_size: inode.stat.size,
             bases: Arc::new(BTreeMap::from([(extent, base.clone())])),
+            packed,
             valid_lens,
             overlays: Arc::default(),
             groups: Arc::new(groups.map(|(&key, hash)| (key, hash.clone())).collect()),
@@ -6771,6 +8529,12 @@ impl Fs {
         let n = self.mutable(ino)?;
         n.chunks = Arc::new(map);
         let last_index = (end - 1) / CHUNK as u64;
+        if !n.packed_chunks.is_empty() {
+            let packed = Arc::make_mut(&mut n.packed_chunks);
+            for index in first_index..=last_index {
+                packed.remove(&index);
+            }
+        }
         if !n.chunk_valid_lens.is_empty() {
             let lens = Arc::make_mut(&mut n.chunk_valid_lens);
             for index in first_index..=last_index {
@@ -6925,6 +8689,9 @@ impl Fs {
         let inode = self.mutable(ino)?;
         let growth = size.saturating_sub(inode.stat.size);
         Arc::make_mut(&mut inode.chunks).insert(index, hash);
+        if inode.packed_chunks.contains_key(&index) {
+            Arc::make_mut(&mut inode.packed_chunks).remove(&index);
+        }
         if inode.chunk_valid_lens.contains_key(&index) {
             Arc::make_mut(&mut inode.chunk_valid_lens).remove(&index);
         }
@@ -6954,6 +8721,18 @@ impl Fs {
                 digest: digest.to_owned(),
             })
         }
+    }
+
+    fn inode_chunk_pack_location(
+        &self,
+        inode: &Inode,
+        chunk_index: u64,
+        digest: &str,
+    ) -> Result<Option<PackedLocation>> {
+        if let Some(loc) = inode.packed_chunks.get(&chunk_index) {
+            return Ok(Some(loc.clone()));
+        }
+        self.chunks.pack_location(digest)
     }
 
     /// Pure-metadata batch dedup probe strictly under `&self` (`Fs::read()`).
@@ -6993,6 +8772,20 @@ impl Fs {
         Ok((durable, locations))
     }
 
+    /// Capture a cheap lock-free [`DirectReadPlanContext`] under `fs.read()` so
+    /// callers can construct `DirectReadPlan`s off-lock from cold-decoded inodes
+    /// with 100% identical permission, extent, and pack-location semantics.
+    pub fn direct_read_plan_context(&self) -> DirectReadPlanContext {
+        // Metadata-only read plans carry 0 payload bytes, so allow up to 64 MiB
+        // logical range per item even when payload `limits.max_request_bytes` is 4–8 MiB.
+        const DIRECT_MAX_READ_PLAN_BYTES: usize = 64 * CHUNK;
+        DirectReadPlanContext {
+            chunks: Arc::clone(&self.chunks),
+            hot: self.hot.clone(),
+            max_plan_bytes: self.limits.max_request_bytes.max(DIRECT_MAX_READ_PLAN_BYTES),
+        }
+    }
+
     /// Pure-metadata batch read-plan builder strictly under `&self` (`Fs::read()`).
     /// Per-item errors (`ENOENT`, `EACCES`, `EISDIR`, `EFBIG`, etc.) are encoded
     /// into that item's `DirectReadPlan` without aborting the rest of the batch.
@@ -7001,113 +8794,32 @@ impl Fs {
         reads: &[DirectReadPlanItem],
         id: &Identity,
     ) -> Result<Vec<DirectReadPlan>> {
-        // Metadata-only read plans carry 0 payload bytes, so allow up to 64 MiB
-        // logical range per item even when payload `limits.max_request_bytes` is 4–8 MiB.
-        const DIRECT_MAX_READ_PLAN_BYTES: usize = 64 * CHUNK;
         if reads.len() > DIRECT_MAX_READ_PLAN_ITEMS {
             return Err(Error::new(
                 libc::EFBIG,
                 "too many items in direct read-plan batch",
             ));
         }
-        let max_plan_bytes = self.limits.max_request_bytes.max(DIRECT_MAX_READ_PLAN_BYTES);
+        if self.has_cold_pages() {
+            let inos: Vec<u64> = reads.iter().map(|r| r.ino).collect();
+            let missing = self.missing_cold_pages_for_inodes(&inos);
+            if !missing.is_empty() {
+                return Err(Error::page_fault_batch(missing));
+            }
+        }
+        let ctx = self.direct_read_plan_context();
+        let max_plan_bytes = ctx.max_plan_bytes();
         let mut plans = Vec::with_capacity(reads.len());
         for item in reads {
-            let plan = (|| -> Result<DirectReadPlan> {
-                if item.size > max_plan_bytes {
-                    return Err(Error::new(libc::EFBIG, "read plan exceeds request bound"));
-                }
-                let inode = self
-                    .tree
-                    .inodes
-                    .get(&item.ino)
-                    .ok_or_else(|| Error::new(libc::ENOENT, "inode missing"))?;
-                inode.acl.check(id, 4)?;
-                let read_size = Self::read_size(inode, item.offset, item.size)?;
-                let mut extents = Vec::new();
-                if read_size != 0 {
-                    let extent_count =
-                        ((item.offset % CHUNK as u64) as usize + read_size).div_ceil(CHUNK);
-                    extents
-                        .try_reserve_exact(extent_count)
-                        .map_err(|_| Error::new(libc::ENOMEM, "direct read plan allocation"))?;
-                }
-                let has_groups = !inode.overlay_groups.is_empty();
-                let mut pos = 0usize;
-                while pos < read_size {
-                    let absolute = item.offset + pos as u64;
-                    let index = absolute / CHUNK as u64;
-                    let inside = (absolute % CHUNK as u64) as usize;
-                    let take = (CHUNK - inside).min(read_size - pos);
-                    if has_groups
-                        && inode
-                            .overlay_groups
-                            .range(group_range(index, inside, take))
-                            .next()
-                            .is_some()
-                    {
-                        return Err(Error::new(
-                            libc::EOPNOTSUPP,
-                            "legacy 16 KiB group overlay unsupported in direct read plan",
-                        ));
-                    }
-                    let base = match inode.chunks.get(&index) {
-                        Some(hash) => Some(self.resolve_direct_object_loc(hash)?),
-                        None => None,
-                    };
-                    let overlay = match inode.overlays.get(&index) {
-                        Some(hash) => Some(self.resolve_direct_object_loc(hash)?),
-                        None => None,
-                    };
-                    let mut overlay_pages = Vec::new();
-                    if has_groups {
-                        for (&key, hash) in
-                            inode.overlay_groups.range(page_range(index, inside, take))
-                        {
-                            let page_in_chunk = ((key & !PAGE_TAG) % PAGES_PER_EXTENT) as u16;
-                            overlay_pages.push(DirectPageOverlay {
-                                page_in_chunk,
-                                loc: self.resolve_direct_object_loc(hash)?,
-                            });
-                        }
-                    }
-                    let valid_len = inode
-                        .chunk_valid_lens
-                        .get(&index)
-                        .map(|&v| v as usize)
-                        .unwrap_or(CHUNK);
-                    extents.push(DirectReadExtent {
-                        chunk_index: index,
-                        inside_offset: inside,
-                        len: take,
-                        extent_size: Self::extent_size(inode.stat.size, index).min(valid_len),
-                        base,
-                        overlay,
-                        overlay_pages,
-                    });
-                    pos += take;
-                }
-                self.note_data_read(item.ino);
-                Ok(DirectReadPlan {
-                    ino: item.ino,
-                    errno: 0,
-                    file_size: inode.stat.size,
-                    generation: inode.generation,
-                    read_size,
-                    extents,
-                })
-            })();
-            plans.push(match plan {
-                Ok(plan) => plan,
-                Err(err) => DirectReadPlan {
-                    ino: item.ino,
-                    errno: err.code,
-                    file_size: 0,
-                    generation: 0,
-                    read_size: 0,
-                    extents: Vec::new(),
-                },
-            });
+            if item.size > max_plan_bytes {
+                plans.push(DirectReadPlanContext::error_plan(item.ino, libc::EFBIG));
+                continue;
+            }
+            match self.tree.inodes.get_checked(&item.ino) {
+                Ok(Some(inode)) => plans.push(ctx.build_plan_for_inode(inode, item, id)),
+                Ok(None) => plans.push(DirectReadPlanContext::error_plan(item.ino, libc::ENOENT)),
+                Err(err) => plans.push(DirectReadPlanContext::error_plan(item.ino, err.code)),
+            }
         }
         Ok(plans)
     }
@@ -7204,17 +8916,39 @@ impl Fs {
             }
         }
 
+        if self.has_cold_pages() {
+            let inos: Vec<u64> = req.writes.iter().map(|w| w.ino).collect();
+            let missing = self.missing_cold_pages_for_inodes(&inos);
+            if !missing.is_empty() {
+                return Err(Error::page_fault_batch(missing));
+            }
+        }
+
         let pack_limit = self.pack_location_limit();
+        let cold_mode = self.limits.cold_mode();
         let mut newly_durable = BTreeSet::new();
+        let mut batch_pack_locs: HashMap<&str, PackedLocation> = HashMap::new();
         let mut packs_registered = 0usize;
         for pack in &req.packs {
             // `pack.validate()` already ran either above or off-lock before
             // entering `commit_data_batch_prevalidated`.
-            self.chunks
-                .register_direct_pack_bounded_validated(pack, pack_limit)?;
+            if cold_mode {
+                self.chunks
+                    .register_direct_pack_lru_validated(pack, pack_limit)?;
+            } else {
+                self.chunks
+                    .register_direct_pack_bounded_validated(pack, pack_limit)?;
+            }
             packs_registered += 1;
             for member in &pack.members {
                 newly_durable.insert(member.id.clone());
+                batch_pack_locs.entry(member.id.as_str()).or_insert_with(|| {
+                    PackedLocation {
+                        pack: pack.pack.clone(),
+                        offset: member.offset,
+                        len: member.len,
+                    }
+                });
             }
         }
         for digest in &req.standalone_digests {
@@ -7263,8 +8997,17 @@ impl Fs {
                 };
                 let growth = new_size.saturating_sub(old_size);
                 let logical_file_bytes = self.logical_used_after_resize(w.ino, new_size)?;
+                let packed_loc = match batch_pack_locs.get(w.digest.as_str()) {
+                    Some(loc) => Some(loc.clone()),
+                    None => self.chunks.pack_location(&w.digest)?,
+                };
                 let inode = self.mutable(w.ino)?;
                 Arc::make_mut(&mut inode.chunks).insert(w.chunk_index, w.digest.clone());
+                if let Some(loc) = packed_loc {
+                    Arc::make_mut(&mut inode.packed_chunks).insert(w.chunk_index, loc);
+                } else if inode.packed_chunks.contains_key(&w.chunk_index) {
+                    Arc::make_mut(&mut inode.packed_chunks).remove(&w.chunk_index);
+                }
                 if inode.chunk_valid_lens.contains_key(&w.chunk_index) {
                     Arc::make_mut(&mut inode.chunk_valid_lens).remove(&w.chunk_index);
                 }
@@ -7277,6 +9020,9 @@ impl Fs {
                     let keep_chunks = new_size.div_ceil(CHUNK as u64);
                     if inode.chunks.range(keep_chunks..).next().is_some() {
                         Arc::make_mut(&mut inode.chunks).retain(|idx, _| *idx < keep_chunks);
+                    }
+                    if inode.packed_chunks.range(keep_chunks..).next().is_some() {
+                        Arc::make_mut(&mut inode.packed_chunks).retain(|idx, _| *idx < keep_chunks);
                     }
                     if inode.chunk_valid_lens.range(keep_chunks..).next().is_some() {
                         Arc::make_mut(&mut inode.chunk_valid_lens)
@@ -8194,17 +9940,24 @@ impl Fs {
         // Pre-validate inode, handle, logical-bytes, and subtree quota capacities.
         // Account for an existing file target being atomically replaced so overwrites
         // do not double-charge global or subtree logical-byte quotas.
-        let (existing_size, reclaimable_existing) = existing_target
-            .and_then(|ino| self.tree.inodes.get(&ino))
-            .filter(|n| n.stat.kind == Kind::File)
-            .map(|n| (n.stat.size, if n.stat.nlink == 1 { n.stat.size } else { 0 }))
-            .unwrap_or((0, 0));
+        let (existing_size, reclaimable_existing) = match existing_target {
+            Some(ino) => {
+                let n = self.inode(ino)?;
+                if n.stat.kind == Kind::File {
+                    (n.stat.size, if n.stat.nlink == 1 { n.stat.size } else { 0 })
+                } else {
+                    (0, 0)
+                }
+            }
+            None => (0, 0),
+        };
         let needed_inodes = missing_dirs.saturating_add(1);
         if self.tree.inodes.len().saturating_add(needed_inodes) > self.limits.max_inodes
             || self.tree.next_ino.checked_add(needed_inodes as u64).is_none()
         {
             return Err(Error::new(libc::ENOSPC, "inode quota exceeded"));
         }
+        self.require_hot_pages_for_range(self.tree.next_ino, needed_inodes)?;
         if self.handles.len() >= self.limits.max_handles {
             return Err(Error::new(libc::EMFILE, "handle quota exceeded"));
         }
@@ -8225,8 +9978,23 @@ impl Fs {
 
         // All pre-validations succeeded; commit atomically.
         let pack_limit = self.pack_location_limit();
+        let cold_mode = self.limits.cold_mode();
+        let mut batch_pack_locs: HashMap<&str, PackedLocation> = HashMap::new();
         for pack in &req.packs {
-            self.chunks.register_direct_pack_bounded(pack, pack_limit)?;
+            if cold_mode {
+                self.chunks.register_direct_pack_lru(pack, pack_limit)?;
+            } else {
+                self.chunks.register_direct_pack_bounded(pack, pack_limit)?;
+            }
+            for member in &pack.members {
+                batch_pack_locs.entry(member.id.as_str()).or_insert_with(|| {
+                    PackedLocation {
+                        pack: pack.pack.clone(),
+                        offset: member.offset,
+                        len: member.len,
+                    }
+                });
+            }
         }
         let parent_ino = self.ensure_parents_s3(&normalized, id)?;
         let replaced_ino = self.inode(parent_ino)?.children.get(&leaf_name).copied();
@@ -8234,12 +10002,21 @@ impl Fs {
 
         let commit_result: Result<Stat> = (|| {
             let mut chunk_map = BTreeMap::new();
+            let mut packed_map = BTreeMap::new();
             for c in &req.chunks {
                 chunk_map.insert(c.chunk_index, c.digest.clone());
+                if let Some(loc) = batch_pack_locs.get(c.digest.as_str()) {
+                    packed_map.insert(c.chunk_index, loc.clone());
+                } else if let Some(loc) = self.chunks.pack_location(&c.digest)? {
+                    packed_map.insert(c.chunk_index, loc);
+                }
             }
             {
                 let n = self.mutable(stage_ino)?;
                 n.chunks = Arc::new(chunk_map);
+                if !packed_map.is_empty() {
+                    n.packed_chunks = Arc::new(packed_map);
+                }
                 n.stat.size = req.total_size;
                 n.stat.mode = 0o644;
                 n.acl.mode = 0o644;
@@ -8373,16 +10150,47 @@ impl Fs {
         }
 
         let pack_limit = self.pack_location_limit();
+        let cold_mode = self.limits.cold_mode();
+        let mut batch_pack_locs: HashMap<&str, PackedLocation> = HashMap::new();
         let mut packs_registered = 0usize;
         for pack in &req.packs {
-            self.chunks.register_direct_pack_bounded(pack, pack_limit)?;
+            if cold_mode {
+                self.chunks.register_direct_pack_lru(pack, pack_limit)?;
+            } else {
+                self.chunks.register_direct_pack_bounded(pack, pack_limit)?;
+            }
             packs_registered += 1;
+            for member in &pack.members {
+                batch_pack_locs.entry(member.id.as_str()).or_insert_with(|| {
+                    PackedLocation {
+                        pack: pack.pack.clone(),
+                        offset: member.offset,
+                        len: member.len,
+                    }
+                });
+            }
+        }
+        let mut resolved_packed: Vec<(u64, Option<PackedLocation>)> =
+            Vec::with_capacity(req.chunks.len());
+        for c in &req.chunks {
+            let loc = match batch_pack_locs.get(c.digest.as_str()) {
+                Some(loc) => Some(loc.clone()),
+                None => self.chunks.pack_location(&c.digest)?,
+            };
+            resolved_packed.push((c.chunk_index, loc));
         }
         {
             let stage = self.mutable(req.ino)?;
             let map = Arc::make_mut(&mut stage.chunks);
             for c in &req.chunks {
                 map.insert(c.chunk_index, c.digest.clone());
+            }
+            for (idx, loc) in resolved_packed {
+                if let Some(loc) = loc {
+                    Arc::make_mut(&mut stage.packed_chunks).insert(idx, loc);
+                } else if stage.packed_chunks.contains_key(&idx) {
+                    Arc::make_mut(&mut stage.packed_chunks).remove(&idx);
+                }
             }
         }
         self.staging_handles.insert(req.fh, now_ns());
@@ -8448,16 +10256,24 @@ impl Fs {
             });
         }
 
-        let (existing_size, reclaimable_existing) = existing_target
-            .and_then(|ino| self.tree.inodes.get(&ino))
-            .filter(|n| n.stat.kind == Kind::File)
-            .map(|n| (n.stat.size, if n.stat.nlink == 1 { n.stat.size } else { 0 }))
-            .unwrap_or((0, 0));
-        if missing_dirs > 0
-            && (self.tree.inodes.len().saturating_add(missing_dirs) > self.limits.max_inodes
-                || self.tree.next_ino.checked_add(missing_dirs as u64).is_none())
-        {
-            return Err(Error::new(libc::ENOSPC, "inode quota exceeded"));
+        let (existing_size, reclaimable_existing) = match existing_target {
+            Some(ino) => {
+                let n = self.inode(ino)?;
+                if n.stat.kind == Kind::File {
+                    (n.stat.size, if n.stat.nlink == 1 { n.stat.size } else { 0 })
+                } else {
+                    (0, 0)
+                }
+            }
+            None => (0, 0),
+        };
+        if missing_dirs > 0 {
+            if self.tree.inodes.len().saturating_add(missing_dirs) > self.limits.max_inodes
+                || self.tree.next_ino.checked_add(missing_dirs as u64).is_none()
+            {
+                return Err(Error::new(libc::ENOSPC, "inode quota exceeded"));
+            }
+            self.require_hot_pages_for_range(self.tree.next_ino, missing_dirs)?;
         }
         self.logical_file_bytes
             .saturating_sub(reclaimable_existing)
@@ -8612,7 +10428,15 @@ impl Fs {
             });
         }
 
-        let (src_size, src_chunks, src_valid_lens, src_overlays, src_overlay_groups, copied_xattrs) = {
+        let (
+            src_size,
+            src_chunks,
+            src_packed_chunks,
+            src_valid_lens,
+            src_overlays,
+            src_overlay_groups,
+            copied_xattrs,
+        ) = {
             let src = self.inode(src_ino)?;
             let mut xattrs: BTreeMap<String, Vec<u8>> = if directive == "COPY" {
                 src.xattrs
@@ -8637,6 +10461,7 @@ impl Fs {
             (
                 src.stat.size,
                 Arc::clone(&src.chunks),
+                Arc::clone(&src.packed_chunks),
                 Arc::clone(&src.chunk_valid_lens),
                 Arc::clone(&src.overlays),
                 Arc::clone(&src.overlay_groups),
@@ -8651,17 +10476,24 @@ impl Fs {
             ));
         }
 
-        let (existing_size, reclaimable_existing) = existing_target
-            .and_then(|ino| self.tree.inodes.get(&ino))
-            .filter(|n| n.stat.kind == Kind::File)
-            .map(|n| (n.stat.size, if n.stat.nlink == 1 { n.stat.size } else { 0 }))
-            .unwrap_or((0, 0));
+        let (existing_size, reclaimable_existing) = match existing_target {
+            Some(ino) => {
+                let n = self.inode(ino)?;
+                if n.stat.kind == Kind::File {
+                    (n.stat.size, if n.stat.nlink == 1 { n.stat.size } else { 0 })
+                } else {
+                    (0, 0)
+                }
+            }
+            None => (0, 0),
+        };
         let needed_inodes = missing_dirs.saturating_add(1);
         if self.tree.inodes.len().saturating_add(needed_inodes) > self.limits.max_inodes
             || self.tree.next_ino.checked_add(needed_inodes as u64).is_none()
         {
             return Err(Error::new(libc::ENOSPC, "inode quota exceeded"));
         }
+        self.require_hot_pages_for_range(self.tree.next_ino, needed_inodes)?;
         if self.handles.len() >= self.limits.max_handles {
             return Err(Error::new(libc::EMFILE, "handle quota exceeded"));
         }
@@ -8688,6 +10520,7 @@ impl Fs {
             {
                 let n = self.mutable(stage_ino)?;
                 n.chunks = src_chunks;
+                n.packed_chunks = src_packed_chunks;
                 n.chunk_valid_lens = src_valid_lens;
                 n.overlays = src_overlays;
                 n.overlay_groups = src_overlay_groups;
@@ -8782,6 +10615,7 @@ impl Fs {
         }
         let src_size = src.stat.size;
         let src_chunks = Arc::clone(&src.chunks);
+        let src_packed_chunks = Arc::clone(&src.packed_chunks);
         let src_valid_lens = Arc::clone(&src.chunk_valid_lens);
         let src_overlays = Arc::clone(&src.overlays);
         let src_overlay_groups = Arc::clone(&src.overlay_groups);
@@ -8795,6 +10629,7 @@ impl Fs {
         let logical_file_bytes = self.logical_used_after_resize(dst_ino, src_size)?;
         let dst_mut = self.mutable(dst_ino)?;
         dst_mut.chunks = src_chunks;
+        dst_mut.packed_chunks = src_packed_chunks;
         dst_mut.chunk_valid_lens = src_valid_lens;
         dst_mut.overlays = src_overlays;
         dst_mut.overlay_groups = src_overlay_groups;
@@ -8854,10 +10689,12 @@ impl Fs {
         let growth = size.saturating_sub(n.stat.size);
         let logical_file_bytes = self.logical_used_after_resize(ino, size)?;
         let mut map = (*n.chunks).clone();
+        let mut packed = (*n.packed_chunks).clone();
         let mut valid_lens = (*n.chunk_valid_lens).clone();
         let shrinking = size < n.stat.size;
         if shrinking {
             map.retain(|idx, _| *idx * (CHUNK as u64) < size);
+            packed.retain(|idx, _| *idx * (CHUNK as u64) < size);
             valid_lens.retain(|idx, _| *idx * (CHUNK as u64) < size);
             if size % CHUNK as u64 != 0 {
                 let index = size / CHUNK as u64;
@@ -8868,10 +10705,10 @@ impl Fs {
                         let bytes = self.extent_bytes(n, index, tail)?;
                         let hash = self.store_chunk(&bytes, &map, &mut reclaimed)?;
                         map.insert(index, hash);
+                        packed.remove(&index);
                         valid_lens.remove(&index);
                     } else if self
-                        .chunks
-                        .pack_location(hash)?
+                        .inode_chunk_pack_location(n, index, hash)?
                         .map(|loc| loc.len as usize <= tail)
                         .unwrap_or(false)
                     {
@@ -8890,10 +10727,13 @@ impl Fs {
                             .min(tail as u32);
                         valid_lens.insert(index, clamped);
                     } else {
-                        let bytes = self.chunks.get(hash)?;
+                        let bytes = self
+                            .chunks
+                            .get_with_location(hash, n.packed_chunks.get(&index))?;
                         if tail < bytes.len() {
                             let hash = self.store_chunk(&bytes[..tail], &map, &mut reclaimed)?;
                             map.insert(index, hash);
+                            packed.remove(&index);
                             valid_lens.remove(&index);
                         }
                     }
@@ -8903,6 +10743,7 @@ impl Fs {
         let n = self.mutable(ino)?;
         n.stat.size = size;
         n.chunks = Arc::new(map);
+        n.packed_chunks = Arc::new(packed);
         n.chunk_valid_lens = Arc::new(valid_lens);
         if shrinking && !n.overlays.is_empty() {
             Arc::make_mut(&mut n.overlays).retain(|index, _| *index < size / CHUNK as u64);
@@ -9189,7 +11030,7 @@ impl Fs {
                 let mut whiteout = Inode::new(wino, Kind::Char, 0, id);
                 whiteout.parent = sp;
                 whiteout.name = sn.to_owned();
-                self.tree.inodes.insert(wino, Arc::new(whiteout));
+                self.tree.inodes.insert_checked(wino, Arc::new(whiteout))?;
                 self.mark_range(wino);
                 let source_parent = self.mutable(sp)?;
                 source_parent.dirent_cookie_assign(sn)?;
@@ -9210,11 +11051,13 @@ impl Fs {
         }
         // The whiteout inode is created in the source directory after the
         // move; refuse up front instead of leaving a half-applied rename.
-        if flags & 4 != 0
-            && (self.tree.inodes.len() >= self.limits.max_inodes
-                || self.tree.next_ino.checked_add(1).is_none())
-        {
-            return Err(Error::new(libc::ENOSPC, "inode quota exceeded"));
+        if flags & 4 != 0 {
+            if self.tree.inodes.len() >= self.limits.max_inodes
+                || self.tree.next_ino.checked_add(1).is_none()
+            {
+                return Err(Error::new(libc::ENOSPC, "inode quota exceeded"));
+            }
+            self.require_hot_page(self.tree.next_ino.max(2))?;
         }
         let (sp, sn) = self.parent(source, id)?;
         let (tp, tn) = self.parent(target, id)?;
@@ -9235,11 +11078,13 @@ impl Fs {
         if flags & !7 != 0 || flags == 3 || flags & 6 == 6 {
             return Err(Error::new(libc::EINVAL, "unsupported rename flags"));
         }
-        if flags & 4 != 0
-            && (self.tree.inodes.len() >= self.limits.max_inodes
-                || self.tree.next_ino.checked_add(1).is_none())
-        {
-            return Err(Error::new(libc::ENOSPC, "inode quota exceeded"));
+        if flags & 4 != 0 {
+            if self.tree.inodes.len() >= self.limits.max_inodes
+                || self.tree.next_ino.checked_add(1).is_none()
+            {
+                return Err(Error::new(libc::ENOSPC, "inode quota exceeded"));
+            }
+            self.require_hot_page(self.tree.next_ino.max(2))?;
         }
         Self::validate_entry_name(old_name)?;
         Self::validate_entry_name(new_name)?;
@@ -9518,7 +11363,15 @@ impl Fs {
     fn live_chunk_set(
         tree: &Tree,
         snapshots: &BTreeMap<String, Snapshot>,
-    ) -> (BTreeSet<String>, u32) {
+    ) -> Result<(BTreeSet<String>, u32)> {
+        if tree.inodes.has_cold_pages()
+            || snapshots.values().any(|s| s.tree.inodes.has_cold_pages())
+        {
+            return Err(Error::new(
+                libc::EOPNOTSUPP,
+                "legacy full-inode chunk walk unsupported with cold pages; use cold_safe_live_pack_digests",
+            ));
+        }
         if snapshots.is_empty() {
             let mut schema = CHECKPOINT_SCHEMA_BASE;
             let mut hashes = BTreeSet::new();
@@ -9527,7 +11380,7 @@ impl Fs {
                     visit_live_inode(inode, &mut schema, &mut hashes);
                 }
             }
-            return (hashes, schema);
+            return Ok((hashes, schema));
         }
         let mut trees = Vec::with_capacity(1 + snapshots.len());
         trees.push(tree);
@@ -9545,7 +11398,7 @@ impl Fs {
         snapshots: &BTreeMap<String, Snapshot>,
         _segment_inodes: usize,
         parallel: usize,
-    ) -> (BTreeSet<String>, u32) {
+    ) -> Result<(BTreeSet<String>, u32)> {
         let mut trees = Vec::with_capacity(1 + snapshots.len());
         trees.push(tree);
         trees.extend(snapshots.values().map(|snapshot| snapshot.tree.as_ref()));
@@ -9554,9 +11407,15 @@ impl Fs {
     fn live_chunk_set_for_trees_parallel(
         trees: &[&Tree],
         parallel: usize,
-    ) -> (BTreeSet<String>, u32) {
+    ) -> Result<(BTreeSet<String>, u32)> {
+        if trees.iter().any(|t| t.inodes.has_cold_pages()) {
+            return Err(Error::new(
+                libc::EOPNOTSUPP,
+                "legacy full-inode chunk walk unsupported with cold pages; use cold_safe_live_pack_digests",
+            ));
+        }
         if trees.is_empty() {
-            return (BTreeSet::new(), CHECKPOINT_SCHEMA_BASE);
+            return Ok((BTreeSet::new(), CHECKPOINT_SCHEMA_BASE));
         }
         let parallel = parallel.clamp(1, 32);
         if trees.len() == 1 {
@@ -9569,7 +11428,7 @@ impl Fs {
                         visit_live_inode(inode, &mut schema, &mut hashes);
                     }
                 }
-                return (hashes, schema);
+                return Ok((hashes, schema));
             }
             let workers = parallel.min(pages.len());
             let shards: Vec<(BTreeSet<String>, u32)> = std::thread::scope(|scope| {
@@ -9602,7 +11461,7 @@ impl Fs {
                 hashes.append(&mut shard);
                 schema = schema.max(shard_schema);
             }
-            return (hashes, schema);
+            return Ok((hashes, schema));
         }
 
         let mut page_ids = Vec::with_capacity(trees[0].inodes.page_count());
@@ -9657,7 +11516,7 @@ impl Fs {
                     &mut hashes,
                 );
             }
-            return (hashes, schema);
+            return Ok((hashes, schema));
         }
         let workers = parallel.min(page_ids.len());
         let shards: Vec<(BTreeSet<String>, u32)> = std::thread::scope(|scope| {
@@ -9697,10 +11556,81 @@ impl Fs {
             hashes.append(&mut shard);
             schema = schema.max(shard_schema);
         }
-        (hashes, schema)
+        Ok((hashes, schema))
     }
-    fn checkpoint_chunks(&self) -> (BTreeSet<String>, u32) {
+    fn checkpoint_chunks(&self) -> Result<(BTreeSet<String>, u32)> {
         Self::live_chunk_set(&self.tree, &self.snapshots)
+    }
+
+    /// Public guarded full-inode chunk walk; fails closed with `EOPNOTSUPP`
+    /// whenever cold pages are present so callers cannot silently omit cold chunks.
+    pub fn live_chunk_set_checked(&self) -> Result<(BTreeSet<String>, u32)> {
+        Self::live_chunk_set(&self.tree, &self.snapshots)
+    }
+
+    /// Cold-safe live pack/chunk digest collector for Data GC: combines hot
+    /// pages' chunks/inline packs with sharded `DTFSPR01` pack summaries
+    /// (`metadata/pr/*`, local NVMe first) and legacy inline `ColdPageRef::pack_digests`
+    /// WITHOUT loading any cold page (`metadata/pg/*`) from BOS or local NVMe.
+    pub fn cold_safe_live_pack_digests(&self) -> Result<HashSet<String>> {
+        let mut live = HashSet::new();
+        let mut pr_shards: BTreeSet<(u64, String)> = BTreeSet::new();
+        let mut collect_tree = |tree: &Tree| -> Result<()> {
+            for page in tree.inodes.pages() {
+                for inode in page.values() {
+                    for (chunk_idx, chunk_hash) in inode.chunks.iter() {
+                        if let Some(loc) = inode.packed_chunks.get(chunk_idx) {
+                            live.insert(loc.pack.clone());
+                        } else {
+                            live.insert(chunk_hash.clone());
+                            if let Some(loc) = self.chunks.pack_location(chunk_hash)? {
+                                live.insert(loc.pack);
+                            }
+                        }
+                    }
+                    for ov in inode.overlays.values().chain(inode.overlay_groups.values()) {
+                        live.insert(ov.clone());
+                        if let Some(loc) = self.chunks.pack_location(ov)? {
+                            live.insert(loc.pack);
+                        }
+                    }
+                }
+            }
+            let cold_dir = tree.inodes.cold_directory();
+            cold_dir.for_each_pack_digest(|d| {
+                live.insert(d.to_owned());
+            });
+            if tree.inodes.has_cold_pages() {
+                for pair in cold_dir.all_pack_shard_digests() {
+                    pr_shards.insert(pair);
+                }
+            }
+            Ok(())
+        };
+        collect_tree(&self.tree)?;
+        for snap in self.snapshots.values() {
+            collect_tree(&snap.tree)?;
+        }
+        for vtree in self.volatile_snapshot_trees.values() {
+            collect_tree(vtree)?;
+        }
+        if !pr_shards.is_empty() {
+            let parallel = match self.limits.checkpoint_segment_parallel as usize {
+                0 => 8,
+                configured => configured.min(16),
+            };
+            collect_pack_shard_digests_off_lock(&self.chunks, &pr_shards, parallel, &mut live)?;
+        }
+        let mut pins = BTreeSet::new();
+        self.extend_live_pins(&mut pins);
+        self.durable_chunks.extend_into(&mut pins);
+        for d in pins {
+            if let Some(loc) = self.chunks.pack_location(&d)? {
+                live.insert(loc.pack);
+            }
+            live.insert(d);
+        }
+        Ok(live)
     }
 
     fn checkpoint_page_delta(&self, cache_frames: bool) -> Option<PreparedPageDelta> {
@@ -9841,7 +11771,7 @@ impl Fs {
                 configured => configured.min(32),
             };
             let (live, schema) =
-                Self::live_chunk_set_parallel(&self.tree, &self.snapshots, width, parallel);
+                Self::live_chunk_set_parallel(&self.tree, &self.snapshots, width, parallel)?;
             let mut pins = BTreeSet::new();
             self.extend_live_pins(&mut pins);
             self.chunks
@@ -9873,6 +11803,58 @@ impl Fs {
         })
     }
 
+    fn capture_v3_checkpoint(&self) -> PreparedV3Checkpoint {
+        let dirty_pages = self.tree.inodes.snapshot_dirty_pages();
+        let deleted_pages = self.tree.inodes.deleted_page_ids();
+        let mut affected_dirs: BTreeSet<u64> = BTreeSet::new();
+        if self.published_v3_dirs.is_empty() {
+            affected_dirs.extend(self.tree.inodes.all_dir_ids());
+        }
+        for &(pid, _, _) in &dirty_pages {
+            affected_dirs.insert(ColdPageDirectory::dir_id_for_page(pid));
+        }
+        for &pid in &deleted_pages {
+            affected_dirs.insert(ColdPageDirectory::dir_id_for_page(pid));
+        }
+        let mut affected_dir_existing = BTreeMap::new();
+        let mut affected_dir_pack_shards = BTreeMap::new();
+        for dir_id in affected_dirs {
+            let cold_dir = self.tree.inodes.cold_directory();
+            let pack_shards = cold_dir.dir_pack_shards(dir_id);
+            let mut entries = cold_dir.dir_entries_lean(dir_id);
+            self.tree
+                .inodes
+                .for_each_clean_hot_backing_in_dir(dir_id, |pid, backing| {
+                    let shard_id = page_codec::pack_shard_id_for_page(pid);
+                    if pack_shards.contains_key(&shard_id) && !backing.pack_digests.is_empty() {
+                        let mut lean = backing.clone();
+                        lean.pack_digests.clear();
+                        entries.insert(pid, lean);
+                    } else {
+                        entries.insert(pid, backing.clone());
+                    }
+                });
+            affected_dir_existing.insert(dir_id, entries);
+            affected_dir_pack_shards.insert(dir_id, pack_shards);
+        }
+        PreparedV3Checkpoint {
+            generation: self.tree.generation,
+            next_ino: self.tree.next_ino,
+            root: self.tree.root,
+            total_inodes: self.tree.inodes.len() as u64,
+            logical_file_bytes: self.logical_file_bytes,
+            dirty_pages,
+            deleted_pages,
+            affected_dir_existing,
+            affected_dir_pack_shards,
+            existing_dir_blocks: self.published_v3_dirs.clone(),
+            snapshots: self.snapshots.clone(),
+            quotas: self.quotas.clone(),
+            list_limits: self.list_limits.clone(),
+            metadata_store_bytes: self.limits.metadata_store_bytes,
+        }
+    }
+
     pub fn prepare_checkpoint(&mut self) -> Result<Option<PreparedCheckpoint>> {
         if self.durable_generation == self.tree.generation {
             return Ok(None);
@@ -9897,6 +11879,68 @@ impl Fs {
             .saturating_sub(self.limits.hot_bytes)
             .saturating_sub(self.limits.inflight_bytes)
             .saturating_sub(self.limits.metadata_bytes);
+        if self.limits.cold_mode() {
+            let v3 = self.capture_v3_checkpoint();
+            let v3_outcome = Arc::new(OnceLock::new());
+            self.pending_checkpoint = Arc::default();
+            self.pending_live = None;
+            self.pending_frozen = None;
+            self.pending_capture = CheckpointCapture::Full;
+            self.page_edits = None;
+            self.pending_head = None;
+            self.pending_segments = None;
+            self.pending_v3_outcome = Some(Arc::clone(&v3_outcome));
+            self.checkpoint_dirty_since_ns = Some(0);
+            self.pending_bytes.store(0, Ordering::Relaxed);
+            let backend_name = self.chunks.backend().name();
+            let max_upload_lanes =
+                if backend_name == "sharded" || backend_name.starts_with("multi-bucket") {
+                    SHARDED_CHECKPOINT_UPLOAD_LANES
+                } else {
+                    MAX_CHECKPOINT_UPLOAD_LANES
+                };
+            let upload_lanes = (upload_headroom / CHECKPOINT_UPLOAD_SCRATCH_BYTES)
+                .clamp(1, max_upload_lanes as u64) as usize;
+            let group_upload_lanes = (upload_headroom / GROUP_UPLOAD_SCRATCH_BYTES)
+                .clamp(1, MAX_GROUP_UPLOAD_LANES as u64)
+                as usize;
+            let segment_parallel = {
+                let configured = self.limits.checkpoint_segment_parallel as usize;
+                if configured == 0 {
+                    upload_lanes.min(8)
+                } else {
+                    configured
+                }
+            };
+            return Ok(Some(PreparedCheckpoint {
+                chunks: self.chunks.clone(),
+                generation: self.tree.generation,
+                next_ino: self.tree.next_ino,
+                fence: self.fence.clone(),
+                full: None,
+                durable: self.durable_chunks.snapshot_for_checkpoint(),
+                max_bytes: self.limits.metadata_bytes as usize,
+                upload_lanes,
+                group_upload_lanes,
+                group_packs: self.limits.checkpoint_group_packs,
+                short_base_packs: self.limits.volatile_raw_extents,
+                compress_metadata: self.limits.checkpoint_compression,
+                delta: None,
+                published_head: None,
+                live_slot: None,
+                inflight_metadata: None,
+                segmented: false,
+                segment_inodes: self.limits.checkpoint_segment_inodes.max(1) as usize,
+                segment_parallel,
+                range_gen: Arc::new(BTreeMap::new()),
+                published_segments: None,
+                segments_outcome: None,
+                pending_bytes: self.pending_bytes.clone(),
+                incremental_breadcrumb,
+                v3: Some(v3),
+                v3_outcome: Some(v3_outcome),
+            }));
+        }
         let sparse_headroom = CHECKPOINT_DELTA_HEADROOM_BYTES
             + CHECKPOINT_DELTA_INDEX_BYTES
             + CHECKPOINT_UPLOAD_SCRATCH_BYTES;
@@ -10046,6 +12090,8 @@ impl Fs {
             segments_outcome,
             pending_bytes: self.pending_bytes.clone(),
             incremental_breadcrumb,
+            v3: None,
+            v3_outcome: None,
         }))
     }
     pub fn finish_checkpoint(&mut self, generation: u64, success: bool) {
@@ -10099,6 +12145,13 @@ impl Fs {
             None => completed,
         };
         let capture = std::mem::take(&mut self.pending_capture);
+        let pending_v3_slot = self.pending_v3_outcome.take();
+        let v3_outcome = pending_v3_slot
+            .as_ref()
+            .and_then(|slot| slot.get().cloned());
+        if let Some(slot) = pending_v3_slot {
+            deferred.push(Box::new(slot));
+        }
         let pending_head_slot = self.pending_head.take();
         let head = pending_head_slot
             .as_ref()
@@ -10107,6 +12160,59 @@ impl Fs {
             deferred.push(Box::new(slot));
         }
         let remaining_since = self.checkpoint_dirty_since_ns.take().unwrap_or(0);
+        if let Some(outcome) = v3_outcome {
+            if success {
+                for (page_id, expected_page_gen, cold_ref) in outcome.persisted_pages {
+                    self.tree
+                        .inodes
+                        .mark_page_persisted(page_id, expected_page_gen, cold_ref);
+                }
+                self.tree
+                    .inodes
+                    .mark_deleted_pages_persisted(&outcome.deleted_pages);
+                self.tree
+                    .inodes
+                    .apply_persisted_pack_shards(&outcome.pack_shards);
+                self.published_v3_dirs = outcome.dir_blocks;
+                self.note_retained_root(outcome.root_digest);
+                let dropped = self.durable_chunks.record_checkpoint_durable(
+                    outcome.dirty_digests,
+                    generation,
+                    now_ns(),
+                );
+                if !dropped.is_empty() {
+                    deferred.push(Box::new(dropped));
+                }
+                self.durable_generation = self.durable_generation.max(generation);
+                self.snapshot_local_only.retain(|name, mark| {
+                    mark.generation > self.durable_generation
+                        && self.snapshots.contains_key(name)
+                });
+                if self.durable_generation == self.tree.generation {
+                    self.dirty_since_ns = 0;
+                } else if remaining_since != 0 {
+                    self.dirty_since_ns = remaining_since;
+                }
+                // Immediately reclaim excess clean hot pages down to hot_inode_pages_max
+                // and defer dropping evicted 4096-inode maps until after fs.lock() releases.
+                let evicted_pages = self.evict_cold_pages_deferred();
+                if !evicted_pages.is_empty() {
+                    deferred.push(Box::new(evicted_pages));
+                }
+            }
+            deferred.push(Box::new(completed));
+            if let Some(segments_outcome) = segments_outcome {
+                deferred.push(Box::new(segments_outcome));
+            }
+            if let Some(head) = head {
+                deferred.push(Box::new(head));
+            }
+            return if deferred.is_empty() {
+                None
+            } else {
+                Some(Box::new(deferred))
+            };
+        }
         if success && (capture == CheckpointCapture::Full || head.is_some()) {
             if let Some(ref h) = head {
                 self.note_retained_root(h.digest.clone());
@@ -10130,8 +12236,20 @@ impl Fs {
             match capture {
                 CheckpointCapture::Full => {
                     if !deferred_missing {
-                        let old = self.durable_chunks.replace_full(completed, generation);
-                        deferred.push(Box::new(old));
+                        if self.durable_chunks.is_bounded() {
+                            let dropped = self.durable_chunks.record_checkpoint_durable(
+                                completed.iter().cloned(),
+                                generation,
+                                now_ns(),
+                            );
+                            if !dropped.is_empty() {
+                                deferred.push(Box::new(dropped));
+                            }
+                            deferred.push(Box::new(completed));
+                        } else {
+                            let old = self.durable_chunks.replace_full(completed, generation);
+                            deferred.push(Box::new(old));
+                        }
                         self.sparse_folds = 0;
                     } else {
                         deferred.push(Box::new(completed));
@@ -10208,7 +12326,7 @@ impl Fs {
             &self.snapshots,
             segment_inodes,
             if parallel == 0 { 8 } else { parallel },
-        );
+        )?;
         self.pending_capture_pins
             .insert(name.to_string(), Arc::new(pins));
         Ok(())
@@ -10470,6 +12588,7 @@ impl Fs {
         }
         let mut n = node.as_ref().clone();
         let mut map = (*n.chunks).clone();
+        let mut packed = (*n.packed_chunks).clone();
         let mut overlays = (*n.overlays).clone();
         let mut groups = n.overlay_groups.clone();
         for (index, digest) in chunks {
@@ -10477,10 +12596,12 @@ impl Fs {
                 return Err(Error::new(libc::EINVAL, "invalid overlay chunk digest"));
             }
             map.insert(*index, digest.clone());
+            packed.remove(index);
             overlays.remove(index);
             remove_groups(&mut groups, *index, *index);
         }
         n.chunks = Arc::new(map);
+        n.packed_chunks = Arc::new(packed);
         n.overlays = Arc::new(overlays);
         n.overlay_groups = groups;
         n.stat.size = n.stat.size.max(size);
@@ -11024,7 +13145,7 @@ impl Fs {
             return Err(Error::new(libc::EBUSY, "cannot remove namespace root"));
         }
         let budget = max_ops.max(1);
-        let Some(parent_node) = self.tree.inodes.get(&parent_ino) else {
+        let Some(parent_node) = self.tree.inodes.get_checked(&parent_ino)? else {
             return Ok(RemoveTreeProgress::Done { removed: 0 });
         };
         match parent_node.children.get(name).copied() {
@@ -11113,8 +13234,9 @@ impl Fs {
             }
         }
     }
-    pub fn lseek(&self, ino: u64, offset: u64, whence: i32) -> Result<u64> {
-        let n = self.inode(ino)?;
+    /// Pure `SEEK_DATA` / `SEEK_HOLE` evaluation on a resident or cold-decoded
+    /// `Inode` so cold `lseek` RPCs do not promote 4,096-inode pages.
+    pub fn lseek_inode(n: &Inode, offset: u64, whence: i32) -> Result<u64> {
         if offset >= n.stat.size {
             return Err(Error::new(libc::ENXIO, "seek past EOF"));
         }
@@ -11144,6 +13266,9 @@ impl Fs {
             }
             _ => Err(Error::new(libc::EINVAL, "unsupported seek mode")),
         }
+    }
+    pub fn lseek(&self, ino: u64, offset: u64, whence: i32) -> Result<u64> {
+        Self::lseek_inode(self.inode(ino)?, offset, whence)
     }
     pub fn fallocate(
         &mut self,
@@ -11201,6 +13326,7 @@ impl Fs {
             ));
         }
         let mut map = (*n.chunks).clone();
+        let mut packed = (*n.packed_chunks).clone();
         let mut valid_lens = (*n.chunk_valid_lens).clone();
         let mut overlays = (*n.overlays).clone();
         let mut groups = n.overlay_groups.clone();
@@ -11215,6 +13341,7 @@ impl Fs {
             let high = stop.saturating_sub(start).min(CHUNK as u64) as usize;
             if low == 0 && (high == CHUNK || start + high as u64 == size) {
                 map.remove(&idx);
+                packed.remove(&idx);
                 valid_lens.remove(&idx);
                 overlays.remove(&idx);
                 removed += remove_groups(&mut groups, idx, idx);
@@ -11234,6 +13361,7 @@ impl Fs {
                     block[low..high].fill(0);
                     let hash = self.store_chunk(&block, &map, &mut reclaimed)?;
                     map.insert(idx, hash);
+                    packed.remove(&idx);
                     valid_lens.remove(&idx);
                     overlays.remove(&idx);
                     removed += remove_groups(&mut groups, idx, idx);
@@ -11248,6 +13376,7 @@ impl Fs {
         let logical_file_bytes = self.logical_used_after_resize(ino, new_size)?;
         let n = self.mutable(ino)?;
         n.chunks = Arc::new(map);
+        n.packed_chunks = Arc::new(packed);
         n.chunk_valid_lens = Arc::new(valid_lens);
         n.overlays = Arc::new(overlays);
         n.overlay_groups = groups;
@@ -11310,7 +13439,9 @@ impl Fs {
         }
     }
     /// Associated-function alias for [`derive_live_backend_data_keys_off_lock`].
-    pub fn derive_live_backend_data_keys_off_lock(snap: &LiveDataSnapshot) -> BTreeSet<String> {
+    pub fn derive_live_backend_data_keys_off_lock(
+        snap: &LiveDataSnapshot,
+    ) -> Result<BTreeSet<String>> {
         derive_live_backend_data_keys_off_lock(snap)
     }
     /// Associated-function alias for [`gc_local_from_snapshot`].
@@ -11321,10 +13452,29 @@ impl Fs {
     /// currently reachable from the live tree, snapshots, durable root,
     /// in-flight checkpoints, open handles, and read leases.
     pub fn live_backend_data_keys(&self) -> Result<BTreeSet<String>> {
-        let mut digests = self.checkpoint_chunks().0;
+        if self.has_cold_pages() || self.snapshots.values().any(|s| s.tree.inodes.has_cold_pages())
+        {
+            let mut keys = BTreeSet::new();
+            for d in self.cold_safe_live_pack_digests()? {
+                if d.starts_with("group-packs/") || d.starts_with("chunks/") {
+                    keys.insert(d);
+                } else {
+                    keys.insert(format!("group-packs/{d}"));
+                    keys.insert(format!("chunks/{d}"));
+                }
+            }
+            return Ok(keys);
+        }
+        let mut digests = self.checkpoint_chunks()?.0;
         self.extend_live_pins(&mut digests);
         self.durable_chunks.extend_into(&mut digests);
-        self.backend_data_keys_for_digests(&digests)
+        let mut keys = self.backend_data_keys_for_digests(&digests)?;
+        for inode in Self::checkpoint_nodes(&self.tree, &self.snapshots) {
+            for loc in inode.packed_chunks.values() {
+                keys.insert(format!("group-packs/{}", loc.pack));
+            }
+        }
+        Ok(keys)
     }
     /// Resolve an explicit set of chunk digests (such as live volatile kernel
     /// snapshots) into backend object keys (`chunks/<id>` and
@@ -11408,7 +13558,22 @@ impl Fs {
         if !self.chunks.has_local_or_volatile_data() {
             return Ok(0);
         }
-        let mut live = self.checkpoint_chunks().0;
+        let mut live = if self.has_cold_pages()
+            || self.snapshots.values().any(|s| s.tree.inodes.has_cold_pages())
+        {
+            let mut set = BTreeSet::new();
+            for page in self.tree.inodes.pages() {
+                for inode in page.values() {
+                    set.extend(inode.chunk_hashes().cloned());
+                }
+            }
+            for d in self.cold_safe_live_pack_digests()? {
+                set.insert(d);
+            }
+            set
+        } else {
+            self.checkpoint_chunks()?.0
+        };
         self.extend_live_pins(&mut live);
         live.extend(staged.cloned());
         self.chunks.prune_volatile(|id| live.contains(id))?;
@@ -11430,8 +13595,10 @@ impl Fs {
             // once and cache in the slot persist reads later.
             if slot.get().is_none() {
                 if let Some(frozen) = &self.pending_frozen {
-                    let (set, _schema) = Fs::live_chunk_set(&frozen.tree, &frozen.snapshots);
-                    let _ = slot.set(Arc::new(set));
+                    if let Ok((set, _schema)) = Fs::live_chunk_set(&frozen.tree, &frozen.snapshots)
+                    {
+                        let _ = slot.set(Arc::new(set));
+                    }
                 }
             }
             if let Some(set) = slot.get() {
@@ -13132,7 +15299,7 @@ mod checkpoint_lag_tests {
         println!("fixture build: {:?}", build_started.elapsed());
 
         let started = Instant::now();
-        let (live, schema) = fs.checkpoint_chunks();
+        let (live, schema) = fs.checkpoint_chunks().unwrap();
         println!(
             "checkpoint_chunks: {:?} live={} schema={}",
             started.elapsed(),
@@ -16065,7 +18232,7 @@ mod direct_v02_tests {
         // Snapshot inputs under `&self`, then compare off-lock derivation against `live_backend_data_keys()`.
         let snap = fs.snapshot_live_data_inputs();
         assert_eq!(snap.tree_generation, fs.tree_generation());
-        let off_lock_keys = derive_live_backend_data_keys_off_lock(&snap);
+        let off_lock_keys = derive_live_backend_data_keys_off_lock(&snap).unwrap();
         let on_lock_keys = fs.live_backend_data_keys().unwrap();
         assert_eq!(off_lock_keys, on_lock_keys);
         assert!(off_lock_keys.contains(&format!("group-packs/{pack_id}")));
@@ -16075,13 +18242,16 @@ mod direct_v02_tests {
         let gen_at_snap = snap.tree_generation;
         fs.unlink_at(1, "p5.bin", false, &root).unwrap();
         assert_ne!(fs.tree_generation(), gen_at_snap);
-        assert_eq!(derive_live_backend_data_keys_off_lock(&snap), on_lock_keys);
+        assert_eq!(
+            derive_live_backend_data_keys_off_lock(&snap).unwrap(),
+            on_lock_keys
+        );
 
         // Extra staged_chunks on `snap` are included in off-lock keys.
         let mut snap_with_staged = snap;
         let extra = digest(b"extra-staged-chunk");
         snap_with_staged.staged_chunks.push(extra.clone());
-        let with_staged = derive_live_backend_data_keys_off_lock(&snap_with_staged);
+        let with_staged = derive_live_backend_data_keys_off_lock(&snap_with_staged).unwrap();
         assert!(with_staged.contains(&format!("chunks/{extra}")));
 
         drop(lease);

@@ -43,17 +43,38 @@ struct PooledConn {
 
 #[derive(Default)]
 struct DirtyTracker {
-    /// Monotonic per-inode write generation incremented on every write attempt.
+    /// Global monotonic write sequence ensuring every write gets a strictly unique generation
+    /// even after `write_gens[ino]` is pruned on flush/discard.
+    next_gen: u64,
+    /// Active per-inode write generation (pruned whenever an inode is clean and has no
+    /// in-flight writes, preventing unbounded memory growth across 10M+ files).
     write_gens: HashMap<u64, u64>,
+    /// Active in-flight `OP_WRITE` counts per inode.
+    inflight_writes: HashMap<u64, u32>,
     /// Dirty inodes mapped to the generation at which they were marked dirty.
     dirty: HashMap<u64, u64>,
 }
 
 impl DirtyTracker {
-    fn bump_write_gen(&mut self, ino: u64) -> u64 {
-        let entry = self.write_gens.entry(ino).or_insert(0);
-        *entry = entry.saturating_add(1);
-        *entry
+    fn begin_write(&mut self, ino: u64) -> u64 {
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        let gen = self.next_gen;
+        self.write_gens.insert(ino, gen);
+        *self.inflight_writes.entry(ino).or_insert(0) += 1;
+        gen
+    }
+
+    fn end_write(&mut self, ino: u64) {
+        if let Some(cnt) = self.inflight_writes.get_mut(&ino) {
+            if *cnt <= 1 {
+                self.inflight_writes.remove(&ino);
+                if !self.dirty.contains_key(&ino) {
+                    self.write_gens.remove(&ino);
+                }
+            } else {
+                *cnt -= 1;
+            }
+        }
     }
 
     fn mark_dirty(&mut self, ino: u64, gen: u64) {
@@ -78,6 +99,9 @@ impl DirtyTracker {
         let current_gen = self.write_gens.get(&ino).copied().unwrap_or(0);
         if current_gen == expected_gen {
             self.dirty.remove(&ino);
+            if !self.inflight_writes.contains_key(&ino) {
+                self.write_gens.remove(&ino);
+            }
         }
     }
 
@@ -85,6 +109,46 @@ impl DirtyTracker {
         for &(ino, expected_gen) in snapshot {
             self.clear_inode_if_unchanged(ino, expected_gen);
         }
+    }
+
+    fn shrink_if_sparse(&mut self) {
+        let dirty = &self.dirty;
+        let inflight = &self.inflight_writes;
+        if self.write_gens.len() > dirty.len().saturating_add(inflight.len()).saturating_add(256) {
+            self.write_gens
+                .retain(|k, _| dirty.contains_key(k) || inflight.contains_key(k));
+        }
+        if self.write_gens.capacity() > 1024
+            && self.write_gens.len().saturating_mul(4) < self.write_gens.capacity()
+        {
+            let target = self.write_gens.len().max(256);
+            self.write_gens.shrink_to(target);
+        }
+        if self.dirty.capacity() > 1024 && self.dirty.len().saturating_mul(4) < self.dirty.capacity()
+        {
+            let target = self.dirty.len().max(256);
+            self.dirty.shrink_to(target);
+        }
+        if self.inflight_writes.capacity() > 256
+            && self.inflight_writes.len().saturating_mul(4) < self.inflight_writes.capacity()
+        {
+            let target = self.inflight_writes.len().max(64);
+            self.inflight_writes.shrink_to(target);
+        }
+    }
+}
+
+struct InflightDtf1WriteGuard<'a> {
+    tracker: &'a StdMutex<DirtyTracker>,
+    ino: u64,
+}
+
+impl Drop for InflightDtf1WriteGuard<'_> {
+    fn drop(&mut self) {
+        self.tracker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .end_write(self.ino);
     }
 }
 
@@ -217,7 +281,11 @@ impl Dtf1DataClient {
                 .dirty_inos
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .bump_write_gen(ino);
+                .begin_write(ino);
+            let _inflight_guard = InflightDtf1WriteGuard {
+                tracker: &self.dirty_inos,
+                ino,
+            };
 
             let reply = self
                 .call_pooled(OP_WRITE, ino, 0, cursor, size_field, flags, chunk, IO_TIMEOUT)
@@ -461,6 +529,14 @@ impl Dtf1DataClient {
             Err(e) if e.code == libc::EINVAL || e.code == libc::ENOSYS => Ok((0, 0)),
             Err(e) => Err(e),
         }
+    }
+
+    /// Periodic low-overhead maintenance: prunes stale write generations and shrinks sparse maps.
+    pub fn run_maintenance(&self) {
+        self.dirty_inos
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .shrink_if_sparse();
     }
 
     /// Clean mount shutdown flush (`OP_ENDMOUNT(28)`).
@@ -1243,5 +1319,52 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn dirty_tracker_prunes_write_gens_across_high_churn_flush_and_discard() {
+        let mut tracker = DirtyTracker::default();
+        for ino in 1..=20_000u64 {
+            let gen = tracker.begin_write(ino);
+            tracker.mark_dirty(ino, gen);
+            tracker.end_write(ino);
+            if ino % 3 == 0 {
+                let snap = tracker.snapshot_inode(ino);
+                tracker.clear_inode_if_unchanged(ino, snap);
+            } else {
+                // Simulate flush-all or discard cleanup.
+                let snap = tracker.snapshot_inode(ino);
+                tracker.clear_inode_if_unchanged(ino, snap);
+            }
+        }
+        assert!(tracker.dirty.is_empty());
+        assert!(
+            tracker.write_gens.is_empty(),
+            "write_gens must not leak entries after clean flush/discard, got {}",
+            tracker.write_gens.len()
+        );
+        assert!(tracker.inflight_writes.is_empty());
+
+        // Trigger bulk growth then shrink_if_sparse() to verify HashMap capacity returns to OS.
+        for ino in 1..=4_096u64 {
+            let g = tracker.begin_write(ino);
+            tracker.mark_dirty(ino, g);
+            tracker.end_write(ino);
+        }
+        let all = tracker.snapshot_all_dirty();
+        tracker.clear_all_if_unchanged(&all);
+        tracker.shrink_if_sparse();
+        assert!(tracker.dirty.is_empty());
+        assert!(tracker.write_gens.is_empty());
+        assert!(
+            tracker.write_gens.capacity() <= 512,
+            "write_gens capacity must shrink when sparse, got {}",
+            tracker.write_gens.capacity()
+        );
+        assert!(
+            tracker.dirty.capacity() <= 512,
+            "dirty capacity must shrink when sparse, got {}",
+            tracker.dirty.capacity()
+        );
     }
 }

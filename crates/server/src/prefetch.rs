@@ -558,6 +558,7 @@ struct Cursor {
     mount: u64,
     uid: u32,
     gid: u32,
+    #[allow(dead_code)]
     budget: Budget,
     want_hot: bool,
     queue: VecDeque<u64>,
@@ -1705,7 +1706,7 @@ mod tests {
         // uninitialized hot phase.
         let fixture = fixture();
         note_minutes(&fixture, fixture.a, &[55, 56, 57]);
-        let root = seed_wide_tree(&fixture);
+        let _root = seed_wide_tree(&fixture);
         let mut cursor = 0u64;
         let mut hot = Vec::new();
         let mut chunks = 0;

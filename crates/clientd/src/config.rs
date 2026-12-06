@@ -28,6 +28,8 @@ pub const DEFAULT_EMBEDDED_PACK_BLOB_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_DURABLE_LRU_MAX_DIGESTS: usize = 500_000;
 pub const DEFAULT_EMBEDDED_DURABLE_LRU_MAX_DIGESTS: usize = 128_000;
 pub const DEFAULT_DISK_CACHE_BYTES: u64 = 32u64 * 1024 * 1024 * 1024;
+pub const DEFAULT_DISK_CACHE_MAX_FILES: usize = 131_072;
+pub const DEFAULT_DISK_CACHE_MAX_FILES_ENV: &str = "DTFS_DISK_CACHE_MAX_FILES";
 pub const DEFAULT_PACK_TARGET_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_FLUSH_INTERVAL_MS: u64 = 200;
 pub const DEFAULT_FLUSH_DIRTY_BYTES: u64 = 8 * 1024 * 1024;
@@ -53,6 +55,14 @@ fn default_durable_lru_max_digests() -> usize {
     DEFAULT_DURABLE_LRU_MAX_DIGESTS
 }
 
+pub(crate) fn default_disk_cache_max_files() -> usize {
+    std::env::var(DEFAULT_DISK_CACHE_MAX_FILES_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_DISK_CACHE_MAX_FILES)
+}
+
 /// Alias for embedded in-process `dtfs-fuse` usage of `Config`.
 pub type DataEngineConfig = Config;
 
@@ -69,6 +79,9 @@ pub struct Config {
     pub ram_write_bytes: u64,
     pub ram_read_bytes: u64,
     pub disk_cache_bytes: u64,
+    /// Maximum number of individual CAS files retained in Tier-3 NVMe disk cache.
+    #[serde(default = "default_disk_cache_max_files")]
+    pub disk_cache_max_files: usize,
     pub pack_target_bytes: usize,
     pub flush_interval_ms: u64,
     pub flush_dirty_bytes: u64,
@@ -114,6 +127,7 @@ impl Default for Config {
             ram_write_bytes: DEFAULT_RAM_WRITE_BYTES,
             ram_read_bytes: DEFAULT_RAM_READ_BYTES,
             disk_cache_bytes: DEFAULT_DISK_CACHE_BYTES,
+            disk_cache_max_files: default_disk_cache_max_files(),
             pack_target_bytes: DEFAULT_PACK_TARGET_BYTES,
             flush_interval_ms: DEFAULT_FLUSH_INTERVAL_MS,
             flush_dirty_bytes: DEFAULT_FLUSH_DIRTY_BYTES,
@@ -157,6 +171,7 @@ impl Config {
             ram_write_bytes: DEFAULT_RAM_WRITE_BYTES,
             ram_read_bytes: DEFAULT_RAM_READ_BYTES,
             disk_cache_bytes: DEFAULT_DISK_CACHE_BYTES,
+            disk_cache_max_files: default_disk_cache_max_files(),
             pack_target_bytes: DEFAULT_PACK_TARGET_BYTES,
             flush_interval_ms: DEFAULT_FLUSH_INTERVAL_MS,
             flush_dirty_bytes: DEFAULT_FLUSH_DIRTY_BYTES,
@@ -253,6 +268,9 @@ impl Config {
         }
         if self.durable_lru_max_digests == 0 {
             self.durable_lru_max_digests = DEFAULT_DURABLE_LRU_MAX_DIGESTS;
+        }
+        if self.disk_cache_max_files == 0 {
+            self.disk_cache_max_files = default_disk_cache_max_files();
         }
         Ok(())
     }

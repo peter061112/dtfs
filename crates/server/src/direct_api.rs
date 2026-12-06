@@ -8,12 +8,13 @@ use super::{claim, lock, FsCell, State};
 use dtfs_core::{
     direct::{
         is_valid_digest, DirectBucketTarget, DirectCheckDigestsRequest, DirectCommitBatchReply,
-        DirectCommitBatchRequest, DirectObjectLoc, DirectReadPlanBatchReply,
+        DirectCommitBatchRequest, DirectObjectLoc, DirectReadPlan, DirectReadPlanBatchReply,
         DirectReadPlanBatchRequest, DirectStorageLayout, DirectUploadLeaseReply,
         DirectUploadLeaseRequest, DIRECT_MAX_CHECK_DIGESTS, DIRECT_MAX_COMMIT_PACKS,
         DIRECT_MAX_COMMIT_WRITES, DIRECT_MAX_LEASE_KEYS, DIRECT_MAX_PACK_BYTES,
         DIRECT_MAX_READ_PLAN_ITEMS,
     },
+    fs::{DirectReadPlanContext, HotOrColdInode},
     model::{Identity, CHUNK},
     now_ns,
     storage::Chunks,
@@ -22,7 +23,7 @@ use dtfs_core::{
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -37,22 +38,97 @@ pub const DIRECT_CONTROL_MAX_BODY: usize = 1 << 20;
 
 const LEASE_TTL_MIN_SECS: u64 = 30;
 const LEASE_TTL_MAX_SECS: u64 = 600;
-const MAX_ACTIVE_LEASES: usize = 4096;
+const MAX_ACTIVE_LEASES: usize = 65_536;
+const MAX_ACTIVE_LEASES_PER_MOUNT: usize = 256;
 const MAX_LEASE_ID_BYTES: usize = 128;
 
 #[derive(Debug, Clone)]
 struct UploadLeaseEntry {
     expires_at_ns: u64,
-    #[allow(dead_code)]
     mount_id: u64,
     owner_uid: Option<u32>,
     keys: Vec<String>,
 }
 
+struct UploadLeaseTable {
+    entries: BTreeMap<String, UploadLeaseEntry>,
+    per_mount: HashMap<u64, usize>,
+    total_keys: u64,
+    earliest_expiry_ns: u64,
+}
+
+impl Default for UploadLeaseTable {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            per_mount: HashMap::new(),
+            total_keys: 0,
+            earliest_expiry_ns: u64::MAX,
+        }
+    }
+}
+
+impl UploadLeaseTable {
+    fn prune(&mut self, now: u64) {
+        if self.entries.is_empty() || now < self.earliest_expiry_ns {
+            return;
+        }
+        self.entries.retain(|_, entry| entry.expires_at_ns > now);
+        self.per_mount.clear();
+        let mut total_keys = 0u64;
+        let mut earliest = u64::MAX;
+        for entry in self.entries.values() {
+            if entry.mount_id != 0 {
+                *self.per_mount.entry(entry.mount_id).or_insert(0) += 1;
+            }
+            total_keys = total_keys.saturating_add(entry.keys.len() as u64);
+            earliest = earliest.min(entry.expires_at_ns);
+        }
+        self.total_keys = total_keys;
+        self.earliest_expiry_ns = earliest;
+    }
+
+    fn insert(&mut self, lease_id: String, entry: UploadLeaseEntry) {
+        if entry.mount_id != 0 {
+            *self.per_mount.entry(entry.mount_id).or_insert(0) += 1;
+        }
+        self.total_keys = self.total_keys.saturating_add(entry.keys.len() as u64);
+        self.earliest_expiry_ns = self.earliest_expiry_ns.min(entry.expires_at_ns);
+        if let Some(prev) = self.entries.insert(lease_id, entry) {
+            if prev.mount_id != 0 {
+                if let Some(cnt) = self.per_mount.get_mut(&prev.mount_id) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        self.per_mount.remove(&prev.mount_id);
+                    }
+                }
+            }
+            self.total_keys = self.total_keys.saturating_sub(prev.keys.len() as u64);
+        }
+    }
+
+    fn remove(&mut self, lease_id: &str) {
+        if let Some(removed) = self.entries.remove(lease_id) {
+            if removed.mount_id != 0 {
+                if let Some(cnt) = self.per_mount.get_mut(&removed.mount_id) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        self.per_mount.remove(&removed.mount_id);
+                    }
+                }
+            }
+            self.total_keys = self.total_keys.saturating_sub(removed.keys.len() as u64);
+            if self.entries.is_empty() {
+                self.earliest_expiry_ns = u64::MAX;
+            }
+        }
+    }
+}
+
 /// Active upload leases pinning client-uploaded BOS objects (`chunks/<sha>`,
 /// `group-packs/<sha>`) against `data_gc_once` until `CommitDataBatch` lands.
 pub struct DirectUploadLeases {
-    entries: Mutex<BTreeMap<String, UploadLeaseEntry>>,
+    entries: Mutex<UploadLeaseTable>,
     leases_active: AtomicU64,
     lease_keys_active: AtomicU64,
 }
@@ -60,7 +136,7 @@ pub struct DirectUploadLeases {
 impl Default for DirectUploadLeases {
     fn default() -> Self {
         Self {
-            entries: Mutex::new(BTreeMap::new()),
+            entries: Mutex::new(UploadLeaseTable::default()),
             leases_active: AtomicU64::new(0),
             lease_keys_active: AtomicU64::new(0),
         }
@@ -89,16 +165,12 @@ impl DirectUploadLeases {
         Self::default()
     }
 
-    fn sync_gauges_locked(&self, map: &BTreeMap<String, UploadLeaseEntry>) -> (u64, u64) {
-        let leases = map.len() as u64;
-        let keys = map.values().map(|entry| entry.keys.len() as u64).sum();
+    fn sync_gauges_locked(&self, table: &UploadLeaseTable) -> (u64, u64) {
+        let leases = table.entries.len() as u64;
+        let keys = table.total_keys;
         self.leases_active.store(leases, Ordering::Relaxed);
         self.lease_keys_active.store(keys, Ordering::Relaxed);
         (leases, keys)
-    }
-
-    fn prune_locked(map: &mut BTreeMap<String, UploadLeaseEntry>, now: u64) {
-        map.retain(|_, entry| entry.expires_at_ns > now);
     }
 
     #[allow(dead_code)]
@@ -152,16 +224,16 @@ impl DirectUploadLeases {
             }
         }
 
-        let mut map = lock(&self.entries)?;
-        Self::prune_locked(&mut map, now);
+        let mut table = lock(&self.entries)?;
+        table.prune(now);
 
         if req.release {
             let lease_id = req.lease_id.clone().unwrap_or_default();
             if !lease_id.is_empty() {
-                if let Some(existing) = map.get(&lease_id) {
+                if let Some(existing) = table.entries.get(&lease_id) {
                     if let (Some(caller), Some(owner)) = (owner_uid, existing.owner_uid) {
                         if caller != 0 && caller != owner {
-                            self.sync_gauges_locked(&map);
+                            self.sync_gauges_locked(&table);
                             return Err(Error::new(
                                 libc::EACCES,
                                 "direct upload lease owned by another user",
@@ -169,9 +241,9 @@ impl DirectUploadLeases {
                         }
                     }
                 }
-                map.remove(&lease_id);
+                table.remove(&lease_id);
             }
-            self.sync_gauges_locked(&map);
+            self.sync_gauges_locked(&table);
             return Ok(DirectUploadLeaseReply {
                 lease_id,
                 expires_at_ns: 0,
@@ -186,39 +258,46 @@ impl DirectUploadLeases {
         let ttl = req.ttl_secs.clamp(LEASE_TTL_MIN_SECS, LEASE_TTL_MAX_SECS);
         let expires_at_ns = now.saturating_add(ttl.saturating_mul(1_000_000_000));
 
-        if let Some(existing) = map.get_mut(&lease_id) {
-            if let (Some(caller), Some(owner)) = (owner_uid, existing.owner_uid) {
-                if caller != 0 && caller != owner {
-                    self.sync_gauges_locked(&map);
-                    return Err(Error::new(
-                        libc::EACCES,
-                        "direct upload lease owned by another user",
-                    ));
-                }
-            }
-            if !req.keys.is_empty() {
-                let mut seen: BTreeSet<String> = existing.keys.iter().cloned().collect();
-                let mut to_add = Vec::new();
-                for key in &req.keys {
-                    if seen.insert(key.clone()) {
-                        to_add.push(key.clone());
+        if table.entries.contains_key(&lease_id) {
+            let mut added_keys = 0u64;
+            let pinned_keys = {
+                let existing = table.entries.get_mut(&lease_id).unwrap();
+                if let (Some(caller), Some(owner)) = (owner_uid, existing.owner_uid) {
+                    if caller != 0 && caller != owner {
+                        self.sync_gauges_locked(&table);
+                        return Err(Error::new(
+                            libc::EACCES,
+                            "direct upload lease owned by another user",
+                        ));
                     }
                 }
-                if existing.keys.len().saturating_add(to_add.len()) > DIRECT_MAX_LEASE_KEYS {
-                    self.sync_gauges_locked(&map);
-                    return Err(Error::new(
-                        libc::EINVAL,
-                        "direct upload lease key count exceeds bound",
-                    ));
+                if !req.keys.is_empty() {
+                    let mut seen: BTreeSet<String> = existing.keys.iter().cloned().collect();
+                    let mut to_add = Vec::new();
+                    for key in &req.keys {
+                        if seen.insert(key.clone()) {
+                            to_add.push(key.clone());
+                        }
+                    }
+                    if existing.keys.len().saturating_add(to_add.len()) > DIRECT_MAX_LEASE_KEYS {
+                        self.sync_gauges_locked(&table);
+                        return Err(Error::new(
+                            libc::EINVAL,
+                            "direct upload lease key count exceeds bound",
+                        ));
+                    }
+                    added_keys = to_add.len() as u64;
+                    existing.keys.extend(to_add);
                 }
-                existing.keys.extend(to_add);
-            }
-            existing.expires_at_ns = expires_at_ns;
-            if existing.owner_uid.is_none() {
-                existing.owner_uid = owner_uid;
-            }
-            let pinned_keys = existing.keys.len();
-            self.sync_gauges_locked(&map);
+                existing.expires_at_ns = expires_at_ns;
+                if existing.owner_uid.is_none() {
+                    existing.owner_uid = owner_uid;
+                }
+                existing.keys.len()
+            };
+            table.total_keys = table.total_keys.saturating_add(added_keys);
+            table.earliest_expiry_ns = table.earliest_expiry_ns.min(expires_at_ns);
+            self.sync_gauges_locked(&table);
             return Ok(DirectUploadLeaseReply {
                 lease_id,
                 expires_at_ns,
@@ -226,11 +305,20 @@ impl DirectUploadLeases {
             });
         }
 
-        if map.len() >= MAX_ACTIVE_LEASES {
-            self.sync_gauges_locked(&map);
+        if table.entries.len() >= MAX_ACTIVE_LEASES {
+            self.sync_gauges_locked(&table);
             return Err(Error::new(
                 libc::ENOSPC,
                 "direct upload lease capacity exceeded",
+            ));
+        }
+        if req.mount_id != 0
+            && table.per_mount.get(&req.mount_id).copied().unwrap_or(0) >= MAX_ACTIVE_LEASES_PER_MOUNT
+        {
+            self.sync_gauges_locked(&table);
+            return Err(Error::new(
+                libc::ENOSPC,
+                "per-mount direct upload lease capacity exceeded",
             ));
         }
 
@@ -242,7 +330,7 @@ impl DirectUploadLeases {
             }
         }
         let pinned_keys = deduped.len();
-        map.insert(
+        table.insert(
             lease_id.clone(),
             UploadLeaseEntry {
                 expires_at_ns,
@@ -251,7 +339,7 @@ impl DirectUploadLeases {
                 keys: deduped,
             },
         );
-        self.sync_gauges_locked(&map);
+        self.sync_gauges_locked(&table);
         Ok(DirectUploadLeaseReply {
             lease_id,
             expires_at_ns,
@@ -267,18 +355,18 @@ impl DirectUploadLeases {
         if lease_id.is_empty() {
             return;
         }
-        if let Ok(mut map) = self.entries.lock() {
-            Self::prune_locked(&mut map, now_ns());
-            if let Some(existing) = map.get(lease_id) {
+        if let Ok(mut table) = self.entries.lock() {
+            table.prune(now_ns());
+            if let Some(existing) = table.entries.get(lease_id) {
                 if let (Some(caller), Some(owner)) = (owner_uid, existing.owner_uid) {
                     if caller != 0 && caller != owner {
-                        self.sync_gauges_locked(&map);
+                        self.sync_gauges_locked(&table);
                         return;
                     }
                 }
             }
-            map.remove(lease_id);
-            self.sync_gauges_locked(&map);
+            table.remove(lease_id);
+            self.sync_gauges_locked(&table);
         }
     }
 
@@ -288,22 +376,22 @@ impl DirectUploadLeases {
 
     fn active_keys_at(&self, now: u64) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
-        if let Ok(mut map) = self.entries.lock() {
-            Self::prune_locked(&mut map, now);
-            for entry in map.values() {
+        if let Ok(mut table) = self.entries.lock() {
+            table.prune(now);
+            for entry in table.entries.values() {
                 for key in &entry.keys {
                     out.insert(key.clone());
                 }
             }
-            self.sync_gauges_locked(&map);
+            self.sync_gauges_locked(&table);
         }
         out
     }
 
     fn prune_and_counts(&self) -> (u64, u64) {
-        if let Ok(mut map) = self.entries.lock() {
-            Self::prune_locked(&mut map, now_ns());
-            self.sync_gauges_locked(&map)
+        if let Ok(mut table) = self.entries.lock() {
+            table.prune(now_ns());
+            self.sync_gauges_locked(&table)
         } else {
             (
                 self.leases_active.load(Ordering::Relaxed),
@@ -453,19 +541,19 @@ impl DirectApi {
 
     pub fn read_plan_batch(
         &self,
-        fs: &FsCell,
+        state: &State,
         body: &[u8],
         id: &Identity,
     ) -> Result<Vec<u8>> {
         self.ensure_enabled()?;
         let req: DirectReadPlanBatchRequest = serde_json::from_slice(body)
             .map_err(|_| Error::new(libc::EINVAL, "invalid direct read-plan-batch JSON"))?;
-        self.read_plan_batch_parsed(fs, &req, id)
+        self.read_plan_batch_parsed(state, &req, id)
     }
 
     pub fn read_plan_batch_parsed(
         &self,
-        fs: &FsCell,
+        state: &State,
         req: &DirectReadPlanBatchRequest,
         id: &Identity,
     ) -> Result<Vec<u8>> {
@@ -482,10 +570,56 @@ impl DirectApi {
         self.metrics
             .read_plan_items
             .fetch_add(req.reads.len() as u64, Ordering::Relaxed);
-        let plans = {
-            let fs = fs.read()?;
-            fs.get_direct_read_plan_batch(&req.reads, id)?
+        if req.reads.is_empty() {
+            return serde_json::to_vec(&DirectReadPlanBatchReply { plans: Vec::new() })
+                .map_err(Into::into);
+        }
+        // Single brief `fs.read()`: build plans for hot inodes directly and
+        // collect `(idx, page_id, digest, ino)` for cold inodes WITHOUT
+        // faulting 4,096-inode pages into `InodeMap` or acquiring `fs.write()`.
+        let mut plans: Vec<Option<DirectReadPlan>> = vec![None; req.reads.len()];
+        let mut cold_items: Vec<(usize, u64, String, u64)> = Vec::new();
+        let ctx = {
+            let fs = state.fs.read()?;
+            let ctx = fs.direct_read_plan_context();
+            let max_plan_bytes = ctx.max_plan_bytes();
+            for (idx, item) in req.reads.iter().enumerate() {
+                if item.size > max_plan_bytes {
+                    plans[idx] = Some(DirectReadPlanContext::error_plan(item.ino, libc::EFBIG));
+                    continue;
+                }
+                match fs.inode_or_cold_ref(item.ino) {
+                    HotOrColdInode::Hot(inode) => {
+                        plans[idx] = Some(ctx.build_plan_for_inode(&inode, item, id));
+                    }
+                    HotOrColdInode::Cold { page_id, digest } => {
+                        cold_items.push((idx, page_id, digest, item.ino));
+                    }
+                    HotOrColdInode::Missing => {
+                        plans[idx] = Some(DirectReadPlanContext::error_plan(item.ino, libc::ENOENT));
+                    }
+                }
+            }
+            ctx
         };
+        if !cold_items.is_empty() {
+            let cold_reqs: Vec<(u64, String, u64)> = cold_items
+                .iter()
+                .map(|&(_, page_id, ref digest, ino)| (page_id, digest.clone(), ino))
+                .collect();
+            let decoded = state.page_store.read_cold_inodes_batch(&cold_reqs)?;
+            for (idx, _, _, ino) in cold_items {
+                let plan = match decoded.get(&ino).and_then(|opt| opt.as_ref()) {
+                    Some(inode) => ctx.build_plan_for_inode(inode, &req.reads[idx], id),
+                    None => DirectReadPlanContext::error_plan(ino, libc::ENOENT),
+                };
+                plans[idx] = Some(plan);
+            }
+        }
+        let plans: Vec<DirectReadPlan> = plans
+            .into_iter()
+            .map(|plan| plan.expect("all read-plan slots populated"))
+            .collect();
         serde_json::to_vec(&DirectReadPlanBatchReply { plans }).map_err(Into::into)
     }
 
@@ -563,10 +697,22 @@ impl DirectApi {
                     .check_fenced_epoch(req.mount_id, coherence_epoch)?;
             }
 
-            let reply = {
-                let mut fs = state.fs.lock()?;
+            let mut targets: Vec<u64> = req.writes.iter().map(|w| w.ino).collect();
+            targets.sort_unstable();
+            targets.dedup();
+            // Pre-fault all unique target inodes (and parent ancestors when
+            // strict claims are active) in ONE parallel off-lock batch before
+            // acquiring the exclusive `fs.lock()`.
+            if !targets.is_empty() {
+                state.prefetch_inodes_faultable(&targets)?;
+                if super::strict_claims_active(state)? {
+                    state.prefetch_ancestors_faultable(&targets)?;
+                }
+            }
+
+            let reply = state.fs_write_faultable(|fs| {
                 // Preserve global lock order (`fs -> claims`) for all claim checks.
-                let has_active_claim = {
+                let (has_active_claim, needs_strict) = {
                     let claims = lock(&state.claims)?;
                     let active_claim = claims.active_epoch(id.uid, req.mount_id);
                     if req.claim_epoch != 0
@@ -579,24 +725,26 @@ impl DirectApi {
                             "direct commit claim_epoch superseded",
                         ));
                     }
-                    if claims.enforcement() == claim::Enforcement::Strict && !claims.is_empty() {
-                        let mut targets: Vec<u64> = req.writes.iter().map(|w| w.ino).collect();
-                        targets.sort_unstable();
-                        targets.dedup();
-                        claims.enforce_strict(&*fs, id.uid, req.mount_id, &targets)?;
-                    }
-                    active_claim.is_some()
+                    let needs_strict =
+                        claims.enforcement() == claim::Enforcement::Strict && !claims.is_empty();
+                    (active_claim.is_some(), needs_strict)
                 };
+                if needs_strict {
+                    if fs.has_cold_pages() {
+                        crate::page_store::ensure_ancestors_hot_locked(fs, &targets)?;
+                    }
+                    lock(&state.claims)?.enforce_strict(fs, id.uid, req.mount_id, &targets)?;
+                }
                 if coherence_epoch == 0 && !has_active_claim && req.claim_epoch != 0 {
                     state
                         .coherence
                         .check_fenced_epoch(req.mount_id, req.claim_epoch)?;
                 }
-                super::admit_write(state, &fs, "direct_commit_batch", 0)?;
+                super::admit_write(state, fs, "direct_commit_batch", 0)?;
                 // `packs`, `standalone_digests`, and `writes` were already
                 // validated above strictly outside `state.fs.lock()`.
-                fs.commit_data_batch_prevalidated(req, id)?
-            };
+                fs.commit_data_batch_prevalidated(req, id)
+            })?;
             // Release the upload lease AFTER dropping `fs.lock()` so `data_gc_once`
             // (which checks `live_backend_data_keys()` + `leases.active_keys()`
             // under `fs.read()`) never observes a gap between lease and commit.
@@ -1157,7 +1305,7 @@ mod tests {
         let plan_reply: DirectReadPlanBatchReply = serde_json::from_slice(
             &state
                 .direct
-                .read_plan_batch(&state.fs, &plan_req, &root)
+                .read_plan_batch(&state, &plan_req, &root)
                 .unwrap(),
         )
         .unwrap();
@@ -1908,5 +2056,83 @@ mod tests {
         assert_eq!(check_json["durable"], json!([d]));
         assert_eq!(check_json["locations"][&d]["kind"], json!("packed"));
         assert_eq!(check_json["locations"][&d]["pack"], json!(pack_id));
+    }
+
+    #[test]
+    fn upload_leases_scale_to_65536_with_per_mount_cap() {
+        assert_eq!(MAX_ACTIVE_LEASES, 65_536);
+        assert_eq!(MAX_ACTIVE_LEASES_PER_MOUNT, 256);
+
+        let leases = DirectUploadLeases::new();
+        let t0 = 1_000_000_000_000u64;
+        let key = format!("chunks/{}", "a".repeat(64));
+        // Mount 42 acquires up to MAX_ACTIVE_LEASES_PER_MOUNT (256) leases.
+        for i in 0..MAX_ACTIVE_LEASES_PER_MOUNT {
+            let reply = leases
+                .upsert_or_release_at_uid(
+                    &DirectUploadLeaseRequest {
+                        lease_id: Some(format!("m42-{i}")),
+                        mount_id: 42,
+                        ttl_secs: 60,
+                        keys: vec![key.clone()],
+                        release: false,
+                    },
+                    Some(1000),
+                    t0,
+                )
+                .unwrap();
+            assert_eq!(reply.pinned_keys, 1);
+        }
+        // 257th lease on mount 42 is rejected with ENOSPC so one mount cannot starve others.
+        let err = leases
+            .upsert_or_release_at_uid(
+                &DirectUploadLeaseRequest {
+                    lease_id: Some("m42-overflow".into()),
+                    mount_id: 42,
+                    ttl_secs: 60,
+                    keys: vec![key.clone()],
+                    release: false,
+                },
+                Some(1000),
+                t0,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, libc::ENOSPC);
+
+        // Disjoint mount 43 is unaffected and acquires its lease immediately.
+        let ok = leases
+            .upsert_or_release_at_uid(
+                &DirectUploadLeaseRequest {
+                    lease_id: Some("m43-0".into()),
+                    mount_id: 43,
+                    ttl_secs: 60,
+                    keys: vec![key.clone()],
+                    release: false,
+                },
+                Some(1000),
+                t0,
+            )
+            .unwrap();
+        assert_eq!(ok.pinned_keys, 1);
+        assert_eq!(
+            leases.leases_active.load(Ordering::Relaxed),
+            (MAX_ACTIVE_LEASES_PER_MOUNT + 1) as u64
+        );
+
+        // Releasing one lease on mount 42 frees a slot immediately.
+        leases.release_for_uid("m42-0", Some(1000));
+        leases
+            .upsert_or_release_at_uid(
+                &DirectUploadLeaseRequest {
+                    lease_id: Some("m42-replacement".into()),
+                    mount_id: 42,
+                    ttl_secs: 60,
+                    keys: vec![key],
+                    release: false,
+                },
+                Some(1000),
+                t0,
+            )
+            .unwrap();
     }
 }

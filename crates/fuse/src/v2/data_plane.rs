@@ -345,6 +345,14 @@ impl DirectDataPlane {
         }
     }
 
+    /// Periodic low-overhead memory-governance maintenance on the active data plane.
+    pub fn run_maintenance(&self) {
+        match self {
+            Self::Embedded(eng) => eng.run_maintenance(),
+            Self::External(cli) => cli.run_maintenance(),
+        }
+    }
+
     /// Final unmount flush barrier.
     pub async fn endmount(&self) -> Result<()> {
         match self {

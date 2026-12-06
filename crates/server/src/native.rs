@@ -662,7 +662,7 @@ fn snap_clone(
     let target_name = name(&body[16 + snap_len..16 + snap_len + target_len])?;
     let mut fs = fs_until(state, deadline)?;
     let targets = [r.ino];
-    lock(&state.claims)?.enforce_strict(&*fs, id.uid, mount, &targets)?;
+    crate::transport_claim_gate_for(state, &*fs, id, mount, &targets)?;
     super::admit_write(state, &fs, "native", r.ino)?;
     let snapshot = {
         let registry = lock(&state.kernel_snaps)?;
@@ -814,11 +814,46 @@ impl Default for KernelSnapshots {
 impl KernelSnapshots {
     /// Collect every chunk digest reachable from any live volatile kernel
     /// snapshot so `data_gc_once` never deletes BOS objects still pinned by a
-    /// live snapshot.
+    /// live snapshot (cold-safe: never loads cold pages from BOS/NVMe).
+    #[cfg(test)]
     pub(crate) fn extend_chunk_digests(&self, out: &mut BTreeSet<String>) {
+        let mut pack_keys = BTreeSet::new();
+        let mut pack_shards = BTreeSet::new();
+        self.extend_live_digests_and_packs(out, &mut pack_keys, &mut pack_shards);
+    }
+
+    /// Cold-safe collector for volatile kernel snapshots: gathers hot pages'
+    /// chunk hashes and inline `packed_chunks`, legacy `ColdPageRef::pack_digests`,
+    /// and `DTFSPR01` `(shard_id, pr_digest)` shard refs without doing any I/O
+    /// under locks or loading cold pages from BOS or local NVMe.
+    pub(crate) fn extend_live_digests_and_packs(
+        &self,
+        digests: &mut BTreeSet<String>,
+        pack_keys: &mut BTreeSet<String>,
+        pack_shards: &mut BTreeSet<(u64, String)>,
+    ) {
         for snap in self.snaps.values() {
-            for inode in snap.snapshot.tree.inodes.values() {
-                out.extend(inode.chunk_hashes().cloned());
+            for page in snap.snapshot.tree.inodes.pages() {
+                for inode in page.values() {
+                    digests.extend(inode.chunk_hashes().cloned());
+                    for loc in inode.packed_chunks.values() {
+                        pack_keys.insert(format!("group-packs/{}", loc.pack));
+                    }
+                }
+            }
+            if snap.snapshot.tree.inodes.has_cold_pages() {
+                let cold_dir = snap.snapshot.tree.inodes.cold_directory();
+                cold_dir.for_each_pack_digest(|d| {
+                    if d.starts_with("group-packs/") || d.starts_with("chunks/") {
+                        pack_keys.insert(d.to_owned());
+                    } else {
+                        digests.insert(d.to_owned());
+                        pack_keys.insert(format!("group-packs/{d}"));
+                    }
+                });
+                for pair in cold_dir.all_pack_shard_digests() {
+                    pack_shards.insert(pair);
+                }
             }
         }
     }
@@ -886,6 +921,11 @@ fn claim_mount(state: &State, mount: u64, id: &Identity, r: &Request) -> Result<
         Ok(_) => return Err(Error::new(libc::EINVAL, "claim root must be a directory")),
         Err(error) => return Err(error),
     }
+    if fs.has_cold_pages() {
+        let mut roots = lock(&state.claims)?.active_roots();
+        roots.push(r.ino);
+        crate::page_store::ensure_ancestors_hot_locked(&*fs, &roots)?;
+    }
     let grant = lock(&state.claims)?.grant(&*fs, id.uid, mount, r.ino, r.flags, Instant::now())?;
     drop(fs);
     if let Some(lease) = lock(&state.native_mounts)?.get_mut(&(id.uid, mount)) {
@@ -910,7 +950,8 @@ fn ino_lease_reply(state: &State, r: &Request, id: &Identity, mount: u64, deadli
         return Err(Error::new(libc::ENOSYS, "local_meta disabled when claims are off"));
     }
     let mut fs = fs_until(state, deadline)?;
-    lock(&state.claims)?.enforce_strict(&*fs, id.uid, mount, &[fs.tree().root])?;
+    let root_ino = fs.tree().root;
+    crate::transport_claim_gate_for(state, &*fs, id, mount, &[root_ino])?;
     // Backward-compatible min_base floor carried in `r.ino` (0 from legacy
     // clients): prevents a crash-rewound `tree.next_ino` from colliding with
     // inodes still resident in a reconnecting client's icache.
@@ -1569,17 +1610,14 @@ fn journal_execute(
     let mut fs = fs_until(state, deadline)?;
     // S-P0-6: Enforce strict exclusive claims (lock order `fs -> claims`)
     // across all unapplied journal targets before mutating any record.
-    {
-        let claims = lock(&state.claims)?;
-        if claims.enforcement() == claim::Enforcement::Strict && !claims.is_empty() {
-            let mut claim_targets = Vec::new();
-            for &(rec_type, rec_body) in records.iter().skip(skip_applied) {
-                journal_record_targets_with_fs(&fs, rec_type, rec_body, &mut claim_targets);
-            }
-            claim_targets.sort_unstable();
-            claim_targets.dedup();
-            claims.enforce_strict(&*fs, id.uid, mount, &claim_targets)?;
+    if crate::strict_claims_active(state)? {
+        let mut claim_targets = Vec::new();
+        for &(rec_type, rec_body) in records.iter().skip(skip_applied) {
+            journal_record_targets_with_fs(&fs, rec_type, rec_body, &mut claim_targets);
         }
+        claim_targets.sort_unstable();
+        claim_targets.dedup();
+        crate::transport_claim_gate_for(state, &*fs, id, mount, &claim_targets)?;
     }
 
     let mut applied = skip_applied;
@@ -1850,7 +1888,7 @@ fn execute_clone(
         )?;
     }
     let mut fs = fs_until(state, deadline)?;
-    lock(&state.claims)?.enforce_strict(&*fs, id.uid, mount, &[dst_ino])?;
+    crate::transport_claim_gate_for(state, &*fs, id, mount, &[dst_ino])?;
     super::admit_write(state, &fs, "native_clone", dst_ino)?;
     fs.clone_file_handle(
         r.ino,
@@ -1866,6 +1904,31 @@ fn execute_clone(
 }
 
 pub(super) fn execute_before(
+    state: &State,
+    r: &Request,
+    body: &[u8],
+    id: &Identity,
+    mount: u64,
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    for _ in 0..crate::page_store::MAX_PAGE_FAULT_RETRIES {
+        match execute_before_once(state, r, body, id, mount, deadline) {
+            Err(err) if err.is_page_fault() => {
+                if Instant::now() >= deadline {
+                    return Err(Error::new(
+                        libc::ETIMEDOUT,
+                        "native cold-page fault deadline exceeded",
+                    ));
+                }
+                state.resolve_cold_page_faults(err.fault_pages())?;
+            }
+            other => return other,
+        }
+    }
+    execute_before_once(state, r, body, id, mount, deadline)
+}
+
+fn execute_before_once(
     state: &State,
     r: &Request,
     body: &[u8],
@@ -2025,7 +2088,7 @@ pub(super) fn execute_before(
     let mut fs = fs_until(state, deadline)?;
     if mutating_op(r.op) {
         let targets = mutation_targets(&fs, r, body, id);
-        lock(&state.claims)?.enforce_strict(&*fs, id.uid, mount, &targets)?;
+        crate::transport_claim_gate_for(state, &*fs, id, mount, &targets)?;
     }
     let shrinking_setattr = r.op == 11
         && body.len() == 40

@@ -49,6 +49,10 @@ async fn run() -> dtfs_core::Result<()> {
             println!("Usage: dtfs-clientd [config.json]");
             return Ok(());
         }
+        if matches!(args[1].as_str(), "-V" | "--version") {
+            println!("dtfs-clientd {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
         Config::load_from_path(Path::new(&args[1]))?
     } else {
         let mut c = Config::default();
@@ -59,10 +63,12 @@ async fn run() -> dtfs_core::Result<()> {
     let token = Arc::new(cfg.resolve_token()?);
     let metrics = Arc::new(Metrics::default());
 
-    let cache = CacheManager::open(
+    let cache = CacheManager::open_with_caps(
         Path::new(&cfg.cache_dir),
         cfg.ram_read_bytes,
         cfg.disk_cache_bytes,
+        cfg.disk_cache_max_files,
+        cfg.durable_lru_max_digests,
         Arc::clone(&metrics),
     )?;
     let meta = Arc::new(MetaClient::new(

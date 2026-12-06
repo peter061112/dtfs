@@ -29,6 +29,9 @@ pub const MAX_BATCH_BYTES: usize = 256 * 1024;
 /// concurrent callers coalesce into wave 2, maximizing batch packing with zero
 /// artificial delay for solo/sequential operations.
 pub const DEFAULT_ASYNC_MAX_INFLIGHT: usize = 2;
+/// Default cap on queued pending operations in [`AsyncMetaBatcher`] so non-FUSE
+/// callers cannot OOM under prolonged server stalls.
+pub const DEFAULT_ASYNC_MAX_PENDING: usize = 32_768;
 /// Conservative per-item envelope estimate used for the byte bound.
 const ITEM_BASE_BYTES: usize = 128;
 
@@ -581,6 +584,7 @@ struct AsyncBatcherInner {
     max_inflight: usize,
     max_items: usize,
     max_bytes: usize,
+    max_pending: usize,
     state: Mutex<AsyncBatchState>,
     work_notify: Notify,
     batches_sent: AtomicU64,
@@ -681,6 +685,9 @@ impl AsyncBatcherInner {
             let item = state.pending.pop_front().expect("front checked");
             ops.push(item.op);
             txs.push(item.tx);
+        }
+        if state.pending.is_empty() && state.pending.capacity() > 1024 {
+            state.pending.shrink_to(256);
         }
         BatchChunk { ops, txs }
     }
@@ -848,6 +855,7 @@ impl std::fmt::Debug for AsyncMetaBatcher {
             .field("max_inflight", &inner.max_inflight)
             .field("max_items", &inner.max_items)
             .field("max_bytes", &inner.max_bytes)
+            .field("max_pending", &inner.max_pending)
             .field("stats", &stats)
             .finish()
     }
@@ -868,18 +876,38 @@ impl AsyncMetaBatcher {
     }
 
     /// Construct an async batcher with explicit `max_inflight`, `max_items`, and
-    /// `max_bytes` bounds (clamped within the frozen protocol ceilings).
+    /// `max_bytes` bounds (clamped within the frozen protocol ceilings) and
+    /// [`DEFAULT_ASYNC_MAX_PENDING`] pending-queue cap.
     pub fn with_limits(
         client: Arc<FuseClient>,
         max_inflight: usize,
         max_items: usize,
         max_bytes: usize,
     ) -> Self {
+        Self::with_pending_limit(
+            client,
+            max_inflight,
+            max_items,
+            max_bytes,
+            DEFAULT_ASYNC_MAX_PENDING,
+        )
+    }
+
+    /// Construct an async batcher with explicit `max_inflight`, `max_items`,
+    /// `max_bytes`, and `max_pending` queue cap (`>= 1`).
+    pub fn with_pending_limit(
+        client: Arc<FuseClient>,
+        max_inflight: usize,
+        max_items: usize,
+        max_bytes: usize,
+        max_pending: usize,
+    ) -> Self {
         Self::from_backend(
             AsyncBatchBackend::Fuse(client),
             max_inflight,
             max_items,
             max_bytes,
+            max_pending,
         )
     }
 
@@ -894,6 +922,24 @@ impl AsyncMetaBatcher {
         Self::with_arc_executor(Arc::new(executor), max_inflight, max_items, max_bytes)
     }
 
+    /// Construct an async batcher backed by a custom [`AsyncMetaExecutor`] and
+    /// explicit `max_pending` cap.
+    pub fn with_executor_and_pending<E: AsyncMetaExecutor>(
+        executor: E,
+        max_inflight: usize,
+        max_items: usize,
+        max_bytes: usize,
+        max_pending: usize,
+    ) -> Self {
+        Self::with_arc_executor_and_pending(
+            Arc::new(executor),
+            max_inflight,
+            max_items,
+            max_bytes,
+            max_pending,
+        )
+    }
+
     /// Construct an async batcher backed by a shared `Arc<dyn AsyncMetaExecutor>`.
     pub fn with_arc_executor(
         executor: Arc<dyn AsyncMetaExecutor>,
@@ -901,11 +947,30 @@ impl AsyncMetaBatcher {
         max_items: usize,
         max_bytes: usize,
     ) -> Self {
+        Self::with_arc_executor_and_pending(
+            executor,
+            max_inflight,
+            max_items,
+            max_bytes,
+            DEFAULT_ASYNC_MAX_PENDING,
+        )
+    }
+
+    /// Construct an async batcher backed by a shared `Arc<dyn AsyncMetaExecutor>`
+    /// and explicit `max_pending` cap.
+    pub fn with_arc_executor_and_pending(
+        executor: Arc<dyn AsyncMetaExecutor>,
+        max_inflight: usize,
+        max_items: usize,
+        max_bytes: usize,
+        max_pending: usize,
+    ) -> Self {
         Self::from_backend(
             AsyncBatchBackend::Custom(executor),
             max_inflight,
             max_items,
             max_bytes,
+            max_pending,
         )
     }
 
@@ -914,12 +979,14 @@ impl AsyncMetaBatcher {
         max_inflight: usize,
         max_items: usize,
         max_bytes: usize,
+        max_pending: usize,
     ) -> Self {
         let inner = Arc::new(AsyncBatcherInner {
             backend,
             max_inflight: max_inflight.max(1),
             max_items: max_items.clamp(1, MAX_BATCH_ITEMS),
             max_bytes: max_bytes.clamp(1, MAX_BATCH_BYTES),
+            max_pending: max_pending.max(1),
             state: Mutex::new(AsyncBatchState {
                 inflight: 0,
                 workers: 0,
@@ -948,6 +1015,10 @@ impl AsyncMetaBatcher {
 
     pub fn max_bytes(&self) -> usize {
         self.handle.inner.max_bytes
+    }
+
+    pub fn max_pending(&self) -> usize {
+        self.handle.inner.max_pending
     }
 
     pub fn batches_sent(&self) -> u64 {
@@ -991,15 +1062,25 @@ impl AsyncMetaBatcher {
     /// Submit one metadata operation and await its per-item outcome.
     ///
     /// 100% cancel-safe: dropping the returned future never aborts the
-    /// worker batch RPC or fails sibling callers.
+    /// worker batch RPC or fails sibling callers. Returns `EAGAIN` if
+    /// `pending` is already saturated at `max_pending` while all in-flight
+    /// waves are busy.
     pub async fn submit(&self, op: MetaOp) -> Result<MetaOutcome> {
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|_| Error::new(libc::EIO, "async metadata batcher requires a Tokio runtime"))?;
         let (tx, rx) = oneshot::channel();
         let inner = &self.handle.inner;
-        inner.items_submitted.fetch_add(1, Ordering::Relaxed);
         let (spawn_batch, should_notify) = {
             let mut state = inner.lock();
+            if state.pending.len() >= inner.max_pending {
+                state.pending.retain(|item| !item.tx.is_closed());
+            }
+            if state.pending.len() >= inner.max_pending && state.inflight >= inner.max_inflight {
+                return Err(Error::new(
+                    libc::EAGAIN,
+                    "async metadata batcher pending queue full",
+                ));
+            }
             state.pending.push_back(PendingOp { op, tx });
             if state.inflight < inner.max_inflight {
                 let batch = inner.drain_batch_locked(&mut state);
@@ -1019,6 +1100,7 @@ impl AsyncMetaBatcher {
                 (None, false)
             }
         };
+        inner.items_submitted.fetch_add(1, Ordering::Relaxed);
         if let Some(batch) = spawn_batch {
             inner.spawn_worker(&handle, batch);
         } else if should_notify {
@@ -1032,7 +1114,9 @@ impl AsyncMetaBatcher {
 
     /// Enqueue a cohort of operations under one lock so they pack into as few
     /// `MetadataBatch` RPCs as possible (up to `max_inflight` concurrent waves),
-    /// then await every item's outcome in submission order.
+    /// then await every item's outcome in submission order. Items that cannot
+    /// fit within `max_pending` once all in-flight waves are busy receive
+    /// `EAGAIN` immediately rather than growing `pending` unboundedly.
     pub async fn submit_many(&self, ops: Vec<MetaOp>) -> Vec<Result<MetaOutcome>> {
         if ops.is_empty() {
             return Vec::new();
@@ -1044,19 +1128,58 @@ impl AsyncMetaBatcher {
                 return vec![Err(err); ops.len()];
             }
         };
+        enum SubmitSlot {
+            Pending(oneshot::Receiver<Result<MetaOutcome>>),
+            Rejected(Error),
+        }
         let inner = &self.handle.inner;
-        inner
-            .items_submitted
-            .fetch_add(ops.len() as u64, Ordering::Relaxed);
-        let mut rxs = Vec::with_capacity(ops.len());
+        let mut slots = Vec::with_capacity(ops.len());
         let mut to_spawn = Vec::new();
         let mut notify_count = 0usize;
+        let mut accepted = 0u64;
         {
             let mut state = inner.lock();
+            if state.pending.len().saturating_add(ops.len()) > inner.max_pending {
+                state.pending.retain(|item| !item.tx.is_closed());
+            }
             for op in ops {
+                if state.pending.len() >= inner.max_pending && state.inflight < inner.max_inflight {
+                    let batch = inner.drain_batch_locked(&mut state);
+                    if !batch.is_empty() {
+                        state.inflight += 1;
+                        if state.workers < state.inflight {
+                            state.workers += 1;
+                            to_spawn.push(batch);
+                        } else {
+                            state.ready_batches.push_back(batch);
+                            notify_count += 1;
+                        }
+                    }
+                }
+                if state.pending.len() >= inner.max_pending {
+                    slots.push(SubmitSlot::Rejected(Error::new(
+                        libc::EAGAIN,
+                        "async metadata batcher pending queue full",
+                    )));
+                    continue;
+                }
                 let (tx, rx) = oneshot::channel();
                 state.pending.push_back(PendingOp { op, tx });
-                rxs.push(rx);
+                slots.push(SubmitSlot::Pending(rx));
+                accepted += 1;
+                if state.inflight < inner.max_inflight && state.pending.len() >= inner.max_items {
+                    let batch = inner.drain_batch_locked(&mut state);
+                    if !batch.is_empty() {
+                        state.inflight += 1;
+                        if state.workers < state.inflight {
+                            state.workers += 1;
+                            to_spawn.push(batch);
+                        } else {
+                            state.ready_batches.push_back(batch);
+                            notify_count += 1;
+                        }
+                    }
+                }
             }
             while state.inflight < inner.max_inflight {
                 let batch = inner.drain_batch_locked(&mut state);
@@ -1073,17 +1196,23 @@ impl AsyncMetaBatcher {
                 }
             }
         }
+        if accepted > 0 {
+            inner.items_submitted.fetch_add(accepted, Ordering::Relaxed);
+        }
         for batch in to_spawn {
             inner.spawn_worker(&handle, batch);
         }
         for _ in 0..notify_count {
             inner.work_notify.notify_one();
         }
-        let mut out = Vec::with_capacity(rxs.len());
-        for rx in rxs {
-            out.push(match rx.await {
-                Ok(result) => result,
-                Err(_) => Err(Error::new(libc::EIO, "async metadata batch worker terminated")),
+        let mut out = Vec::with_capacity(slots.len());
+        for slot in slots {
+            out.push(match slot {
+                SubmitSlot::Pending(rx) => match rx.await {
+                    Ok(result) => result,
+                    Err(_) => Err(Error::new(libc::EIO, "async metadata batch worker terminated")),
+                },
+                SubmitSlot::Rejected(err) => Err(err),
             });
         }
         out
@@ -2210,5 +2339,90 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         assert_eq!(batcher.stats().inflight, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_batcher_enforces_max_pending_cap_and_reclaims_cancelled_waiters() {
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_exec = Arc::clone(&started);
+
+        let batcher = AsyncMetaBatcher::with_executor_and_pending(
+            move |ops: Vec<MetaOp>| {
+                let mut rx = gate_rx.clone();
+                let started = Arc::clone(&started_exec);
+                async move {
+                    started.notify_one();
+                    let _ = rx.wait_for(|&open| open).await;
+                    Ok(ops
+                        .into_iter()
+                        .map(|op| match op {
+                            MetaOp::Close { fh } => ok_outcome(fh, false),
+                            _ => ok_outcome(0, false),
+                        })
+                        .collect())
+                }
+            },
+            1, // max_inflight = 1
+            4, // max_items = 4
+            MAX_BATCH_BYTES,
+            4, // max_pending = 4
+        );
+        assert_eq!(batcher.max_pending(), 4);
+
+        // Occupy the sole in-flight wave so subsequent submits queue in `pending`.
+        let b_in_flight = batcher.clone();
+        let in_flight = tokio::spawn(async move { b_in_flight.submit(MetaOp::Close { fh: 1 }).await });
+        started.notified().await;
+
+        // Fill `pending` to exact cap (4 items).
+        let mut queued = Vec::new();
+        for fh in 2..=5u64 {
+            let b = batcher.clone();
+            queued.push(tokio::spawn(async move { b.submit(MetaOp::Close { fh }).await }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while batcher.stats().pending < 4 {
+            assert!(Instant::now() < deadline, "pending queue did not fill to 4");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        // Next `submit` MUST fail fast with EAGAIN instead of growing `pending` past cap.
+        let err = batcher.submit(MetaOp::Close { fh: 99 }).await.unwrap_err();
+        assert_eq!(err.code, libc::EAGAIN);
+        assert_eq!(batcher.stats().pending, 4);
+
+        // `submit_many` also respects `max_pending` strictly (all rejected with EAGAIN while full).
+        let many = batcher
+            .submit_many(vec![MetaOp::Close { fh: 100 }, MetaOp::Close { fh: 101 }])
+            .await;
+        assert_eq!(many.len(), 2);
+        assert!(many.iter().all(|r| r.as_ref().unwrap_err().code == libc::EAGAIN));
+
+        // Cancelling a queued waiter frees its slot when the cap is hit.
+        queued.pop().unwrap().abort();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let replacement = {
+            let b = batcher.clone();
+            let mut accepted_task = None;
+            while Instant::now() < deadline {
+                let probe_b = b.clone();
+                let t = tokio::spawn(async move { probe_b.submit(MetaOp::Close { fh: 6 }).await });
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                if !t.is_finished() {
+                    accepted_task = Some(t);
+                    break;
+                }
+            }
+            accepted_task.expect("cancelled waiter slot must be reclaimed")
+        };
+
+        // Release the stalled backend and verify all live ops finish cleanly.
+        let _ = gate_tx.send(true);
+        assert_eq!(in_flight.await.unwrap().unwrap().fh, 1);
+        for (idx, task) in queued.into_iter().enumerate() {
+            assert_eq!(task.await.unwrap().unwrap().fh, 2 + idx as u64);
+        }
+        assert_eq!(replacement.await.unwrap().unwrap().fh, 6);
     }
 }

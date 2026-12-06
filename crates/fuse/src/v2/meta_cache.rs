@@ -13,8 +13,9 @@
 
 use dtfs_client::{FileStat, XATTR_HINT_NONE, XATTR_HINT_PRESENT};
 use dtfs_core::model::DIGEST_XATTR;
-use std::collections::HashMap;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 /// Number of independent shards for both inode and directory caches.
@@ -28,18 +29,32 @@ pub const MAX_SYMLINK_CACHE_PER_SHARD: usize = MAX_SYMLINK_CACHE_ENTRIES / META_
 /// Maximum tracked per-directory mutation generation entries per shard before epoch rollover.
 const DIR_MUTATION_GEN_CAP_PER_SHARD: usize = 2048;
 
+/// Maximum tracked recent local-inode mutation sequence entries per shard (2048 * 64 = 131k).
+const RECENT_LOCAL_MUTATION_CAP_PER_SHARD: usize = 2048;
+
+/// Retention window for `recent_local_mutations` entries before `run_maintenance` prunes them.
+const RECENT_LOCAL_MUTATION_TTL: Duration = Duration::from_secs(30);
+
+/// Amortized sweep thresholds for the 64-sharded weak active-barrier table.
+const BARRIER_PRUNE_MIN_OPS: u32 = 32;
+const BARRIER_PRUNE_MAX_OPS: u32 = 256;
+const BARRIER_SHRINK_MIN_CAP: usize = 64;
+
 static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+/// Fixed 1-day bias in microseconds so `monotonic_now_us()` is never near 0 (keeps relative
+/// deltas identical while allowing deterministic backdating in tests without saturating at 0).
+const MONOTONIC_BASE_US: u64 = 86_400_000_000;
 
 #[inline]
 pub(crate) fn monotonic_now_us() -> u64 {
     let epoch = MONOTONIC_EPOCH.get_or_init(Instant::now);
-    Instant::now().saturating_duration_since(*epoch).as_micros() as u64
+    MONOTONIC_BASE_US.saturating_add(Instant::now().saturating_duration_since(*epoch).as_micros() as u64)
 }
 
 #[inline]
 pub(crate) fn instant_to_epoch_us(t: Instant) -> u64 {
     let epoch = MONOTONIC_EPOCH.get_or_init(Instant::now);
-    t.saturating_duration_since(*epoch).as_micros() as u64
+    MONOTONIC_BASE_US.saturating_add(t.saturating_duration_since(*epoch).as_micros() as u64)
 }
 
 #[inline]
@@ -240,9 +255,6 @@ pub struct InodeCold {
     /// Shared `(owner_local_fh, kernel_backing_id)` for concurrent `O_RDONLY` passthrough opens.
     pub passthrough_backing: Option<(u64, i32)>,
     pub xattrs: HashMap<String, CachedXattr>,
-    /// Lazily initialized per-inode ordering barrier for `truncate` / `fallocate` / `clone` /
-    /// `fsync` (write lock) vs concurrent `write` (shared read lock, zero writer-writer contention).
-    pub barrier: Option<Arc<tokio::sync::RwLock<()>>>,
 }
 
 impl InodeCold {
@@ -257,7 +269,6 @@ impl InodeCold {
             && self.open_cached == 0
             && self.passthrough_backing.is_none()
             && self.xattrs.is_empty()
-            && self.barrier.is_none()
     }
 }
 
@@ -266,6 +277,7 @@ const FLAG_LOCAL_DIR_MUTATED: u8 = 1 << 1;
 const FLAG_NO_SECURITY_XATTRS: u8 = 1 << 2;
 const FLAG_NO_XATTRS: u8 = 1 << 3;
 const FLAG_HAS_POSIX_ACL: u8 = 1 << 4;
+const FLAG_CLIENT_CTIME: u8 = 1 << 5;
 
 /// Compact hot per-inode cached metadata (104 bytes inline, zero heap allocations for
 /// symlinks, directories, and clean read-only files).
@@ -279,6 +291,9 @@ pub struct InodeMeta {
     pub cold: Option<Box<InodeCold>>,
     /// Attribute TTL in milliseconds (`0` = expired / uncached).
     pub ttl_ms: u32,
+    /// Last activity offset from `fetched_at_us` in deciseconds (100 ms units; packs into
+    /// existing alignment padding so `size_of::<InodeMeta>()` remains 104 bytes).
+    pub last_active_delta_ds: u16,
     /// Bitpacked flags (`unlinked_open`, `local_dir_mutated`, `no_security_xattrs`,
     /// `no_xattrs`, `has_posix_acl`).
     pub flags: u8,
@@ -301,8 +316,35 @@ impl InodeMeta {
             lookup_count: 0,
             cold: None,
             ttl_ms: duration_to_ttl_ms(ttl),
+            last_active_delta_ds: 0,
             flags,
         }
+    }
+
+    #[inline]
+    pub fn touch_activity(&mut self, now_us: u64) {
+        let delta_ds = now_us.saturating_sub(self.fetched_at_us) / 100_000;
+        let clamped = delta_ds.min(u16::MAX as u64) as u16;
+        if clamped > self.last_active_delta_ds {
+            self.last_active_delta_ds = clamped;
+        }
+    }
+
+    #[inline]
+    pub fn last_active_us(&self) -> u64 {
+        self.fetched_at_us
+            .saturating_add((self.last_active_delta_ds as u64).saturating_mul(100_000))
+    }
+
+    #[inline]
+    pub fn has_any_open_handles(&self) -> bool {
+        self.cold.as_deref().is_some_and(|c| {
+            c.open_readers > 0
+                || c.open_writers > 0
+                || c.open_server_fhs > 0
+                || c.open_passthrough > 0
+                || c.open_cached > 0
+        })
     }
 
     #[inline]
@@ -381,6 +423,20 @@ impl InodeMeta {
     }
 
     #[inline]
+    pub fn client_ctime(&self) -> bool {
+        (self.flags & FLAG_CLIENT_CTIME) != 0
+    }
+
+    #[inline]
+    pub fn set_client_ctime(&mut self, v: bool) {
+        if v {
+            self.flags |= FLAG_CLIENT_CTIME;
+        } else {
+            self.flags &= !FLAG_CLIENT_CTIME;
+        }
+    }
+
+    #[inline]
     pub fn has_cold(&self) -> bool {
         self.cold.is_some()
     }
@@ -418,11 +474,6 @@ impl InodeMeta {
     #[inline]
     pub fn open_cached(&self) -> u32 {
         self.cold.as_deref().map_or(0, |c| c.open_cached)
-    }
-
-    #[inline]
-    pub fn barrier(&self) -> Option<&Arc<tokio::sync::RwLock<()>>> {
-        self.cold.as_deref().and_then(|c| c.barrier.as_ref())
     }
 
     #[inline]
@@ -566,14 +617,46 @@ impl Default for MetaCacheConfig {
     }
 }
 
+/// Candidate regular-file dentry eligible for proactive kernel `FUSE_NOTIFY_INVAL_ENTRY` reclaim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReclaimDentry {
+    pub parent_ino: u64,
+    pub child_ino: u64,
+    pub name: Box<str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReclaimVerdict {
+    Reclaim,
+    DropCandidate,
+    Defer,
+}
+
+/// Summary returned by [`MetaCache::run_maintenance`].
+#[derive(Debug, Clone, Default)]
+pub struct MetaCacheMaintenanceReport {
+    pub total_inodes: usize,
+    pub pinned_inodes: usize,
+    pub cold_inodes: usize,
+    pub barrier_entries: usize,
+    pub complete_dirs: usize,
+    pub dir_entries: usize,
+    pub compacted_cold: usize,
+    pub evicted_inodes: Vec<u64>,
+}
+
+#[derive(Default)]
+struct ActiveBarrierShard {
+    entries: HashMap<u64, Weak<tokio::sync::RwLock<()>>>,
+    inserts_since_prune: u32,
+}
+
 #[derive(Default)]
 struct InodeShard {
     inodes: HashMap<u64, InodeMeta>,
     /// Exact count of entries in `inodes` with `!meta.is_pinned()`, enabling O(1)
     /// short-circuit in `evict_inode_shard` when all cached inodes in this shard are pinned.
     unpinned_count: usize,
-    /// Detached barriers for inodes that aren't currently cached in `inodes`.
-    barriers: HashMap<u64, Arc<tokio::sync::RwLock<()>>>,
     /// Dedicated bounded symlink target cache (`<= MAX_SYMLINK_CACHE_PER_SHARD` entries/shard,
     /// `<= 32,768` total across all 64 shards; values store `(target, cached_at_us)`).
     symlinks: HashMap<u64, (Box<str>, u64)>,
@@ -581,30 +664,49 @@ struct InodeShard {
 
 impl InodeShard {
     #[inline]
-    fn record_pin_transition(&mut self, was_pinned: bool, now_pinned: bool) {
+    fn record_pin_transition(
+        &mut self,
+        was_pinned: bool,
+        now_pinned: bool,
+        global_pinned: &AtomicUsize,
+    ) {
         if was_pinned && !now_pinned {
             self.unpinned_count = self.unpinned_count.saturating_add(1);
+            global_pinned.fetch_sub(1, Ordering::Relaxed);
         } else if !was_pinned && now_pinned {
             self.unpinned_count = self.unpinned_count.saturating_sub(1);
+            global_pinned.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     #[inline]
-    fn insert_inode(&mut self, ino: u64, meta: InodeMeta) {
-        if !meta.is_pinned() {
+    fn insert_inode(&mut self, ino: u64, meta: InodeMeta, global_pinned: &AtomicUsize) {
+        let new_pinned = meta.is_pinned();
+        if !new_pinned {
             self.unpinned_count = self.unpinned_count.saturating_add(1);
         }
-        if let Some(old) = self.inodes.insert(ino, meta) {
-            if !old.is_pinned() {
+        let old_pinned = if let Some(old) = self.inodes.insert(ino, meta) {
+            let was = old.is_pinned();
+            if !was {
                 self.unpinned_count = self.unpinned_count.saturating_sub(1);
             }
+            was
+        } else {
+            false
+        };
+        if new_pinned && !old_pinned {
+            global_pinned.fetch_add(1, Ordering::Relaxed);
+        } else if !new_pinned && old_pinned {
+            global_pinned.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
     #[inline]
-    fn remove_inode(&mut self, ino: u64) -> Option<InodeMeta> {
+    fn remove_inode(&mut self, ino: u64, global_pinned: &AtomicUsize) -> Option<InodeMeta> {
         let old = self.inodes.remove(&ino)?;
-        if !old.is_pinned() {
+        if old.is_pinned() {
+            global_pinned.fetch_sub(1, Ordering::Relaxed);
+        } else {
             self.unpinned_count = self.unpinned_count.saturating_sub(1);
         }
         Some(old)
@@ -667,10 +769,29 @@ pub struct MetaCache {
     inode_cap_per_shard: usize,
     dir_cap_per_shard: usize,
     neg_cap_per_shard: usize,
+    complete_dirs_cap_per_shard: usize,
     snapshot_cap_per_shard: usize,
     snapshot_entries_cap_per_shard: usize,
+    reclaim_ring_cap_per_shard: usize,
+    /// Exact global count of currently pinned inodes across all 64 `inode_shards`.
+    pinned_inodes: AtomicUsize,
     inode_shards: [RwLock<InodeShard>; META_CACHE_SHARDS],
+    barrier_shards: [RwLock<ActiveBarrierShard>; META_CACHE_SHARDS],
     dir_shards: [RwLock<DirCacheShard>; META_CACHE_SHARDS],
+    /// Bounded 64-sharded FIFO ring (sharded by `child_ino & 63`) holding regular-file
+    /// `(parent_ino, child_ino, name)` candidates spilled from `DirCacheShard::children`
+    /// eviction or zero-TTL lookups so single-huge-dir and `ttl=0` workloads can still
+    /// proactively reclaim cold kernel dentries without unbounded memory growth.
+    reclaim_ring: [Mutex<VecDeque<ReclaimDentry>>; META_CACHE_SHARDS],
+    reclaim_scan_cursor: AtomicUsize,
+    /// 64-sharded bounded table of recent local-inode mutation sequence numbers
+    /// (`ino -> (local_mutation_seq, recorded_at)`), costing 0 bytes per cold inode.
+    recent_local_mutations: [Mutex<HashMap<u64, (u64, Instant)>>; META_CACHE_SHARDS],
+    /// 64-sharded refcount map of inodes with an actively executing local mutation/flush
+    /// barrier (empty whenever no local flush/truncate/setattr is mid-flight).
+    inflight_local_mutations: [Mutex<HashMap<u64, u32>>; META_CACHE_SHARDS],
+    /// Global count of active inflight local inode mutations for zero-lock fast-path skips.
+    inflight_local_mutations_count: AtomicUsize,
 }
 
 impl MetaCache {
@@ -679,18 +800,38 @@ impl MetaCache {
         let inode_cap_per_shard = cfg.max_inodes.div_ceil(META_CACHE_SHARDS).max(16);
         let dir_cap_per_shard = cfg.max_dir_entries.div_ceil(META_CACHE_SHARDS).max(32);
         let neg_cap_per_shard = cfg.max_negatives.div_ceil(META_CACHE_SHARDS).max(16);
+        let complete_dirs_cap_per_shard = (cfg.max_inodes / 4)
+            .div_ceil(META_CACHE_SHARDS)
+            .min(dir_cap_per_shard)
+            .max(16);
         let snapshot_cap_per_shard = (dir_cap_per_shard / 64).clamp(4, 64);
         let snapshot_entries_cap_per_shard = dir_cap_per_shard.max(1024);
+        let reclaim_ring_cap_per_shard = cfg.max_inodes.div_ceil(META_CACHE_SHARDS).clamp(64, 4096);
         Self {
             cfg,
             inode_cap_per_shard,
             dir_cap_per_shard,
             neg_cap_per_shard,
+            complete_dirs_cap_per_shard,
             snapshot_cap_per_shard,
             snapshot_entries_cap_per_shard,
+            reclaim_ring_cap_per_shard,
+            pinned_inodes: AtomicUsize::new(0),
             inode_shards: std::array::from_fn(|_| RwLock::new(InodeShard::default())),
+            barrier_shards: std::array::from_fn(|_| RwLock::new(ActiveBarrierShard::default())),
             dir_shards: std::array::from_fn(|_| RwLock::new(DirCacheShard::default())),
+            reclaim_ring: std::array::from_fn(|_| Mutex::new(VecDeque::new())),
+            reclaim_scan_cursor: AtomicUsize::new(0),
+            recent_local_mutations: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+            inflight_local_mutations: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+            inflight_local_mutations_count: AtomicUsize::new(0),
         }
+    }
+
+    /// Exact O(1) lock-free count of currently pinned inodes across all 64 shards.
+    #[inline]
+    pub fn pinned_inode_count(&self) -> usize {
+        self.pinned_inodes.load(Ordering::Relaxed)
     }
 
     pub fn config(&self) -> MetaCacheConfig {
@@ -701,66 +842,81 @@ impl MetaCache {
         self.dir_cap_per_shard
     }
 
+    pub fn complete_dirs_cap_per_shard(&self) -> usize {
+        self.complete_dirs_cap_per_shard
+    }
+
     #[inline]
     fn shard_idx(ino: u64) -> usize {
         (ino as usize) & (META_CACHE_SHARDS - 1)
     }
 
-    /// Read-only probe for an already-allocated per-inode async ordering barrier.
-    /// Acquires only a shard `read()` lock and returns `None` when no barrier exists yet,
-    /// ensuring clean inodes allocate zero `InodeCold` boxes or `tokio::sync::RwLock`s.
+    /// Read-only probe for an actively held per-inode async ordering barrier.
+    /// Acquires only a barrier shard `read()` lock and returns `None` when no live operation
+    /// currently holds a barrier for `ino`, allocating zero `InodeCold` or `RwLock` memory.
     pub fn try_get_inode_barrier(&self, ino: u64) -> Option<Arc<tokio::sync::RwLock<()>>> {
-        let shard = self.inode_shards[Self::shard_idx(ino)]
+        let shard = self.barrier_shards[Self::shard_idx(ino)]
             .read()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some(meta) = shard.inodes.get(&ino) {
-            meta.cold.as_deref().and_then(|c| c.barrier.clone())
-        } else {
-            shard.barriers.get(&ino).cloned()
-        }
+        shard.entries.get(&ino).and_then(Weak::upgrade)
     }
 
-    /// Obtain the per-inode async ordering barrier without holding any sync lock across `.await`.
-    /// Lazily allocates `Arc<tokio::sync::RwLock<()>>` on first call for an inode.
+    /// Obtain the per-inode async ordering barrier without holding any sync lock across `.await`
+    /// and without allocating `InodeCold` on cached inodes.
+    ///
+    /// Backed by a 64-sharded `Weak<tokio::sync::RwLock<()>>` table so the `RwLock` is freed
+    /// immediately once the active operation drops its `Arc`, with amortized dead-`Weak` pruning
+    /// keeping table memory bounded to currently in-flight operations even across 10M+ files.
     pub fn inode_barrier(&self, ino: u64) -> Arc<tokio::sync::RwLock<()>> {
         let idx = Self::shard_idx(ino);
         {
-            let shard = self.inode_shards[idx]
+            let shard = self.barrier_shards[idx]
                 .read()
                 .unwrap_or_else(|p| p.into_inner());
-            if let Some(meta) = shard.inodes.get(&ino) {
-                if let Some(b) = meta.barrier() {
-                    return b.clone();
-                }
-            } else if let Some(b) = shard.barriers.get(&ino) {
-                return b.clone();
+            if let Some(arc) = shard.entries.get(&ino).and_then(Weak::upgrade) {
+                return arc;
             }
         }
-        let mut shard = self.inode_shards[idx]
+        let mut shard = self.barrier_shards[idx]
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some(meta) = shard.inodes.get_mut(&ino) {
-            return meta
-                .cold_mut()
-                .barrier
-                .get_or_insert_with(|| Arc::new(tokio::sync::RwLock::new(())))
-                .clone();
+        if let Some(arc) = shard.entries.get(&ino).and_then(Weak::upgrade) {
+            return arc;
         }
-        if shard.barriers.len() >= self.inode_cap_per_shard && !shard.barriers.contains_key(&ino) {
-            shard.barriers.retain(|_, b| Arc::strong_count(b) > 1);
+        shard.inserts_since_prune = shard.inserts_since_prune.saturating_add(1);
+        let prune_threshold = shard
+            .entries
+            .len()
+            .clamp(BARRIER_PRUNE_MIN_OPS as usize, BARRIER_PRUNE_MAX_OPS as usize)
+            as u32;
+        if shard.inserts_since_prune >= prune_threshold {
+            shard.inserts_since_prune = 0;
+            shard.entries.retain(|_, w| w.strong_count() > 0);
+            if shard.entries.capacity() > BARRIER_SHRINK_MIN_CAP * 4
+                && shard.entries.len() * 4 < shard.entries.capacity()
+            {
+                let target = shard.entries.len().max(BARRIER_SHRINK_MIN_CAP);
+                shard.entries.shrink_to(target);
+            }
         }
-        shard
-            .barriers
-            .entry(ino)
-            .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(())))
-            .clone()
+        let arc = Arc::new(tokio::sync::RwLock::new(()));
+        shard.entries.insert(ino, Arc::downgrade(&arc));
+        arc
     }
 
-    /// Prune all detached per-inode barriers with no external holders (`Arc::strong_count == 1`).
+    /// Prune all dead `Weak` barrier entries (`strong_count == 0`) across all 64 shards
+    /// and shrink oversized sparse maps.
     pub fn prune_idle_barriers(&self) {
-        for lock in &self.inode_shards {
+        for lock in &self.barrier_shards {
             let mut shard = lock.write().unwrap_or_else(|p| p.into_inner());
-            shard.barriers.retain(|_, b| Arc::strong_count(b) > 1);
+            shard.entries.retain(|_, w| w.strong_count() > 0);
+            shard.inserts_since_prune = 0;
+            if shard.entries.capacity() > BARRIER_SHRINK_MIN_CAP * 2
+                && shard.entries.len() * 4 < shard.entries.capacity()
+            {
+                let target = shard.entries.len().max(BARRIER_SHRINK_MIN_CAP);
+                shard.entries.shrink_to(target);
+            }
         }
     }
 
@@ -920,10 +1076,11 @@ impl MetaCache {
             let was_pinned = meta.is_pinned();
             if delta > 0 {
                 meta.lookup_count = meta.lookup_count.saturating_add(delta);
+                meta.touch_activity(now_us);
             }
             (was_pinned, meta.is_pinned(), meta.effective_compact_stat())
         };
-        shard.record_pin_transition(transition.0, transition.1);
+        shard.record_pin_transition(transition.0, transition.1, &self.pinned_inodes);
         Some(transition.2)
     }
 
@@ -956,7 +1113,13 @@ impl MetaCache {
 
     /// Single-lock lookup + `inc_lookup(delta)` ignoring TTL expiration (used by async
     /// `do_readdir(plus = true)` immediately after a fresh `ListCookie` RPC, including TTL=0).
-    pub fn get_inode_any_stat_and_inc_lookup(&self, ino: u64, delta: u64) -> Option<CompactStat> {
+    /// Returns `(effective_stat, cached_ttl_ms)`.
+    pub fn get_inode_any_stat_and_inc_lookup(
+        &self,
+        ino: u64,
+        delta: u64,
+    ) -> Option<(CompactStat, u32)> {
+        let now_us = monotonic_now_us();
         let mut shard = self.inode_shards[Self::shard_idx(ino)]
             .write()
             .unwrap_or_else(|p| p.into_inner());
@@ -965,11 +1128,17 @@ impl MetaCache {
             let was_pinned = meta.is_pinned();
             if delta > 0 {
                 meta.lookup_count = meta.lookup_count.saturating_add(delta);
+                meta.touch_activity(now_us);
             }
-            (was_pinned, meta.is_pinned(), meta.effective_compact_stat())
+            (
+                was_pinned,
+                meta.is_pinned(),
+                meta.effective_compact_stat(),
+                meta.ttl_ms,
+            )
         };
-        shard.record_pin_transition(transition.0, transition.1);
-        Some(transition.2)
+        shard.record_pin_transition(transition.0, transition.1, &self.pinned_inodes);
+        Some((transition.2, transition.3))
     }
 
     /// Bump `lookup_count` by `delta` for `ino`, re-inserting `stat` if an unpinned entry was
@@ -989,18 +1158,17 @@ impl MetaCache {
         if let Some(meta) = shard.inodes.get_mut(&ino) {
             let was_pinned = meta.is_pinned();
             meta.lookup_count = meta.lookup_count.saturating_add(delta);
+            meta.touch_activity(now_us);
             let now_pinned = meta.is_pinned();
-            shard.record_pin_transition(was_pinned, now_pinned);
+            shard.record_pin_transition(was_pinned, now_pinned, &self.pinned_inodes);
             return;
         }
         let mut meta = InodeMeta::from_compact(stat, generation, Duration::from_millis(ttl_ms as u64));
         meta.fetched_at_us = now_us;
+        meta.last_active_delta_ds = 0;
         meta.ttl_ms = ttl_ms;
         meta.lookup_count = delta;
-        if let Some(existing_barrier) = shard.barriers.remove(&ino) {
-            meta.cold_mut().barrier = Some(existing_barrier);
-        }
-        shard.insert_inode(ino, meta);
+        shard.insert_inode(ino, meta, &self.pinned_inodes);
     }
 
     /// Return cached `InodeMeta` regardless of TTL expiration (useful for local state/generation).
@@ -1059,7 +1227,7 @@ impl MetaCache {
 
         let evicted =
             if shard.inodes.len() >= self.inode_cap_per_shard && !shard.inodes.contains_key(&ino) {
-                evict_inode_shard(&mut shard, self.inode_cap_per_shard, now_us)
+                evict_inode_shard(&mut shard, self.inode_cap_per_shard, now_us, &self.pinned_inodes)
             } else {
                 Vec::new()
             };
@@ -1073,8 +1241,10 @@ impl MetaCache {
             existing.stat = compact;
             existing.generation = generation;
             existing.fetched_at_us = now_us;
+            existing.last_active_delta_ds = 0;
             existing.ttl_ms = ttl_ms;
             existing.set_local_dir_mutated(false);
+            existing.set_client_ctime(false);
             match xattr_hint {
                 XATTR_HINT_NONE => {
                     existing.set_no_xattrs(true);
@@ -1099,28 +1269,162 @@ impl MetaCache {
             }
             let now_pinned = existing.is_pinned();
             let out = existing.clone();
-            shard.record_pin_transition(was_pinned, now_pinned);
+            shard.record_pin_transition(was_pinned, now_pinned, &self.pinned_inodes);
             return (out, evicted);
         }
 
         let mut meta = InodeMeta::from_compact(compact, generation, ttl);
         meta.fetched_at_us = now_us;
+        meta.last_active_delta_ds = 0;
         meta.ttl_ms = ttl_ms;
         meta.lookup_count = lookup_delta;
-        if let Some(existing_barrier) = shard.barriers.remove(&ino) {
-            meta.cold_mut().barrier = Some(existing_barrier);
-        }
-        shard.insert_inode(ino, meta.clone());
+        shard.insert_inode(ino, meta.clone(), &self.pinned_inodes);
         (meta, evicted)
+    }
+
+    /// Atomically insert `stat` with `ttl` ONLY if `ino` is absent from `MetaCache`; if `ino`
+    /// is already present, leave its cached attributes/overrides untouched and only increment
+    /// `lookup_count` by `lookup_delta`.
+    pub fn insert_inode_if_absent_or_inc_lookup_returning_evicted(
+        &self,
+        stat: FileStat,
+        generation: u64,
+        ttl: Duration,
+        lookup_delta: u64,
+    ) -> (InodeMeta, Vec<u64>) {
+        let compact = CompactStat::from_file_stat(&stat);
+        let ino = compact.ino;
+        let now_us = monotonic_now_us();
+        let ttl_ms = duration_to_ttl_ms(ttl);
+        let mut shard = self.inode_shards[Self::shard_idx(ino)]
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+
+        if let Some(existing) = shard.inodes.get_mut(&ino) {
+            let was_pinned = existing.is_pinned();
+            if lookup_delta > 0 {
+                existing.lookup_count = existing.lookup_count.saturating_add(lookup_delta);
+                existing.touch_activity(now_us);
+            }
+            let now_pinned = existing.is_pinned();
+            let out = existing.clone();
+            shard.record_pin_transition(was_pinned, now_pinned, &self.pinned_inodes);
+            return (out, Vec::new());
+        }
+
+        let evicted = if shard.inodes.len() >= self.inode_cap_per_shard {
+            evict_inode_shard(&mut shard, self.inode_cap_per_shard, now_us, &self.pinned_inodes)
+        } else {
+            Vec::new()
+        };
+
+        let mut meta = InodeMeta::from_compact(compact, generation, ttl);
+        meta.fetched_at_us = now_us;
+        meta.last_active_delta_ds = 0;
+        meta.ttl_ms = ttl_ms;
+        meta.lookup_count = lookup_delta;
+        shard.insert_inode(ino, meta.clone(), &self.pinned_inodes);
+        (meta, evicted)
+    }
+
+    /// Record a monotonic local-mutation sequence number for `ino` so read-only metadata RPCs
+    /// (`ListCookie`, `Stat`, `Lookup`) started before `seq` can never overwrite fresher state.
+    pub fn record_local_mutation_seq(&self, ino: u64, seq: u64) {
+        let now = Instant::now();
+        let mut map = self.recent_local_mutations[Self::shard_idx(ino)]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = map.get_mut(&ino) {
+            if seq >= entry.0 {
+                entry.0 = seq;
+            }
+            if now > entry.1 {
+                entry.1 = now;
+            }
+            return;
+        }
+        if map.len() >= RECENT_LOCAL_MUTATION_CAP_PER_SHARD {
+            map.retain(|_, &mut (_, ts)| {
+                now.saturating_duration_since(ts) < RECENT_LOCAL_MUTATION_TTL
+            });
+            if map.len() >= RECENT_LOCAL_MUTATION_CAP_PER_SHARD {
+                let target = (RECENT_LOCAL_MUTATION_CAP_PER_SHARD * 3) / 4;
+                let drop_n = map.len().saturating_sub(target).max(1);
+                let mut by_seq: Vec<(u64, u64)> =
+                    map.iter().map(|(&k, &(s, _))| (s, k)).collect();
+                by_seq.select_nth_unstable(drop_n.saturating_sub(1));
+                for &(_, k) in &by_seq[..drop_n] {
+                    map.remove(&k);
+                }
+            }
+        }
+        map.insert(ino, (seq, now));
+    }
+
+    /// Return the latest local-mutation sequence number recorded for `ino` (or `0` if none).
+    #[inline]
+    pub fn last_local_mutation_seq(&self, ino: u64) -> u64 {
+        let map = self.recent_local_mutations[Self::shard_idx(ino)]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.get(&ino).map_or(0, |&(seq, _)| seq)
+    }
+
+    /// Mark an active async local mutation/flush in progress for `ino`.
+    #[inline]
+    pub fn begin_inflight_local_mutation(&self, ino: u64) {
+        self.inflight_local_mutations_count
+            .fetch_add(1, Ordering::AcqRel);
+        let mut map = self.inflight_local_mutations[Self::shard_idx(ino)]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *map.entry(ino).or_insert(0) += 1;
+    }
+
+    /// Clear one active async local mutation/flush refcount for `ino`.
+    /// Callers MUST invoke `record_local_mutation_seq` BEFORE calling this method so readers
+    /// observing `has_inflight_local_mutation(ino) == false` are guaranteed to observe the
+    /// bumped sequence number in `last_local_mutation_seq(ino)`.
+    #[inline]
+    pub fn end_inflight_local_mutation(&self, ino: u64) {
+        {
+            let mut map = self.inflight_local_mutations[Self::shard_idx(ino)]
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(cnt) = map.get_mut(&ino) {
+                if *cnt <= 1 {
+                    map.remove(&ino);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+        self.inflight_local_mutations_count
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// True if a local mutation/flush barrier is actively executing on `ino`.
+    /// Fast-paths to a single `Acquire` atomic load when no mutation is in flight.
+    #[inline]
+    pub fn has_inflight_local_mutation(&self, ino: u64) -> bool {
+        if self.inflight_local_mutations_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let map = self.inflight_local_mutations[Self::shard_idx(ino)]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.contains_key(&ino)
     }
 
     /// Update local writeback size and mtime after a buffered write.
     /// Automatically invalidates cached `user.sha256` xattr.
     pub fn note_local_write(&self, ino: u64, end_offset: u64, mtime_ns: u64) {
+        let now_us = monotonic_now_us();
         let mut shard = self.inode_shards[Self::shard_idx(ino)]
             .write()
             .unwrap_or_else(|p| p.into_inner());
         if let Some(meta) = shard.inodes.get_mut(&ino) {
+            meta.touch_activity(now_us);
             let base_size = meta.stat.size;
             let base_mtime = meta.stat.mtime_ns;
             let c = meta.cold_mut();
@@ -1159,13 +1463,17 @@ impl MetaCache {
             .unwrap_or_else(|p| p.into_inner());
         if let Some(meta) = shard.inodes.get_mut(&ino) {
             meta.stat.mtime_ns = meta.stat.mtime_ns.max(now_ns);
-            meta.stat.ctime_ns = meta.stat.ctime_ns.max(now_ns);
+            if now_ns > meta.stat.ctime_ns {
+                meta.stat.ctime_ns = now_ns;
+                meta.set_client_ctime(true);
+            }
             let new_nlink = (meta.stat.nlink as i64)
                 .saturating_add(nlink_delta)
                 .clamp(2, u32::MAX as i64) as u32;
             meta.stat.nlink = new_nlink;
             meta.set_local_dir_mutated(true);
             meta.fetched_at_us = now_us;
+            meta.last_active_delta_ds = 0;
         }
     }
 
@@ -1190,15 +1498,20 @@ impl MetaCache {
         atime_ns: Option<u64>,
         ctime_ns: Option<u64>,
     ) -> Option<InodeMeta> {
+        let now_us = monotonic_now_us();
         let mut shard = self.inode_shards[Self::shard_idx(ino)]
             .write()
             .unwrap_or_else(|p| p.into_inner());
         let meta = shard.inodes.get_mut(&ino)?;
+        meta.touch_activity(now_us);
         if let Some(at) = atime_ns {
             meta.stat.atime_ns = at;
         }
         if let Some(ct) = ctime_ns {
-            meta.stat.ctime_ns = meta.stat.ctime_ns.max(ct);
+            if ct > meta.stat.ctime_ns {
+                meta.stat.ctime_ns = ct;
+                meta.set_client_ctime(true);
+            }
         }
         if size.is_some() || mtime_ns.is_some() {
             let base_size = meta.stat.size;
@@ -1254,11 +1567,13 @@ impl MetaCache {
         backing: Option<(u64, i32)>,
         has_server_fh: bool,
     ) -> (u32, u32) {
+        let now_us = monotonic_now_us();
         let mut shard = self.inode_shards[Self::shard_idx(ino)]
             .write()
             .unwrap_or_else(|p| p.into_inner());
         let transition = if let Some(meta) = shard.inodes.get_mut(&ino) {
             let was_pinned = meta.is_pinned();
+            meta.touch_activity(now_us);
             let (readers, writers) = {
                 let c = meta.cold_mut();
                 if is_writer {
@@ -1290,7 +1605,7 @@ impl MetaCache {
             None
         };
         if let Some((was_pinned, now_pinned, counts)) = transition {
-            shard.record_pin_transition(was_pinned, now_pinned);
+            shard.record_pin_transition(was_pinned, now_pinned, &self.pinned_inodes);
             counts
         } else {
             (0, 0)
@@ -1317,6 +1632,7 @@ impl MetaCache {
                 return false;
             }
             let was_pinned = meta.is_pinned();
+            meta.touch_activity(now_us);
             {
                 let c = meta.cold_mut();
                 c.open_readers = c.open_readers.saturating_add(1);
@@ -1324,7 +1640,7 @@ impl MetaCache {
             }
             (was_pinned, meta.is_pinned())
         };
-        shard.record_pin_transition(transition.0, transition.1);
+        shard.record_pin_transition(transition.0, transition.1, &self.pinned_inodes);
         true
     }
 
@@ -1337,6 +1653,7 @@ impl MetaCache {
     /// Variant of [`Self::try_reuse_passthrough`] that also increments `open_server_fhs`
     /// atomically when `has_server_fh` is true.
     pub fn try_reuse_passthrough_with_fh(&self, ino: u64, has_server_fh: bool) -> Option<i32> {
+        let now_us = monotonic_now_us();
         let mut shard = self.inode_shards[Self::shard_idx(ino)]
             .write()
             .unwrap_or_else(|p| p.into_inner());
@@ -1357,10 +1674,11 @@ impl MetaCache {
                     return None;
                 }
             };
+            meta.touch_activity(now_us);
             Some((was_pinned, meta.is_pinned(), bid))
         };
         if let Some((was_pinned, now_pinned, bid)) = res {
-            shard.record_pin_transition(was_pinned, now_pinned);
+            shard.record_pin_transition(was_pinned, now_pinned, &self.pinned_inodes);
             Some(bid)
         } else {
             None
@@ -1420,11 +1738,13 @@ impl MetaCache {
         mode: OpenIoMode,
         has_server_fh: bool,
     ) -> (u32, u32, bool, Option<u64>) {
+        let now_us = monotonic_now_us();
         let mut shard = self.inode_shards[Self::shard_idx(ino)]
             .write()
             .unwrap_or_else(|p| p.into_inner());
         let res = if let Some(meta) = shard.inodes.get_mut(&ino) {
             let was_pinned = meta.is_pinned();
+            meta.touch_activity(now_us);
             let mut close_pt_owner = None;
             let (readers, writers) = if let Some(c) = meta.cold.as_deref_mut() {
                 if is_writer {
@@ -1468,10 +1788,82 @@ impl MetaCache {
             None
         };
         if let Some((was_pinned, now_pinned, out)) = res {
-            shard.record_pin_transition(was_pinned, now_pinned);
+            shard.record_pin_transition(was_pinned, now_pinned, &self.pinned_inodes);
             out
         } else {
             (0, 0, false, None)
+        }
+    }
+
+    /// Atomic variant of [`Self::note_release_mode_with_fh`] for synchronous `ExternalClientd`
+    /// release fast paths: if decrementing this handle would trigger `meta_discard`
+    /// (`unlinked_open && remaining_open == 0`), returns `None` WITHOUT mutating any handle
+    /// counts or clearing `unlinked_open` so the caller can fall back cleanly to async `release()`
+    /// and send `DISCARD` to external `dtfs-clientd`.
+    pub fn try_note_release_mode_with_fh_unless_discard(
+        &self,
+        ino: u64,
+        is_writer: bool,
+        mode: OpenIoMode,
+        has_server_fh: bool,
+    ) -> Option<(u32, u32, Option<u64>)> {
+        let now_us = monotonic_now_us();
+        let mut shard = self.inode_shards[Self::shard_idx(ino)]
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let res = if let Some(meta) = shard.inodes.get_mut(&ino) {
+            let cur_readers = meta.open_readers();
+            let cur_writers = meta.open_writers();
+            let next_readers = if is_writer {
+                cur_readers
+            } else {
+                cur_readers.saturating_sub(1)
+            };
+            let next_writers = if is_writer {
+                cur_writers.saturating_sub(1)
+            } else {
+                cur_writers
+            };
+            if meta.unlinked_open() && next_readers + next_writers == 0 {
+                return None;
+            }
+            let was_pinned = meta.is_pinned();
+            meta.touch_activity(now_us);
+            let mut close_pt_owner = None;
+            let (readers, writers) = if let Some(c) = meta.cold.as_deref_mut() {
+                c.open_readers = next_readers;
+                c.open_writers = next_writers;
+                if has_server_fh {
+                    c.open_server_fhs = c.open_server_fhs.saturating_sub(1);
+                }
+                match mode {
+                    OpenIoMode::Cached => {
+                        c.open_cached = c.open_cached.saturating_sub(1);
+                    }
+                    OpenIoMode::Passthrough => {
+                        c.open_passthrough = c.open_passthrough.saturating_sub(1);
+                        if c.open_passthrough == 0 {
+                            close_pt_owner =
+                                c.passthrough_backing.take().map(|(owner_fh, _)| owner_fh);
+                        }
+                    }
+                    OpenIoMode::Direct => {}
+                }
+                (c.open_readers, c.open_writers)
+            } else {
+                (0, 0)
+            };
+            meta.maybe_drop_empty_cold();
+            let now_pinned = meta.is_pinned();
+            Some((was_pinned, now_pinned, (readers, writers, close_pt_owner)))
+        } else {
+            None
+        };
+        if let Some((was_pinned, now_pinned, out)) = res {
+            shard.record_pin_transition(was_pinned, now_pinned, &self.pinned_inodes);
+            Some(out)
+        } else {
+            Some((0, 0, None))
         }
     }
 
@@ -1546,7 +1938,7 @@ impl MetaCache {
             None
         };
         if let Some((was_pinned, now_pinned, ret)) = res {
-            shard.record_pin_transition(was_pinned, now_pinned);
+            shard.record_pin_transition(was_pinned, now_pinned, &self.pinned_inodes);
             ret
         } else {
             false
@@ -1567,24 +1959,28 @@ impl MetaCache {
             None
         };
         if let Some((was_pinned, now_pinned)) = transition {
-            shard.record_pin_transition(was_pinned, now_pinned);
+            shard.record_pin_transition(was_pinned, now_pinned, &self.pinned_inodes);
         }
     }
 
     /// Bump kernel `lookup_count` for `ino` (on `LOOKUP`, `CREATE`, `MKDIR`, `READDIRPLUS`).
     pub fn inc_lookup(&self, ino: u64, delta: u64) {
+        let now_us = monotonic_now_us();
         let mut shard = self.inode_shards[Self::shard_idx(ino)]
             .write()
             .unwrap_or_else(|p| p.into_inner());
         let transition = if let Some(meta) = shard.inodes.get_mut(&ino) {
             let was_pinned = meta.is_pinned();
             meta.lookup_count = meta.lookup_count.saturating_add(delta);
+            if delta > 0 {
+                meta.touch_activity(now_us);
+            }
             Some((was_pinned, meta.is_pinned()))
         } else {
             None
         };
         if let Some((was_pinned, now_pinned)) = transition {
-            shard.record_pin_transition(was_pinned, now_pinned);
+            shard.record_pin_transition(was_pinned, now_pinned, &self.pinned_inodes);
         }
     }
 
@@ -1611,26 +2007,37 @@ impl MetaCache {
                 (None, true)
             };
             if let Some((was_pinned, now_pinned)) = transition {
-                shard.record_pin_transition(was_pinned, now_pinned);
+                shard.record_pin_transition(was_pinned, now_pinned, &self.pinned_inodes);
             }
             if forgotten {
-                if let Some(meta) = shard.remove_inode(ino) {
-                    if let Some(barrier) = meta.cold.and_then(|c| c.barrier) {
-                        if Arc::strong_count(&barrier) > 1 {
-                            shard.barriers.insert(ino, barrier);
-                        }
-                    }
-                }
+                let _ = shard.remove_inode(ino, &self.pinned_inodes);
                 shard.symlinks.remove(&ino);
-                if let Some(b) = shard.barriers.get(&ino) {
-                    if Arc::strong_count(b) == 1 {
-                        shard.barriers.remove(&ino);
-                    }
-                }
             }
             forgotten
         };
         if forgotten {
+            let idx = Self::shard_idx(ino);
+            let dead_barrier = {
+                let bshard = self.barrier_shards[idx]
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                bshard
+                    .entries
+                    .get(&ino)
+                    .is_some_and(|w| w.strong_count() == 0)
+            };
+            if dead_barrier {
+                let mut bshard = self.barrier_shards[idx]
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                if bshard
+                    .entries
+                    .get(&ino)
+                    .is_some_and(|w| w.strong_count() == 0)
+                {
+                    bshard.entries.remove(&ino);
+                }
+            }
             self.invalidate_dir(ino);
         }
         forgotten
@@ -1973,6 +2380,7 @@ impl MetaCache {
 
         // 4. Evict OTHER parents first (strictly skipping `parent_ino` and clearing their
         //    `complete_dirs`) so `parent_ino` can install all `entries` atomically without truncation.
+        let mut evicted_for_reclaim = Vec::new();
         if shard.child_count.saturating_add(entries.len()) > self.dir_cap_per_shard {
             evict_other_dir_children_for_budget(
                 &mut shard,
@@ -1980,6 +2388,7 @@ impl MetaCache {
                 entries.len(),
                 parent_ino,
                 now,
+                &mut evicted_for_reclaim,
             );
         }
 
@@ -2001,7 +2410,13 @@ impl MetaCache {
             return false;
         }
 
-        shard.complete_dirs.insert(parent_ino, now + ttl);
+        insert_complete_dir(
+            &mut shard,
+            parent_ino,
+            now + ttl,
+            now,
+            self.complete_dirs_cap_per_shard,
+        );
 
         if let Some(snap_entries) = snapshot {
             if let Some(old) = shard.snapshots.remove(&parent_ino) {
@@ -2047,6 +2462,11 @@ impl MetaCache {
             }
         }
 
+        drop(shard);
+        if !evicted_for_reclaim.is_empty() {
+            self.record_evicted_file_dentries(evicted_for_reclaim);
+        }
+
         true
     }
 
@@ -2081,7 +2501,13 @@ impl MetaCache {
                 now,
             );
         }
-        shard.complete_dirs.insert(dir_ino, now + ttl);
+        insert_complete_dir(
+            &mut shard,
+            dir_ino,
+            now + ttl,
+            now,
+            self.complete_dirs_cap_per_shard,
+        );
         shard.snapshots.insert(
             dir_ino,
             DirSnapshot {
@@ -2104,11 +2530,18 @@ impl MetaCache {
             self.clear_dir_complete(dir_ino);
             return;
         }
-        let expires_at = Instant::now() + ttl;
+        let now = Instant::now();
+        let expires_at = now + ttl;
         let mut shard = self.dir_shards[Self::shard_idx(dir_ino)]
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        shard.complete_dirs.insert(dir_ino, expires_at);
+        insert_complete_dir(
+            &mut shard,
+            dir_ino,
+            expires_at,
+            now,
+            self.complete_dirs_cap_per_shard,
+        );
     }
 
     /// Clear completeness tracking for `dir_ino`.
@@ -2158,6 +2591,23 @@ impl MetaCache {
         }
     }
 
+    /// Clear ALL directory caches (`children`, `negatives`, `snapshots`, `complete_dirs`)
+    /// across all 64 shards and advance `evict_epoch` (O(64) shard locks, safe even when
+    /// cold directories have been evicted from auxiliary tracking maps).
+    pub fn clear_all_dirs(&self) {
+        for lock in &self.dir_shards {
+            let mut shard = lock.write().unwrap_or_else(|p| p.into_inner());
+            shard.children.clear();
+            shard.negatives.clear();
+            shard.snapshots.clear();
+            shard.complete_dirs.clear();
+            shard.child_count = 0;
+            shard.neg_count = 0;
+            shard.snapshot_entry_count = 0;
+            shard.bump_all_dir_gens();
+        }
+    }
+
     /// Clear all cached negative dentries across all 64 shards
     /// (called on `clear_clean_meta` and `RecallToShared`).
     pub fn clear_all_negatives(&self) {
@@ -2183,41 +2633,70 @@ impl MetaCache {
 
     /// Insert a positive `(parent_ino, name) -> child_ino` entry and clear any negative entry.
     pub fn put_child(&self, parent_ino: u64, name: String, child_ino: u64, ttl: Duration) {
+        let _ = self.put_child_tracking_eviction(parent_ino, name, child_ino, ttl);
+    }
+
+    /// Variant of [`Self::put_child`] that returns `true` if `DirCacheShard::children` hit its
+    /// per-shard cap and evicted cold entries (spilling evicted regular-file dentries into
+    /// `reclaim_ring` strictly outside the `dir_shards` lock).
+    pub fn put_child_tracking_eviction(
+        &self,
+        parent_ino: u64,
+        name: String,
+        child_ino: u64,
+        ttl: Duration,
+    ) -> bool {
         let now = Instant::now();
-        let mut shard = self.dir_shards[Self::shard_idx(parent_ino)]
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut evicted_for_reclaim = Vec::new();
+        let did_evict = {
+            let mut shard = self.dir_shards[Self::shard_idx(parent_ino)]
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
 
-        let mut removed_neg = false;
-        let mut empty_neg = false;
-        if let Some(negs) = shard.negatives.get_mut(&parent_ino) {
-            removed_neg = negs.remove(&name).is_some();
-            empty_neg = negs.is_empty();
-        }
-        if removed_neg {
-            shard.neg_count = shard.neg_count.saturating_sub(1);
-        }
-        if empty_neg {
-            shard.negatives.remove(&parent_ino);
-        }
-
-        if shard.child_count >= self.dir_cap_per_shard {
-            evict_dir_children(&mut shard, self.dir_cap_per_shard, now);
-        }
-
-        if ttl.is_zero() {
-            shard.complete_dirs.remove(&parent_ino);
-        } else if let Some(exp) = shard.complete_dirs.get_mut(&parent_ino) {
-            let child_exp = now + ttl;
-            if child_exp < *exp {
-                *exp = child_exp;
+            let mut removed_neg = false;
+            let mut empty_neg = false;
+            if let Some(negs) = shard.negatives.get_mut(&parent_ino) {
+                removed_neg = negs.remove(&name).is_some();
+                empty_neg = negs.is_empty();
             }
-        }
+            if removed_neg {
+                shard.neg_count = shard.neg_count.saturating_sub(1);
+            }
+            if empty_neg {
+                shard.negatives.remove(&parent_ino);
+            }
 
-        let dir = shard.children.entry(parent_ino).or_default();
-        if dir.insert(name, (child_ino, now, ttl)).is_none() {
-            shard.child_count += 1;
+            let did_evict = if shard.child_count >= self.dir_cap_per_shard {
+                evict_dir_children(
+                    &mut shard,
+                    self.dir_cap_per_shard,
+                    now,
+                    &mut evicted_for_reclaim,
+                );
+                true
+            } else {
+                false
+            };
+
+            if ttl.is_zero() {
+                shard.complete_dirs.remove(&parent_ino);
+            } else if let Some(exp) = shard.complete_dirs.get_mut(&parent_ino) {
+                let child_exp = now + ttl;
+                if child_exp < *exp {
+                    *exp = child_exp;
+                }
+            }
+
+            let dir = shard.children.entry(parent_ino).or_default();
+            if dir.insert(name, (child_ino, now, ttl)).is_none() {
+                shard.child_count += 1;
+            }
+            did_evict
+        };
+        if !evicted_for_reclaim.is_empty() {
+            self.record_evicted_file_dentries(evicted_for_reclaim);
         }
+        did_evict
     }
 
     /// Atomically invalidate `parent_ino`'s materialized `ReaddirPlus` snapshot, clear any
@@ -2250,129 +2729,167 @@ impl MetaCache {
         ttl: Duration,
         incremental_snapshot: bool,
     ) {
+        let _ = self.put_child_update_snapshot_tracking_eviction(
+            parent_ino,
+            name,
+            child_ino,
+            dtype,
+            ttl,
+            incremental_snapshot,
+        );
+    }
+
+    /// Variant of [`Self::put_child_update_snapshot`] returning `true` when `dir_shards`
+    /// evicted cold child entries (spilling evicted regular-file dentries into `reclaim_ring`
+    /// strictly outside the `dir_shards` lock).
+    pub fn put_child_update_snapshot_tracking_eviction(
+        &self,
+        parent_ino: u64,
+        name: String,
+        child_ino: u64,
+        dtype: u8,
+        ttl: Duration,
+        incremental_snapshot: bool,
+    ) -> bool {
         let now = Instant::now();
-        let mut shard = self.dir_shards[Self::shard_idx(parent_ino)]
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut evicted_for_reclaim = Vec::new();
+        let did_evict = {
+            let mut shard = self.dir_shards[Self::shard_idx(parent_ino)]
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
 
-        shard.bump_dir_gen(parent_ino);
+            shard.bump_dir_gen(parent_ino);
 
-        let mut removed_neg = false;
-        let mut empty_neg = false;
-        if let Some(negs) = shard.negatives.get_mut(&parent_ino) {
-            removed_neg = negs.remove(&name).is_some();
-            empty_neg = negs.is_empty();
-        }
-        if removed_neg {
-            shard.neg_count = shard.neg_count.saturating_sub(1);
-        }
-        if empty_neg {
-            shard.negatives.remove(&parent_ino);
-        }
-
-        if ttl.is_zero() {
-            if let Some(old_snap) = shard.snapshots.remove(&parent_ino) {
-                shard.snapshot_entry_count = shard
-                    .snapshot_entry_count
-                    .saturating_sub(old_snap.entries.len());
+            let mut removed_neg = false;
+            let mut empty_neg = false;
+            if let Some(negs) = shard.negatives.get_mut(&parent_ino) {
+                removed_neg = negs.remove(&name).is_some();
+                empty_neg = negs.is_empty();
             }
-            let mut removed_child = false;
-            let mut empty_children = false;
-            if let Some(children) = shard.children.get_mut(&parent_ino) {
-                removed_child = children.remove(&name).is_some();
-                empty_children = children.is_empty();
+            if removed_neg {
+                shard.neg_count = shard.neg_count.saturating_sub(1);
             }
-            if removed_child {
-                shard.child_count = shard.child_count.saturating_sub(1);
+            if empty_neg {
+                shard.negatives.remove(&parent_ino);
             }
-            if empty_children {
-                shard.children.remove(&parent_ino);
-            }
-            shard.complete_dirs.remove(&parent_ino);
-            return;
-        }
 
-        if shard.child_count >= self.dir_cap_per_shard {
-            evict_dir_children(&mut shard, self.dir_cap_per_shard, now);
-        }
-
-        let is_complete = if let Some(exp) = shard.complete_dirs.get_mut(&parent_ino) {
-            let child_exp = now + ttl;
-            if child_exp < *exp {
-                *exp = child_exp;
-            }
-            now < *exp
-        } else {
-            false
-        };
-        let prev_child = {
-            let dir = shard.children.entry(parent_ino).or_default();
-            dir.insert(name.clone(), (child_ino, now, ttl))
-        };
-        if prev_child.is_none() {
-            shard.child_count += 1;
-        }
-
-        if !incremental_snapshot {
-            if let Some(old_snap) = shard.snapshots.remove(&parent_ino) {
-                shard.snapshot_entry_count = shard
-                    .snapshot_entry_count
-                    .saturating_sub(old_snap.entries.len());
-            }
-            return;
-        }
-
-        // Incremental DirSnapshot maintenance in `SingleWriter`:
-        // preserve warm snapshots across local `create`/`mkdir`/`symlink`/`mknod`/`link`.
-        let mut drop_snap = false;
-        let mut added_entry = false;
-        let snapshot_entry_count = shard.snapshot_entry_count;
-        if let Some(snap) = shard.snapshots.get_mut(&parent_ino) {
-            if !snap.is_fresh(now) {
-                drop_snap = true;
-            } else {
-                // O(1) skip linear scan when directory is complete and `name` is brand new.
-                let existing_pos = if prev_child.is_none() && is_complete {
-                    None
-                } else {
-                    snap.entries
-                        .iter()
-                        .position(|e| e.name.as_ref() == name.as_str())
-                };
-                if let Some(pos) = existing_pos {
-                    let existing = &snap.entries[pos];
-                    if existing.ino != child_ino || existing.dtype != dtype {
-                        let vec = Arc::make_mut(&mut snap.entries);
-                        vec[pos].ino = child_ino;
-                        vec[pos].dtype = dtype;
-                    }
-                } else if snap.entries.len() < self.dir_cap_per_shard
-                    && snapshot_entry_count < self.snapshot_entries_cap_per_shard
-                {
-                    let cookie = snap.next_cookie.max(1);
-                    snap.next_cookie = cookie.saturating_add(1);
-                    Arc::make_mut(&mut snap.entries).push(CompactDirEntry {
-                        cookie,
-                        ino: child_ino,
-                        name: name.into_boxed_str(),
-                        dtype,
-                    });
-                    added_entry = true;
-                } else {
-                    drop_snap = true;
+            if ttl.is_zero() {
+                if let Some(old_snap) = shard.snapshots.remove(&parent_ino) {
+                    shard.snapshot_entry_count = shard
+                        .snapshot_entry_count
+                        .saturating_sub(old_snap.entries.len());
                 }
+                let mut removed_child = false;
+                let mut empty_children = false;
+                if let Some(children) = shard.children.get_mut(&parent_ino) {
+                    removed_child = children.remove(&name).is_some();
+                    empty_children = children.is_empty();
+                }
+                if removed_child {
+                    shard.child_count = shard.child_count.saturating_sub(1);
+                }
+                if empty_children {
+                    shard.children.remove(&parent_ino);
+                }
+                shard.complete_dirs.remove(&parent_ino);
+                return false;
             }
-        }
-        if added_entry {
-            shard.snapshot_entry_count = shard.snapshot_entry_count.saturating_add(1);
-        }
-        if drop_snap {
-            if let Some(old_snap) = shard.snapshots.remove(&parent_ino) {
-                shard.snapshot_entry_count = shard
-                    .snapshot_entry_count
-                    .saturating_sub(old_snap.entries.len());
+
+            let did_evict = if shard.child_count >= self.dir_cap_per_shard {
+                evict_dir_children(
+                    &mut shard,
+                    self.dir_cap_per_shard,
+                    now,
+                    &mut evicted_for_reclaim,
+                );
+                true
+            } else {
+                false
+            };
+
+            let is_complete = if let Some(exp) = shard.complete_dirs.get_mut(&parent_ino) {
+                let child_exp = now + ttl;
+                if child_exp < *exp {
+                    *exp = child_exp;
+                }
+                now < *exp
+            } else {
+                false
+            };
+            let prev_child = {
+                let dir = shard.children.entry(parent_ino).or_default();
+                dir.insert(name.clone(), (child_ino, now, ttl))
+            };
+            if prev_child.is_none() {
+                shard.child_count += 1;
             }
+
+            if !incremental_snapshot {
+                if let Some(old_snap) = shard.snapshots.remove(&parent_ino) {
+                    shard.snapshot_entry_count = shard
+                        .snapshot_entry_count
+                        .saturating_sub(old_snap.entries.len());
+                }
+                did_evict
+            } else {
+                // Incremental DirSnapshot maintenance in `SingleWriter`:
+                // preserve warm snapshots across local `create`/`mkdir`/`symlink`/`mknod`/`link`.
+                let mut drop_snap = false;
+                let mut added_entry = false;
+                let snapshot_entry_count = shard.snapshot_entry_count;
+                if let Some(snap) = shard.snapshots.get_mut(&parent_ino) {
+                    if !snap.is_fresh(now) {
+                        drop_snap = true;
+                    } else {
+                        // O(1) skip linear scan when directory is complete and `name` is brand new.
+                        let existing_pos = if prev_child.is_none() && is_complete {
+                            None
+                        } else {
+                            snap.entries
+                                .iter()
+                                .position(|e| e.name.as_ref() == name.as_str())
+                        };
+                        if let Some(pos) = existing_pos {
+                            let existing = &snap.entries[pos];
+                            if existing.ino != child_ino || existing.dtype != dtype {
+                                let vec = Arc::make_mut(&mut snap.entries);
+                                vec[pos].ino = child_ino;
+                                vec[pos].dtype = dtype;
+                            }
+                        } else if snap.entries.len() < self.dir_cap_per_shard
+                            && snapshot_entry_count < self.snapshot_entries_cap_per_shard
+                        {
+                            let cookie = snap.next_cookie.max(1);
+                            snap.next_cookie = cookie.saturating_add(1);
+                            Arc::make_mut(&mut snap.entries).push(CompactDirEntry {
+                                cookie,
+                                ino: child_ino,
+                                name: name.into_boxed_str(),
+                                dtype,
+                            });
+                            added_entry = true;
+                        } else {
+                            drop_snap = true;
+                        }
+                    }
+                }
+                if added_entry {
+                    shard.snapshot_entry_count = shard.snapshot_entry_count.saturating_add(1);
+                }
+                if drop_snap {
+                    if let Some(old_snap) = shard.snapshots.remove(&parent_ino) {
+                        shard.snapshot_entry_count = shard
+                            .snapshot_entry_count
+                            .saturating_sub(old_snap.entries.len());
+                    }
+                }
+                did_evict
+            }
+        };
+        if !evicted_for_reclaim.is_empty() {
+            self.record_evicted_file_dentries(evicted_for_reclaim);
         }
+        did_evict
     }
 
     /// Record a negative lookup (`ENOENT`) for `(parent_ino, name)`.
@@ -2598,6 +3115,21 @@ impl MetaCache {
             .sum()
     }
 
+    /// Total cached inodes currently holding an out-of-line `Box<InodeCold>`.
+    pub fn cached_cold_inode_count(&self) -> usize {
+        self.inode_shards
+            .iter()
+            .map(|s| {
+                s.read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .inodes
+                    .values()
+                    .filter(|m| m.has_cold())
+                    .count()
+            })
+            .sum()
+    }
+
     /// Total cached directory snapshots across all 64 shards.
     pub fn cached_snapshot_count(&self) -> usize {
         self.dir_shards
@@ -2606,12 +3138,695 @@ impl MetaCache {
             .sum()
     }
 
-    /// Total detached per-inode barriers across all 64 shards.
-    pub fn detached_barrier_count(&self) -> usize {
-        self.inode_shards
+    /// Total `complete_dirs` entries across all 64 shards.
+    pub fn complete_dir_count(&self) -> usize {
+        self.dir_shards
             .iter()
-            .map(|s| s.read().unwrap_or_else(|p| p.into_inner()).barriers.len())
+            .map(|s| {
+                s.read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .complete_dirs
+                    .len()
+            })
             .sum()
+    }
+
+    /// Total entries currently stored in the 64-sharded active barrier table.
+    pub fn detached_barrier_count(&self) -> usize {
+        self.barrier_shards
+            .iter()
+            .map(|s| s.read().unwrap_or_else(|p| p.into_inner()).entries.len())
+            .sum()
+    }
+
+    /// Total currently live (`strong_count > 0`) per-inode ordering barriers across all 64 shards.
+    pub fn live_barrier_count(&self) -> usize {
+        self.barrier_shards
+            .iter()
+            .map(|s| {
+                s.read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .entries
+                    .values()
+                    .filter(|w| w.strong_count() > 0)
+                    .count()
+            })
+            .sum()
+    }
+
+    /// Periodic low-overhead maintenance sweep across all 64 shards (one shard lock at a time):
+    /// 1. Prunes dead `Weak` barrier entries and shrinks sparse barrier maps.
+    /// 2. Compacts flushed idle `Box<InodeCold>` allocations (sweeping expired xattrs, folding
+    ///    already-flushed `local_size`/`local_mtime_ns` into `meta.stat`, and dropping empty cold
+    ///    boxes back to `None`), evicts expired unpinned inodes when above shard cap, and shrinks
+    ///    oversized sparse inode/symlink maps.
+    /// 3. Sweeps expired `complete_dirs`, `negatives`, and `snapshots` and shrinks sparse dir maps.
+    pub fn run_maintenance<F>(&self, mut is_dirty: F) -> MetaCacheMaintenanceReport
+    where
+        F: FnMut(u64) -> bool,
+    {
+        let now = Instant::now();
+        let now_us = monotonic_now_us();
+        let xattr_ttl = self.cfg.xattr_ttl;
+        let symlink_ttl_us = self.cfg.symlink_ttl.as_micros().min(u64::MAX as u128) as u64;
+        let mut report = MetaCacheMaintenanceReport::default();
+
+        // 1. Prune dead Weak barrier entries.
+        for lock in &self.barrier_shards {
+            let mut shard = lock.write().unwrap_or_else(|p| p.into_inner());
+            shard.entries.retain(|_, w| w.strong_count() > 0);
+            shard.inserts_since_prune = 0;
+            if shard.entries.capacity() > BARRIER_SHRINK_MIN_CAP * 2
+                && shard.entries.len() * 4 < shard.entries.capacity()
+            {
+                let target = shard.entries.len().max(BARRIER_SHRINK_MIN_CAP);
+                shard.entries.shrink_to(target);
+            }
+            report.barrier_entries += shard.entries.len();
+        }
+
+        // 2. Compact idle flushed `InodeCold` boxes, sweep expired unpinned inodes, shrink maps.
+        for lock in &self.inode_shards {
+            let mut shard = lock.write().unwrap_or_else(|p| p.into_inner());
+            for (&ino, meta) in shard.inodes.iter_mut() {
+                let mut dropped_cold = false;
+                if let Some(c) = meta.cold.as_deref_mut() {
+                    if !c.xattrs.is_empty() {
+                        c.xattrs
+                            .retain(|_, v| now.saturating_duration_since(v.cached_at) < xattr_ttl);
+                    }
+                    let no_open = c.open_readers == 0
+                        && c.open_writers == 0
+                        && c.open_server_fhs == 0
+                        && c.open_passthrough == 0
+                        && c.open_cached == 0;
+                    if no_open
+                        && (c.local_size.is_some() || c.local_mtime_ns.is_some())
+                        && !is_dirty(ino)
+                    {
+                        if let Some(sz) = c.local_size.take() {
+                            if sz > meta.stat.size {
+                                meta.stat.size = sz;
+                            }
+                        }
+                        if let Some(mt) = c.local_mtime_ns.take() {
+                            if mt > meta.stat.mtime_ns {
+                                meta.stat.mtime_ns = mt;
+                            }
+                        }
+                    }
+                    if c.is_empty() {
+                        dropped_cold = true;
+                    }
+                }
+                if dropped_cold {
+                    meta.cold = None;
+                    report.compacted_cold += 1;
+                }
+            }
+
+            if shard.inodes.len() > self.inode_cap_per_shard && shard.unpinned_count > 0 {
+                let evicted = evict_inode_shard(
+                    &mut shard,
+                    self.inode_cap_per_shard,
+                    now_us,
+                    &self.pinned_inodes,
+                );
+                report.evicted_inodes.extend(evicted);
+            }
+
+            if symlink_ttl_us > 0 && !shard.symlinks.is_empty() {
+                shard
+                    .symlinks
+                    .retain(|_, (_, ts_us)| now_us.saturating_sub(*ts_us) < symlink_ttl_us);
+            }
+
+            let inode_shrink_floor = self.inode_cap_per_shard.clamp(64, 1024);
+            if (shard.inodes.capacity() > 4096 || shard.inodes.capacity() > inode_shrink_floor * 2)
+                && shard.inodes.len().saturating_mul(4) < shard.inodes.capacity()
+            {
+                let target = shard.inodes.len().max(inode_shrink_floor);
+                shard.inodes.shrink_to(target);
+            }
+            if shard.symlinks.capacity() > 128 && shard.symlinks.len() * 4 < shard.symlinks.capacity()
+            {
+                let target = shard.symlinks.len().max(32);
+                shard.symlinks.shrink_to(target);
+            }
+
+            let total = shard.inodes.len();
+            report.total_inodes += total;
+            report.pinned_inodes += total.saturating_sub(shard.unpinned_count);
+            report.cold_inodes += shard.inodes.values().filter(|m| m.has_cold()).count();
+        }
+
+        // 3. Sweep expired directory metadata and shrink sparse outer & inner dir shard maps.
+        for lock in &self.dir_shards {
+            let mut shard = lock.write().unwrap_or_else(|p| p.into_inner());
+            shard.complete_dirs.retain(|_, exp| now < *exp);
+
+            let mut rem_neg = 0usize;
+            shard.negatives.retain(|_, map| {
+                map.retain(|_, exp| now < *exp);
+                if map.capacity() > 256 && map.len().saturating_mul(4) < map.capacity() {
+                    let target = map.len().max(64);
+                    map.shrink_to(target);
+                }
+                rem_neg += map.len();
+                !map.is_empty()
+            });
+            shard.neg_count = rem_neg;
+
+            for map in shard.children.values_mut() {
+                if map.capacity() > 256 && map.len().saturating_mul(4) < map.capacity() {
+                    let target = map.len().max(64);
+                    map.shrink_to(target);
+                }
+            }
+
+            let mut rem_snap_entries = 0usize;
+            shard.snapshots.retain(|_, snap| {
+                if snap.is_fresh(now) {
+                    rem_snap_entries = rem_snap_entries.saturating_add(snap.entries.len());
+                    true
+                } else {
+                    false
+                }
+            });
+            shard.snapshot_entry_count = rem_snap_entries;
+
+            if shard.complete_dirs.capacity() > 128
+                && shard.complete_dirs.len() * 4 < shard.complete_dirs.capacity()
+            {
+                let target = shard.complete_dirs.len().max(32);
+                shard.complete_dirs.shrink_to(target);
+            }
+            if shard.children.capacity() > 128
+                && shard.children.len() * 4 < shard.children.capacity()
+            {
+                let target = shard.children.len().max(32);
+                shard.children.shrink_to(target);
+            }
+            if shard.negatives.capacity() > 128
+                && shard.negatives.len() * 4 < shard.negatives.capacity()
+            {
+                let target = shard.negatives.len().max(32);
+                shard.negatives.shrink_to(target);
+            }
+            if shard.snapshots.capacity() > 128
+                && shard.snapshots.len() * 4 < shard.snapshots.capacity()
+            {
+                let target = shard.snapshots.len().max(32);
+                shard.snapshots.shrink_to(target);
+            }
+            if shard.dir_mutation_gen.capacity() > 256
+                && shard.dir_mutation_gen.len() * 4 < shard.dir_mutation_gen.capacity()
+            {
+                let target = shard.dir_mutation_gen.len().max(64);
+                shard.dir_mutation_gen.shrink_to(target);
+            }
+
+            report.complete_dirs += shard.complete_dirs.len();
+            report.dir_entries += shard.child_count;
+        }
+
+        // 4. Prune expired `recent_local_mutations` (> 30s) and shrink sparse mutation maps.
+        for lock in &self.recent_local_mutations {
+            let mut map = lock.lock().unwrap_or_else(|p| p.into_inner());
+            map.retain(|_, &mut (_, ts)| {
+                now.saturating_duration_since(ts) < RECENT_LOCAL_MUTATION_TTL
+            });
+            if map.capacity() > 256 && map.len() * 4 < map.capacity() {
+                let target = map.len().max(64);
+                map.shrink_to(target);
+            }
+        }
+        for lock in &self.inflight_local_mutations {
+            let mut map = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if map.capacity() > 128 && map.len() * 4 < map.capacity() {
+                let target = map.len().max(32);
+                map.shrink_to(target);
+            }
+        }
+
+        // 5. Prune dead (forgotten/non-regular) entries from bounded `reclaim_ring` shards
+        //    and shrink sparse ring capacities (strictly acquiring one lock at a time).
+        for shard_idx in 0..META_CACHE_SHARDS {
+            let child_inos: Vec<u64> = {
+                let ring = self.reclaim_ring[shard_idx]
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if ring.is_empty() {
+                    drop(ring);
+                    let mut ring_mut = self.reclaim_ring[shard_idx]
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if ring_mut.capacity() > 256 && ring_mut.is_empty() {
+                        ring_mut.shrink_to(0);
+                    }
+                    continue;
+                }
+                ring.iter().map(|c| c.child_ino).collect()
+            };
+            let dead: HashSet<u64> = {
+                let ishard = self.inode_shards[shard_idx]
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                child_inos
+                    .into_iter()
+                    .filter(|ino| {
+                        ishard.inodes.get(ino).is_none_or(|m| {
+                            m.lookup_count == 0 || !m.stat.is_reg() || m.stat.nlink > 1
+                        })
+                    })
+                    .collect()
+            };
+            let mut ring = self.reclaim_ring[shard_idx]
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if !dead.is_empty() {
+                ring.retain(|c| !dead.contains(&c.child_ino));
+            }
+            if ring.capacity() > 256 && ring.len().saturating_mul(4) < ring.capacity() {
+                let target = ring.len().max(64);
+                ring.shrink_to(target);
+            }
+        }
+
+        // Re-sync global pinned counter from exact full sweep (defensive self-heal).
+        self.pinned_inodes
+            .store(report.pinned_inodes, Ordering::Relaxed);
+
+        report
+    }
+
+    /// Record a regular-file dentry into the bounded sharded `reclaim_ring` (used when
+    /// `metadata_ttl == 0` bypasses `DirCacheShard::children` so proactive reclaim can
+    /// still expire cold kernel dentries cleanly).
+    pub fn record_file_dentry_for_reclaim(&self, parent_ino: u64, child_ino: u64, name: &str) {
+        if child_ino <= 1 || name.is_empty() {
+            return;
+        }
+        let is_eligible_file = {
+            let ishard = self.inode_shards[Self::shard_idx(child_ino)]
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            ishard.inodes.get(&child_ino).is_some_and(|m| {
+                m.lookup_count > 0
+                    && m.stat.is_reg()
+                    && m.stat.nlink <= 1
+                    && !m.unlinked_open()
+            })
+        };
+        if !is_eligible_file {
+            return;
+        }
+        let idx = Self::shard_idx(child_ino);
+        let mut ring = self.reclaim_ring[idx]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if ring.len() >= self.reclaim_ring_cap_per_shard {
+            ring.pop_front();
+        }
+        ring.push_back(ReclaimDentry {
+            parent_ino,
+            child_ino,
+            name: name.into(),
+        });
+    }
+
+    /// Spill evicted `DirCacheShard::children` entries into the bounded `reclaim_ring`
+    /// strictly OUTSIDE `dir_shards` lock, filtering out non-regular files and forgotten inodes.
+    fn record_evicted_file_dentries(&self, evicted: Vec<ReclaimDentry>) {
+        if evicted.is_empty() || self.pinned_inode_count() == 0 {
+            return;
+        }
+        let mut by_shard: [Vec<ReclaimDentry>; META_CACHE_SHARDS] =
+            std::array::from_fn(|_| Vec::new());
+        for cand in evicted {
+            if cand.child_ino > 1 {
+                by_shard[Self::shard_idx(cand.child_ino)].push(cand);
+            }
+        }
+        for (idx, group) in by_shard.into_iter().enumerate() {
+            if group.is_empty() {
+                continue;
+            }
+            let eligible: Vec<ReclaimDentry> = {
+                let ishard = self.inode_shards[idx]
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                group
+                    .into_iter()
+                    .filter(|c| {
+                        ishard.inodes.get(&c.child_ino).is_some_and(|m| {
+                            m.lookup_count > 0
+                                && m.stat.is_reg()
+                                && m.stat.nlink <= 1
+                                && !m.unlinked_open()
+                        })
+                    })
+                    .collect()
+            };
+            if eligible.is_empty() {
+                continue;
+            }
+            let mut ring = self.reclaim_ring[idx]
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for cand in eligible {
+                if ring.len() >= self.reclaim_ring_cap_per_shard {
+                    ring.pop_front();
+                }
+                ring.push_back(cand);
+            }
+        }
+    }
+
+    /// Evaluate ALL POSIX safety gates for proactive cold-file kernel dentry reclaim.
+    /// Never holds more than one shard lock at a time.
+    fn evaluate_reclaim_candidate<F>(
+        &self,
+        child_ino: u64,
+        root_ino: u64,
+        now_us: u64,
+        min_age_us: u64,
+        is_dirty: &mut F,
+    ) -> ReclaimVerdict
+    where
+        F: FnMut(u64) -> bool,
+    {
+        if child_ino <= 1 || child_ino == root_ino {
+            return ReclaimVerdict::DropCandidate;
+        }
+        let inode_verdict = {
+            let ishard = self.inode_shards[Self::shard_idx(child_ino)]
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            match ishard.inodes.get(&child_ino) {
+                None => ReclaimVerdict::DropCandidate,
+                Some(meta) => {
+                    if meta.lookup_count == 0 || !meta.stat.is_reg() || meta.stat.nlink > 1 {
+                        ReclaimVerdict::DropCandidate
+                    } else if meta.has_any_open_handles()
+                        || meta.unlinked_open()
+                        || now_us.saturating_sub(meta.last_active_us()) < min_age_us
+                    {
+                        ReclaimVerdict::Defer
+                    } else {
+                        ReclaimVerdict::Reclaim
+                    }
+                }
+            }
+        };
+        if inode_verdict != ReclaimVerdict::Reclaim {
+            return inode_verdict;
+        }
+        if is_dirty(child_ino) {
+            return ReclaimVerdict::Defer;
+        }
+        ReclaimVerdict::Reclaim
+    }
+
+    /// Collect up to `min(pinned_inodes - soft_cap, max_batch)` cold, closed, clean,
+    /// single-link regular-file dentries eligible for proactive kernel
+    /// `FUSE_NOTIFY_INVAL_ENTRY(force_unhash = true)` reclaim.
+    ///
+    /// Safety invariants:
+    /// - NEVER returns directories, symlinks, root, hardlinks (`nlink > 1`), open files,
+    ///   unlinked-open files, dirty/inflight/`pending_enoent` files, or recently-active files
+    ///   (`age < min_age`).
+    /// - Clears `complete_dirs` for any parent whose cached child entry is removed so
+    ///   `lookup_child_complete` can NEVER fabricate false `-ENOENT`.
+    /// - Skips any `(parent, name)` whose cached mapping concurrently changed to a different
+    ///   inode (preventing cross-generation invalidation of a recreated file or directory).
+    pub fn collect_proactive_dentry_reclaims<F>(
+        &self,
+        root_ino: u64,
+        soft_cap: usize,
+        min_age: Duration,
+        max_batch: usize,
+        mut is_dirty: F,
+    ) -> Vec<ReclaimDentry>
+    where
+        F: FnMut(u64) -> bool,
+    {
+        if soft_cap == 0 || max_batch == 0 {
+            return Vec::new();
+        }
+        let pinned = self.pinned_inode_count();
+        if pinned <= soft_cap {
+            return Vec::new();
+        }
+        let budget = (pinned - soft_cap).min(max_batch);
+        let now_us = monotonic_now_us();
+        let min_age_us = min_age.as_micros().min(u64::MAX as u128) as u64;
+        let start_shard =
+            self.reclaim_scan_cursor.fetch_add(1, Ordering::Relaxed) & (META_CACHE_SHARDS - 1);
+
+        let mut out: Vec<ReclaimDentry> = Vec::with_capacity(budget.min(1024));
+        let mut seen_children: HashSet<u64> = HashSet::new();
+
+        // Pass 1: drain oldest cold regular-file candidates from `reclaim_ring` shards first
+        // (covers evicted huge-directory children and `metadata_ttl == 0` workloads).
+        let per_ring_inspect = ((budget.saturating_mul(2)) / META_CACHE_SHARDS).clamp(64, 1024);
+        for offset in 0..META_CACHE_SHARDS {
+            if out.len() >= budget {
+                break;
+            }
+            let shard_idx = (start_shard + offset) & (META_CACHE_SHARDS - 1);
+            let popped: Vec<ReclaimDentry> = {
+                let mut ring = self.reclaim_ring[shard_idx]
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let take = ring.len().min(per_ring_inspect);
+                ring.drain(..take).collect()
+            };
+            if popped.is_empty() {
+                continue;
+            }
+            let mut deferred = Vec::new();
+            let mut remove_from_dir: Vec<(u64, u64, Box<str>)> = Vec::new();
+            for cand in popped {
+                if out.len() >= budget {
+                    deferred.push(cand);
+                    continue;
+                }
+                if !seen_children.insert(cand.child_ino) {
+                    continue;
+                }
+                match self.evaluate_reclaim_candidate(
+                    cand.child_ino,
+                    root_ino,
+                    now_us,
+                    min_age_us,
+                    &mut is_dirty,
+                ) {
+                    ReclaimVerdict::Reclaim => {
+                        // Guard against `(parent, name)` having been concurrently replaced by
+                        // a different inode (e.g. unlinked & recreated as a directory).
+                        if let Some(cur_ino) = self.lookup_child_any(cand.parent_ino, &cand.name) {
+                            if cur_ino != cand.child_ino {
+                                continue;
+                            }
+                            remove_from_dir.push((
+                                cand.parent_ino,
+                                cand.child_ino,
+                                cand.name.clone(),
+                            ));
+                        }
+                        out.push(cand);
+                    }
+                    ReclaimVerdict::DropCandidate => {}
+                    ReclaimVerdict::Defer => {
+                        deferred.push(cand);
+                    }
+                }
+            }
+            for (parent_ino, child_ino, name) in remove_from_dir {
+                self.remove_child_if_matches_ino(parent_ino, &name, child_ino);
+            }
+            if !deferred.is_empty() {
+                let mut ring = self.reclaim_ring[shard_idx]
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                for cand in deferred {
+                    if ring.len() >= self.reclaim_ring_cap_per_shard {
+                        break;
+                    }
+                    ring.push_back(cand);
+                }
+            }
+        }
+
+        // Pass 2: if still below budget, scan `dir_shards[s].children` round-robin across shards.
+        for offset in 0..META_CACHE_SHARDS {
+            if out.len() >= budget {
+                break;
+            }
+            let shard_idx = (start_shard + offset) & (META_CACHE_SHARDS - 1);
+            let need = budget - out.len();
+            let inspect_limit = need.saturating_mul(2).clamp(64, 2048);
+
+            let snapshot: Vec<ReclaimDentry> = {
+                let dshard = self.dir_shards[shard_idx]
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                if dshard.child_count == 0 {
+                    continue;
+                }
+                let mut cands = Vec::with_capacity(inspect_limit.min(dshard.child_count));
+                'outer: for (&parent_ino, children) in &dshard.children {
+                    for (name, &(child_ino, _, _)) in children {
+                        if child_ino > 1 {
+                            cands.push(ReclaimDentry {
+                                parent_ino,
+                                child_ino,
+                                name: name.as_str().into(),
+                            });
+                            if cands.len() >= inspect_limit {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                cands
+            };
+            if snapshot.is_empty() {
+                continue;
+            }
+
+            let mut approved: Vec<ReclaimDentry> = Vec::new();
+            for cand in snapshot {
+                if approved.len() >= need {
+                    break;
+                }
+                if !seen_children.insert(cand.child_ino) {
+                    continue;
+                }
+                if self.evaluate_reclaim_candidate(
+                    cand.child_ino,
+                    root_ino,
+                    now_us,
+                    min_age_us,
+                    &mut is_dirty,
+                ) == ReclaimVerdict::Reclaim
+                {
+                    approved.push(cand);
+                }
+            }
+            if approved.is_empty() {
+                continue;
+            }
+
+            // Re-verify `(parent_ino, name) -> child_ino` under `dir_shards[shard_idx].write()`,
+            // removing matched entries and clearing `complete_dirs` so we never fabricate ENOENT
+            // or re-reclaim the same entry on the next tick.
+            let mut dshard = self.dir_shards[shard_idx]
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            for cand in approved {
+                let matched = dshard
+                    .children
+                    .get(&cand.parent_ino)
+                    .and_then(|m| m.get(cand.name.as_ref()))
+                    .is_some_and(|&(cur_ino, _, _)| cur_ino == cand.child_ino);
+                if !matched {
+                    continue;
+                }
+                let mut removed_child = false;
+                let mut empty_parent = false;
+                if let Some(m) = dshard.children.get_mut(&cand.parent_ino) {
+                    removed_child = m.remove(cand.name.as_ref()).is_some();
+                    empty_parent = m.is_empty();
+                }
+                if removed_child {
+                    dshard.child_count = dshard.child_count.saturating_sub(1);
+                }
+                if empty_parent {
+                    dshard.children.remove(&cand.parent_ino);
+                }
+                dshard.complete_dirs.remove(&cand.parent_ino);
+                out.push(cand);
+            }
+        }
+
+        out
+    }
+
+    fn remove_child_if_matches_ino(&self, parent_ino: u64, name: &str, expected_child_ino: u64) {
+        let mut dshard = self.dir_shards[Self::shard_idx(parent_ino)]
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let matched = dshard
+            .children
+            .get(&parent_ino)
+            .and_then(|m| m.get(name))
+            .is_some_and(|&(cur_ino, _, _)| cur_ino == expected_child_ino);
+        if !matched {
+            return;
+        }
+        let mut removed_child = false;
+        let mut empty_parent = false;
+        if let Some(m) = dshard.children.get_mut(&parent_ino) {
+            removed_child = m.remove(name).is_some();
+            empty_parent = m.is_empty();
+        }
+        if removed_child {
+            dshard.child_count = dshard.child_count.saturating_sub(1);
+        }
+        if empty_parent {
+            dshard.children.remove(&parent_ino);
+        }
+        dshard.complete_dirs.remove(&parent_ino);
+    }
+
+    #[cfg(test)]
+    pub fn backdate_inode_activity_for_test(&self, ino: u64, age: Duration) {
+        let age_us = age.as_micros().min(u64::MAX as u128) as u64;
+        let mut shard = self.inode_shards[Self::shard_idx(ino)]
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(meta) = shard.inodes.get_mut(&ino) {
+            meta.fetched_at_us = meta.fetched_at_us.saturating_sub(age_us);
+            meta.last_active_delta_ds = 0;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn reclaim_ring_len(&self) -> usize {
+        self.reclaim_ring
+            .iter()
+            .map(|r| r.lock().unwrap_or_else(|p| p.into_inner()).len())
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub fn total_dir_entry_count(&self) -> usize {
+        self.dir_shards
+            .iter()
+            .map(|s| s.read().unwrap_or_else(|p| p.into_inner()).child_count)
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub fn recent_local_mutations_shard_len(&self, ino: u64) -> usize {
+        self.recent_local_mutations[Self::shard_idx(ino)]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+
+    #[cfg(test)]
+    pub fn backdate_local_mutation_for_test(&self, ino: u64, age: Duration) {
+        let mut map = self.recent_local_mutations[Self::shard_idx(ino)]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = map.get_mut(&ino) {
+            if let Some(earlier) = Instant::now().checked_sub(age) {
+                entry.1 = earlier;
+            }
+        }
     }
 
     #[cfg(test)]
@@ -2641,20 +3856,20 @@ impl MetaCache {
     }
 }
 
-fn evict_inode_shard(shard: &mut InodeShard, cap: usize, now_us: u64) -> Vec<u64> {
+fn evict_inode_shard(
+    shard: &mut InodeShard,
+    cap: usize,
+    now_us: u64,
+    global_pinned: &AtomicUsize,
+) -> Vec<u64> {
     // O(1) short-circuit when every cached inode in this shard is pinned:
     // completely eliminates the O(N^2) linear scan + sort once pinned inodes exceed `cap`.
     if shard.unpinned_count == 0 {
         return Vec::new();
     }
 
-    // Reap idle detached barriers before evicting cached inodes.
-    if !shard.barriers.is_empty() {
-        shard.barriers.retain(|_, b| Arc::strong_count(b) > 1);
-    }
-
     let mut evicted = Vec::new();
-    // First pass: drop expired, unpinned entries (preserving any actively-held barrier).
+    // First pass: drop expired, unpinned entries.
     let expired: Vec<u64> = shard
         .inodes
         .iter()
@@ -2662,12 +3877,7 @@ fn evict_inode_shard(shard: &mut InodeShard, cap: usize, now_us: u64) -> Vec<u64
         .map(|(&ino, _)| ino)
         .collect();
     for ino in expired {
-        if let Some(meta) = shard.remove_inode(ino) {
-            if let Some(barrier) = meta.cold.and_then(|c| c.barrier) {
-                if Arc::strong_count(&barrier) > 1 {
-                    shard.barriers.insert(ino, barrier);
-                }
-            }
+        if shard.remove_inode(ino, global_pinned).is_some() {
             evicted.push(ino);
         }
     }
@@ -2685,16 +3895,37 @@ fn evict_inode_shard(shard: &mut InodeShard, cap: usize, now_us: u64) -> Vec<u64
     candidates.sort_unstable_by_key(|&(_, ts)| ts);
     let to_drop = shard.inodes.len().saturating_sub(target);
     for (ino, _) in candidates.into_iter().take(to_drop) {
-        if let Some(meta) = shard.remove_inode(ino) {
-            if let Some(barrier) = meta.cold.and_then(|c| c.barrier) {
-                if Arc::strong_count(&barrier) > 1 {
-                    shard.barriers.insert(ino, barrier);
-                }
-            }
+        if shard.remove_inode(ino, global_pinned).is_some() {
             evicted.push(ino);
         }
     }
     evicted
+}
+
+fn insert_complete_dir(
+    shard: &mut DirCacheShard,
+    dir_ino: u64,
+    expires_at: Instant,
+    now: Instant,
+    cap: usize,
+) {
+    if shard.complete_dirs.len() >= cap && !shard.complete_dirs.contains_key(&dir_ino) {
+        shard.complete_dirs.retain(|_, exp| now < *exp);
+        if shard.complete_dirs.len() >= cap {
+            let target = ((cap * 3) / 4).min(cap.saturating_sub(1));
+            let mut candidates: Vec<(u64, Instant)> = shard
+                .complete_dirs
+                .iter()
+                .map(|(&k, &exp)| (k, exp))
+                .collect();
+            candidates.sort_unstable_by_key(|&(_, exp)| exp);
+            let to_drop = shard.complete_dirs.len().saturating_sub(target);
+            for (ino, _) in candidates.into_iter().take(to_drop) {
+                shard.complete_dirs.remove(&ino);
+            }
+        }
+    }
+    shard.complete_dirs.insert(dir_ino, expires_at);
 }
 
 fn evict_symlink_shard(shard: &mut InodeShard, cap: usize, now_us: u64, ttl_us: u64) {
@@ -2760,14 +3991,19 @@ fn evict_dir_snapshots(
     }
 }
 
+/// Maximum evicted child dentries harvested into `reclaim_ring` per single shard eviction call.
+const MAX_HARVEST_PER_DIR_EVICT: usize = 8192;
+
 /// Evict children from **OTHER** parents (`p != protected_parent`) until
-/// `shard.child_count + needed <= cap`, clearing `complete_dirs` for every evicted parent.
+/// `shard.child_count + needed <= cap`, clearing `complete_dirs` for every evicted parent
+/// and harvesting evicted `(parent_ino, child_ino, name)` entries for proactive dentry reclaim.
 fn evict_other_dir_children_for_budget(
     shard: &mut DirCacheShard,
     cap: usize,
     needed: usize,
     protected_parent: u64,
     now: Instant,
+    evicted_out: &mut Vec<ReclaimDentry>,
 ) {
     if shard.child_count.saturating_add(needed) <= cap {
         return;
@@ -2781,7 +4017,17 @@ fn evict_other_dir_children_for_budget(
             return !map.is_empty();
         }
         let before = map.len();
-        map.retain(|_, (_, ts, ttl)| !ttl.is_zero() && now.saturating_duration_since(*ts) < *ttl);
+        map.retain(|name, &mut (child_ino, ts, ttl)| {
+            let keep = !ttl.is_zero() && now.saturating_duration_since(ts) < ttl;
+            if !keep && evicted_out.len() < MAX_HARVEST_PER_DIR_EVICT {
+                evicted_out.push(ReclaimDentry {
+                    parent_ino: p,
+                    child_ino,
+                    name: name.as_str().into(),
+                });
+            }
+            keep
+        });
         if map.len() < before {
             invalidated_parents.push(p);
         }
@@ -2811,16 +4057,41 @@ fn evict_other_dir_children_for_budget(
         if let Some(m) = shard.children.remove(&p) {
             shard.child_count = shard.child_count.saturating_sub(m.len());
             shard.complete_dirs.remove(&p);
+            for (name, (child_ino, _, _)) in m {
+                if evicted_out.len() >= MAX_HARVEST_PER_DIR_EVICT {
+                    break;
+                }
+                evicted_out.push(ReclaimDentry {
+                    parent_ino: p,
+                    child_ino,
+                    name: name.into_boxed_str(),
+                });
+            }
         }
     }
 }
 
-fn evict_dir_children(shard: &mut DirCacheShard, cap: usize, now: Instant) {
+fn evict_dir_children(
+    shard: &mut DirCacheShard,
+    cap: usize,
+    now: Instant,
+    evicted_out: &mut Vec<ReclaimDentry>,
+) {
     let mut remaining = 0usize;
     let mut invalidated_parents = Vec::new();
     shard.children.retain(|&parent_ino, map| {
         let before = map.len();
-        map.retain(|_, (_, ts, ttl)| !ttl.is_zero() && now.saturating_duration_since(*ts) < *ttl);
+        map.retain(|name, &mut (child_ino, ts, ttl)| {
+            let keep = !ttl.is_zero() && now.saturating_duration_since(ts) < ttl;
+            if !keep && evicted_out.len() < MAX_HARVEST_PER_DIR_EVICT {
+                evicted_out.push(ReclaimDentry {
+                    parent_ino,
+                    child_ino,
+                    name: name.as_str().into(),
+                });
+            }
+            keep
+        });
         if map.len() < before {
             invalidated_parents.push(parent_ino);
         }
@@ -2844,6 +4115,16 @@ fn evict_dir_children(shard: &mut DirCacheShard, cap: usize, now: Instant) {
         for p in drop_parents {
             if let Some(m) = shard.children.remove(&p) {
                 shard.child_count = shard.child_count.saturating_sub(m.len());
+                for (name, (child_ino, _, _)) in m {
+                    if evicted_out.len() >= MAX_HARVEST_PER_DIR_EVICT {
+                        break;
+                    }
+                    evicted_out.push(ReclaimDentry {
+                        parent_ino: p,
+                        child_ino,
+                        name: name.into_boxed_str(),
+                    });
+                }
             }
         }
     }
@@ -3362,11 +4643,14 @@ mod tests {
     fn inode_meta_lazy_barrier_no_xattrs_and_put_child_replace_snapshot() {
         let cache = MetaCache::new(MetaCacheConfig::default());
 
-        // 1. Lazy barrier: `None` on insert, allocated only on first `inode_barrier()`.
+        // 1. On-demand weak barrier table: zero `InodeCold` allocation on insert or barrier acquire!
         let mut st = sample_stat(300, 128);
         st.xattr_hint = XATTR_HINT_NONE;
         let inserted = cache.upsert_inode(st, 1, Duration::from_secs(30));
-        assert!(inserted.barrier().is_none(), "barrier must stay None on insert");
+        assert!(
+            cache.try_get_inode_barrier(300).is_none(),
+            "barrier must stay None on insert"
+        );
         assert!(!inserted.has_cold(), "clean inode must keep cold = None");
         assert!(inserted.no_xattrs());
         assert!(cache.has_no_xattrs(300));
@@ -3374,9 +4658,19 @@ mod tests {
 
         let b1 = cache.inode_barrier(300);
         let after_barrier = cache.get_inode_any(300).unwrap();
-        assert!(after_barrier.barrier().is_some());
+        assert!(
+            !after_barrier.has_cold(),
+            "acquiring inode_barrier must NOT allocate InodeCold"
+        );
+        assert!(cache.try_get_inode_barrier(300).is_some());
         let b2 = cache.inode_barrier(300);
         assert!(Arc::ptr_eq(&b1, &b2));
+        drop(b1);
+        drop(b2);
+        assert!(
+            cache.try_get_inode_barrier(300).is_none(),
+            "dropped barrier must not remain live"
+        );
 
         // 2. Virtual `user.sha256` positive cache preserves `no_xattrs`, while real xattr clears it.
         cache.put_xattr(300, DIGEST_XATTR.to_owned(), Some(vec![b'a'; 64]), 1);
@@ -3628,5 +4922,346 @@ mod tests {
             cached_syms >= MAX_SYMLINK_CACHE_ENTRIES / 2,
             "symlink cache should retain warm working set, got {cached_syms}"
         );
+    }
+
+    #[tokio::test]
+    async fn meta_cache_50k_inodes_zero_cold_leak_weak_barriers_and_bounded_complete_dirs() {
+        let cache = MetaCache::new(MetaCacheConfig {
+            max_inodes: 4_096,
+            max_dir_entries: 8_192,
+            ..Default::default()
+        });
+
+        // Touch 50,000 unique pinned inodes and acquire/drop `inode_barrier` on every one
+        // (simulating write/release/setattr/fsync across millions of small files).
+        for i in 1..=50_000u64 {
+            let ino = 100_000 + i;
+            cache.upsert_inode_and_inc_lookup(sample_stat(ino, 64), 1, Duration::from_secs(30), 1);
+            let b = cache.inode_barrier(ino);
+            let _r = b.read().await;
+            drop(_r);
+            drop(b);
+        }
+
+        // ZERO `InodeCold` allocations must remain across all 50,000 inodes!
+        assert_eq!(
+            cache.cached_cold_inode_count(),
+            0,
+            "inode_barrier must NEVER leak Box<InodeCold> on cached inodes"
+        );
+        // Live barriers must be literally 0 once guards drop, and amortized dead-Weak pruning
+        // keeps table size tiny even BEFORE an explicit `prune_idle_barriers()` sweep.
+        assert_eq!(cache.live_barrier_count(), 0);
+        let pre_prune = cache.detached_barrier_count();
+        assert!(
+            pre_prune <= META_CACHE_SHARDS * (BARRIER_PRUNE_MIN_OPS as usize + 2),
+            "amortized weak-barrier pruning failed: {pre_prune} entries left after 50k inodes"
+        );
+        cache.prune_idle_barriers();
+        assert_eq!(
+            cache.detached_barrier_count(),
+            0,
+            "barrier table must return to 0 entries after prune"
+        );
+
+        // `complete_dirs` must stay strictly bounded under per-shard cap even when marking
+        // 4× cap unique directories complete (both single-shard and multi-shard).
+        let cap_per_shard = cache.complete_dirs_cap_per_shard();
+        let total_cap = cap_per_shard * META_CACHE_SHARDS;
+        for i in 1..=(cap_per_shard * 4) as u64 {
+            // Multiples of 64 all land on shard 0.
+            cache.mark_dir_complete_with_ttl(i * 64, Duration::from_secs(60));
+        }
+        assert!(
+            cache.complete_dir_count() <= cap_per_shard,
+            "shard 0 complete_dirs {} exceeded per-shard cap {cap_per_shard}",
+            cache.complete_dir_count()
+        );
+        for i in 1..=(total_cap * 2) as u64 {
+            cache.seed_empty_complete_dir(500_000 + i, Duration::from_secs(60));
+        }
+        assert!(
+            cache.complete_dir_count() <= total_cap,
+            "total complete_dirs {} exceeded total cap {total_cap}",
+            cache.complete_dir_count()
+        );
+    }
+
+    #[test]
+    fn meta_cache_maintenance_compacts_flushed_cold_and_try_release_unless_discard() {
+        let cache = MetaCache::new(MetaCacheConfig::default());
+        let ino = 4242u64;
+        cache.upsert_inode_and_inc_lookup(sample_stat(ino, 0), 1, Duration::from_secs(30), 1);
+
+        // Open, write, release: cold stays alive while DataEngine still holds dirty data.
+        cache.note_open_mode_with_fh(ino, true, OpenIoMode::Cached, None, true);
+        cache.note_local_write(ino, 4096, 999_000);
+        cache.note_release_mode_with_fh(ino, true, OpenIoMode::Cached, true);
+        assert!(cache.get_inode_any(ino).unwrap().has_cold());
+
+        // While still dirty, maintenance MUST keep `local_size` / `cold`.
+        let r1 = cache.run_maintenance(|id| id == ino);
+        assert_eq!(r1.compacted_cold, 0);
+        assert_eq!(r1.cold_inodes, 1);
+
+        // Once flushed (`is_dirty == false`), maintenance folds `local_size`/`local_mtime_ns`
+        // into `stat` and drops `Box<InodeCold>` back to `None` while preserving effective stat!
+        let r2 = cache.run_maintenance(|_| false);
+        assert_eq!(r2.compacted_cold, 1);
+        assert_eq!(r2.cold_inodes, 0);
+        let after = cache.get_inode_any(ino).unwrap();
+        assert!(!after.has_cold(), "flushed closed inode must free Box<InodeCold>");
+        let eff = after.effective_compact_stat();
+        assert_eq!(eff.size, 4096);
+        assert_eq!(eff.mtime_ns, 999_000);
+
+        // `try_note_release_mode_with_fh_unless_discard` refuses mutation when last open
+        // handle on an `unlinked_open` inode would trigger `meta_discard`.
+        let unlinked_ino = 4243u64;
+        cache.upsert_inode(sample_stat(unlinked_ino, 128), 1, Duration::from_secs(30));
+        cache.note_open_mode_with_fh(unlinked_ino, false, OpenIoMode::Cached, None, true);
+        assert!(cache.mark_unlinked(unlinked_ino));
+        assert!(
+            cache
+                .try_note_release_mode_with_fh_unless_discard(
+                    unlinked_ino,
+                    false,
+                    OpenIoMode::Cached,
+                    true,
+                )
+                .is_none(),
+            "last release of unlinked_open inode must return None without mutating counts"
+        );
+        assert!(cache.is_unlinked_open(unlinked_ino));
+        assert!(cache.has_open_handles(unlinked_ino));
+        // Normal async release still observes `meta_discard == true` and clears state cleanly.
+        assert_eq!(
+            cache.note_release_mode_with_fh(unlinked_ino, false, OpenIoMode::Cached, true),
+            (0, 0, true, None)
+        );
+    }
+
+    #[test]
+    fn recent_local_mutations_is_monotonic_bounded_and_pruned_by_maintenance() {
+        let cache = MetaCache::new(MetaCacheConfig::default());
+        let ino = 8197u64;
+        assert_eq!(cache.last_local_mutation_seq(ino), 0);
+
+        // Monotonic max: out-of-order lower seq must never regress a higher recorded seq.
+        cache.record_local_mutation_seq(ino, 10);
+        assert_eq!(cache.last_local_mutation_seq(ino), 10);
+        cache.record_local_mutation_seq(ino, 5);
+        assert_eq!(cache.last_local_mutation_seq(ino), 10);
+        cache.record_local_mutation_seq(ino, 11);
+        assert_eq!(cache.last_local_mutation_seq(ino), 11);
+
+        // In-flight local mutation refcounting nests cleanly and resets to 0.
+        assert!(!cache.has_inflight_local_mutation(ino));
+        cache.begin_inflight_local_mutation(ino);
+        cache.begin_inflight_local_mutation(ino);
+        assert!(cache.has_inflight_local_mutation(ino));
+        cache.end_inflight_local_mutation(ino);
+        assert!(cache.has_inflight_local_mutation(ino));
+        cache.end_inflight_local_mutation(ino);
+        assert!(!cache.has_inflight_local_mutation(ino));
+
+        // Maintenance prunes entries older than 30s while keeping fresh ones.
+        let fresh_ino = ino + META_CACHE_SHARDS as u64;
+        cache.record_local_mutation_seq(fresh_ino, 12);
+        cache.backdate_local_mutation_for_test(ino, Duration::from_secs(31));
+        cache.run_maintenance(|_| false);
+        assert_eq!(cache.last_local_mutation_seq(ino), 0);
+        assert_eq!(cache.last_local_mutation_seq(fresh_ino), 12);
+
+        // Hard cap per shard (2048): inserting 3000 distinct inodes in shard 0 keeps len <= cap
+        // and retains the newest (highest-seq) entries.
+        for i in 1..=3000u64 {
+            let s0_ino = i * (META_CACHE_SHARDS as u64);
+            cache.record_local_mutation_seq(s0_ino, 100 + i);
+        }
+        assert!(
+            cache.recent_local_mutations_shard_len(0) <= RECENT_LOCAL_MUTATION_CAP_PER_SHARD,
+            "shard 0 len {} exceeded cap {RECENT_LOCAL_MUTATION_CAP_PER_SHARD}",
+            cache.recent_local_mutations_shard_len(0)
+        );
+        assert_eq!(
+            cache.last_local_mutation_seq(3000 * META_CACHE_SHARDS as u64),
+            3100,
+            "newest mutated inode must be retained after cap eviction"
+        );
+    }
+
+    #[test]
+    fn proactive_dentry_reclaim_enforces_all_safety_gates_clears_complete_dirs_and_handles_huge_dir_ring()
+    {
+        let cache = MetaCache::new(MetaCacheConfig::default());
+        let root = 1u64;
+        let dir = 10u64;
+        cache.upsert_inode_and_inc_lookup(sample_dir_stat(root, 3, 100), 1, Duration::from_secs(30), 1);
+        cache.upsert_inode_and_inc_lookup(sample_dir_stat(dir, 3, 100), 1, Duration::from_secs(30), 1);
+        cache.put_child(root, "d".to_owned(), dir, Duration::from_secs(30));
+
+        // 1. Cold eligible regular file (ino=100)
+        cache.upsert_inode_and_inc_lookup(sample_stat(100, 128), 1, Duration::from_secs(30), 1);
+        cache.put_child(dir, "cold_file".to_owned(), 100, Duration::from_secs(30));
+        cache.backdate_inode_activity_for_test(100, Duration::from_secs(60));
+
+        // 2. Young/hot regular file (ino=101, NOT backdated -> age < 30s)
+        cache.upsert_inode_and_inc_lookup(sample_stat(101, 128), 1, Duration::from_secs(30), 1);
+        cache.put_child(dir, "hot_file".to_owned(), 101, Duration::from_secs(30));
+
+        // 3. Subdirectory (ino=102, backdated 60s -> MUST NEVER be reclaimed)
+        cache.upsert_inode_and_inc_lookup(sample_dir_stat(102, 2, 100), 1, Duration::from_secs(30), 1);
+        cache.put_child(dir, "sub_dir".to_owned(), 102, Duration::from_secs(30));
+        cache.backdate_inode_activity_for_test(102, Duration::from_secs(60));
+
+        // 4. Symlink (ino=103, backdated 60s -> MUST NEVER be reclaimed)
+        let sym_stat = FileStat {
+            ino: 103,
+            kind: "symlink".to_owned(),
+            size: 8,
+            mode: libc::S_IFLNK | 0o777,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            atime_ns: 100,
+            mtime_ns: 100,
+            ctime_ns: 100,
+            blocks: Some(0),
+            rdev: 0,
+            xattr_hint: XATTR_HINT_NONE,
+        };
+        cache.upsert_inode_and_inc_lookup(sym_stat, 1, Duration::from_secs(30), 1);
+        cache.put_child(dir, "sym".to_owned(), 103, Duration::from_secs(30));
+        cache.backdate_inode_activity_for_test(103, Duration::from_secs(60));
+
+        // 5. Hard-linked regular file (ino=104, nlink=2, backdated 60s -> skipped)
+        let mut hl_stat = sample_stat(104, 128);
+        hl_stat.nlink = 2;
+        cache.upsert_inode_and_inc_lookup(hl_stat, 1, Duration::from_secs(30), 1);
+        cache.put_child(dir, "hardlink".to_owned(), 104, Duration::from_secs(30));
+        cache.backdate_inode_activity_for_test(104, Duration::from_secs(60));
+
+        // 6. Open regular file (ino=105, open_handles=1, backdated 60s -> skipped)
+        cache.upsert_inode_and_inc_lookup(sample_stat(105, 128), 1, Duration::from_secs(30), 1);
+        cache.put_child(dir, "open_file".to_owned(), 105, Duration::from_secs(30));
+        cache.note_open_mode_with_fh(105, false, OpenIoMode::Cached, None, true);
+        cache.backdate_inode_activity_for_test(105, Duration::from_secs(60));
+
+        // 7. Unlinked-open regular file (ino=106, backdated 60s -> skipped)
+        cache.upsert_inode_and_inc_lookup(sample_stat(106, 128), 1, Duration::from_secs(30), 1);
+        cache.put_child(dir, "unlinked_open".to_owned(), 106, Duration::from_secs(30));
+        cache.note_open_mode_with_fh(106, false, OpenIoMode::Cached, None, true);
+        cache.mark_unlinked(106);
+        cache.backdate_inode_activity_for_test(106, Duration::from_secs(60));
+
+        // 8. Dirty regular file (ino=107, is_dirty(107)==true, backdated 60s -> skipped)
+        cache.upsert_inode_and_inc_lookup(sample_stat(107, 128), 1, Duration::from_secs(30), 1);
+        cache.put_child(dir, "dirty_file".to_owned(), 107, Duration::from_secs(30));
+        cache.backdate_inode_activity_for_test(107, Duration::from_secs(60));
+
+        // 9. Name replaced with a directory (ino=108 recorded in reclaim ring, then replaced
+        //    under the same name by directory ino=109 -> MUST NEVER reclaim replaced name!)
+        cache.upsert_inode_and_inc_lookup(sample_stat(108, 128), 1, Duration::from_secs(30), 1);
+        cache.record_file_dentry_for_reclaim(dir, 108, "replaced");
+        cache.backdate_inode_activity_for_test(108, Duration::from_secs(60));
+        cache.upsert_inode_and_inc_lookup(sample_dir_stat(109, 2, 100), 1, Duration::from_secs(30), 1);
+        cache.put_child(dir, "replaced".to_owned(), 109, Duration::from_secs(30));
+
+        // Mark `dir` complete before reclaim to verify `complete_dirs` is cleared on reclaim!
+        cache.mark_dir_complete_with_ttl(dir, Duration::from_secs(60));
+        assert!(cache.is_dir_complete(dir));
+        assert_eq!(cache.pinned_inode_count(), 12);
+
+        let batch = cache.collect_proactive_dentry_reclaims(
+            root,
+            1, // soft_cap=1 -> excess=11
+            Duration::from_secs(30),
+            64,
+            |ino| ino == 107,
+        );
+        assert_eq!(
+            batch.len(),
+            1,
+            "ONLY cold clean closed regular file ino=100 should pass all safety gates, got {batch:?}"
+        );
+        assert_eq!(batch[0].parent_ino, dir);
+        assert_eq!(batch[0].child_ino, 100);
+        assert_eq!(batch[0].name.as_ref(), "cold_file");
+
+        // `dir` MUST NO LONGER be marked complete (otherwise lookup_child_complete would
+        // return false ENOENT for `cold_file`!).
+        assert!(
+            !cache.is_dir_complete(dir),
+            "reclaiming a live child from dir_shards.children MUST clear complete_dirs for parent"
+        );
+        assert_eq!(
+            cache.lookup_child_complete(dir, "cold_file"),
+            (DirLookupResult::Miss, false)
+        );
+        // Replaced directory mapping under `replaced` MUST still be intact!
+        assert_eq!(cache.lookup_child(dir, "replaced"), DirLookupResult::Hit(109));
+
+        // Simulate kernel FUSE_FORGET for ino=100 -> pinned_inode_count decrements cleanly!
+        cache.dec_lookup(100, 1);
+        assert_eq!(cache.pinned_inode_count(), 11);
+
+        // Single-huge-directory eviction blind-spot test:
+        // Small `max_dir_entries = 1024` => per-shard dir cap is 64, while 500 pinned files are
+        // inserted into ONE parent dir `ino=64`. Evicted entries MUST spill into `reclaim_ring`
+        // and STILL be reclaimed even after eviction from `dir_shards.children`!
+        let huge_cache = MetaCache::new(MetaCacheConfig {
+            max_inodes: 4_096,
+            max_dir_entries: 1_024,
+            ..Default::default()
+        });
+        let big_parent = 64u64;
+        huge_cache.upsert_inode_and_inc_lookup(
+            sample_dir_stat(big_parent, 2, 100),
+            1,
+            Duration::from_secs(30),
+            1,
+        );
+        for i in 0..500u64 {
+            let ino = 10_000 + i;
+            huge_cache.upsert_inode_and_inc_lookup(
+                sample_stat(ino, 64),
+                1,
+                Duration::from_secs(30),
+                1,
+            );
+            let name = format!("f_{i:04}");
+            huge_cache.put_child_tracking_eviction(big_parent, name, ino, Duration::from_secs(30));
+            huge_cache.backdate_inode_activity_for_test(ino, Duration::from_secs(60));
+        }
+        assert!(
+            huge_cache.total_dir_entry_count() < 500,
+            "single huge directory must have triggered dir_shards eviction"
+        );
+        assert!(
+            huge_cache.reclaim_ring_len() > 0,
+            "evicted regular-file dentries must be captured in reclaim_ring"
+        );
+        let reclaimed = huge_cache.collect_proactive_dentry_reclaims(
+            1,
+            64, // cap=64 -> excess > 400
+            Duration::from_secs(30),
+            500,
+            |_| false,
+        );
+        assert!(
+            reclaimed.len() >= 400,
+            "reclaim_ring + dir_shards must reclaim cold files even from a single huge dir, got {}",
+            reclaimed.len()
+        );
+        for r in &reclaimed {
+            huge_cache.dec_lookup(r.child_ino, 1);
+        }
+        assert!(huge_cache.pinned_inode_count() <= 105);
+
+        // Maintenance prunes dead entries from reclaim_ring and shrinks sparse inner/outer maps.
+        let report = huge_cache.run_maintenance(|_| false);
+        assert_eq!(report.pinned_inodes, huge_cache.pinned_inode_count());
+        assert_eq!(report.dir_entries, huge_cache.total_dir_entry_count());
     }
 }

@@ -380,12 +380,10 @@ pub(super) fn respond(
             .map(|item| item.data.len() as u64)
             .sum();
         let _dedup = crate::DedupGuard::new(state, user.uid, 0, inbound);
+        let targets = inodes(&request.body, state.max_body)?;
+        state.prefetch_inodes_faultable(&targets)?;
         if strict_claims_active(state)? {
-            let targets = inodes(&request.body, state.max_body)?;
-            {
-                let fs = state.fs.lock()?;
-                transport_claim_gate(state, &fs, user, &targets)?;
-            }
+            state.fs_read_faultable(|fs| transport_claim_gate(state, fs, user, &targets))?;
         }
         let mut acquire = || {
             if wait_deadline.is_some() {
@@ -456,12 +454,10 @@ pub(super) fn respond_peer_pack(
     }
     let commit: peer_write::PagePackCommit = serde_json::from_slice(body)?;
     writes.verify_page_pack(&commit)?;
+    let targets: Vec<u64> = commit.writes.iter().map(|item| item.ino).collect();
+    state.prefetch_inodes_faultable(&targets)?;
     if strict_claims_active(state)? {
-        let targets: Vec<u64> = commit.writes.iter().map(|item| item.ino).collect();
-        {
-            let fs = state.fs.lock()?;
-            transport_claim_gate(state, &fs, user, &targets)?;
-        }
+        state.fs_read_faultable(|fs| transport_claim_gate(state, fs, user, &targets))?;
     }
     let (stored_pack, first_page) = commit.receipt.stored_pack();
     let mut reply = Reply::new(commit.writes.len())?;

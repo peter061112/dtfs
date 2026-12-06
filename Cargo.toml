@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/core", "crates/server", "crates/client", "crates/clientd", "crates/fuse", "crates/s3", "crates/cli", "crates/csi", "crates/csi-operator", "crates/gitworktree", "crates/gitcache", "crates/kep-exporter"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.1-rc1"
 edition = "2021"
 license = "Apache-2.0"
 rust-version = "1.85"

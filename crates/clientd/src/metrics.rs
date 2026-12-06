@@ -35,6 +35,7 @@ pub struct Metrics {
     pub stale_digest_reuploads_total: AtomicU64,
     pub enoent_commit_retries_total: AtomicU64,
     pub enoent_commit_drops_total: AtomicU64,
+    pub writeback_permanent_errors_total: AtomicU64,
     pub bos_read_throttle_ms_total: AtomicU64,
     pub bos_write_throttle_ms_total: AtomicU64,
 
@@ -87,6 +88,10 @@ impl Metrics {
             ("dtfs_clientd_stale_digest_reuploads_total", &self.stale_digest_reuploads_total),
             ("dtfs_clientd_enoent_commit_retries_total", &self.enoent_commit_retries_total),
             ("dtfs_clientd_enoent_commit_drops_total", &self.enoent_commit_drops_total),
+            (
+                "dtfs_clientd_writeback_permanent_errors_total",
+                &self.writeback_permanent_errors_total,
+            ),
             ("dtfs_clientd_bos_read_throttle_ms_total", &self.bos_read_throttle_ms_total),
             ("dtfs_clientd_bos_write_throttle_ms_total", &self.bos_write_throttle_ms_total),
         ];

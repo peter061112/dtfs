@@ -1,12 +1,30 @@
-# DTFS — 面向高强度 CI 与 Bazel 的分布式临时文件系统
+# DTFS — 面向高强度 CI、Bazel 与百亿小文件的分布式极速文件系统
 
-**DTFS** 是采用 **Rust** 与 **Linux C 内核模块**（Linux 6.8+）构建的高性能分布式临时文件系统，面向高并发 CI/CD 构建、大规模 Monorepo 以及基于 S3 兼容对象存储的弹性计算节点。
+**DTFS**（**Distributed Turbo Filesystem**，分布式极速文件系统）是采用 **Rust** 与 **Linux C 内核模块**（Linux 6.8+）构建的高性能分布式文件系统，面向高并发 CI/CD 构建、大规模 Monorepo、百亿级小文件冷数据以及基于 S3 兼容对象存储的弹性计算节点。
 
 > [English README](README.md) ·
+> **[多 Pod FUSE v2 长稳写入测试报告（8h+ / 1,090 万小文件零错）](docs/multi-pod-fuse-stability-report.md)** ·
 > [快速上手与使用指南](docs/getting-started.md) ·
 > [Lazy `user.sha256` 特性优化 Bazel 启动详解](docs/lazy-sha256-bazel-optimization.md) ·
 > [系统架构说明](docs/architecture.md) ·
 > [配置与参数参考](docs/configuration.md)
+
+---
+
+## 多 Pod FUSE v2 长稳写入测试报告（`v0.2.1-rc1`）
+
+DTFS `v0.2.1-rc1` 已完成 **5 节点 / 8 并发 FUSE v2 挂载**（3 个多容器 Kubernetes Pod 共 6 路并发挂载 + 2 台独立宿主机挂载）连续 **`8 小时 03 分 20 秒`（`29,000s`）** 不间断高强度小文件写入与跨节点一致性压测验收：
+
+| 验收维度 | 实测结果 |
+| --- | --- |
+| **持续时长与规模** | 连续 **`8h 03m 20s`** 无中断 · **5 节点 / 8 并发 FUSE v2 挂载**（3 个 K8s Pod + 2 宿主机） |
+| **小文件写入与校验** | 累计创建 **`10,908,872`** 小文件 · CRC 校验读 **`6,231,346`** 次 · `rename` **`1,556,313`** 次 · `unlink` **`1,364,244`** 次 |
+| **跨 Pod `SharedCoherent` 一致性** | **`152,072`** 次跨节点读写校验（**`0`** 错误） |
+| **错误与稳定性** | 总错误数 **`0`** · Pod 重启 **`0`** 次 · 服务端 Checkpoint 失败 **`0`** 次 |
+| **10B 冷元数据零锁冷点读** | **`509,226,517`** 次零写锁单 inode 冷点读（`RawPageCache` 命中 `250,142,764` 次，对象存储回源 miss **`0`** 次） |
+| **长稳内存收敛** | 宿主机挂载稳态 **`482.6–492.6 MiB`**（单端主动 dentry 回收 `>263 万` 次）；Pod 容器稳态 **`688–1,173 MiB`** |
+
+完整逐 Pod 实测明细、服务端 `DTFSC003` 检查点指标与缺陷根因治理详见 **[docs/multi-pod-fuse-stability-report.md](docs/multi-pod-fuse-stability-report.md)**。
 
 ---
 
@@ -92,7 +110,8 @@ bazel build //...
 bazel test //...
 ```
 
-详细使用方式与特性原理解析请阅读：
+详细使用方式、稳定性报告与特性原理解析请阅读：
+- [docs/multi-pod-fuse-stability-report.md](docs/multi-pod-fuse-stability-report.md)
 - [docs/getting-started.md](docs/getting-started.md)
 - [docs/lazy-sha256-bazel-optimization.md](docs/lazy-sha256-bazel-optimization.md)
 - [docs/architecture.md](docs/architecture.md)

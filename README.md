@@ -1,15 +1,38 @@
-# DTFS — Distributed Temporary Filesystem for High-Intensity CI & Bazel
+# DTFS — Distributed Turbo Filesystem for High-Intensity CI, Bazel & 10B-Scale Workloads
 
-**DTFS** is a high-performance distributed temporary filesystem built in **Rust**
-and **Linux C kernel modules** (Linux 6.8+), engineered for build-intensive CI
-runners, large monorepos, and Bazel workspaces backed by S3-compatible object
-storage.
+**DTFS** (**Distributed Turbo Filesystem**) is a high-performance distributed
+filesystem built in **Rust** and **Linux C kernel modules** (Linux 6.8+),
+engineered for build-intensive CI runners, large monorepos, Bazel workspaces,
+and 10B-scale small-file workloads backed by S3-compatible object storage.
 
 > [中文文档 / Chinese Overview](README.zh-CN.md) ·
+> **[Multi-Pod FUSE v2 Write Stability Report (8h+ / 10.9M Files)](docs/multi-pod-fuse-stability-report.md)** ·
 > [Getting Started](docs/getting-started.md) ·
 > [Lazy `user.sha256` Bazel Optimization](docs/lazy-sha256-bazel-optimization.md) ·
 > [Architecture](docs/architecture.md) ·
 > [Configuration](docs/configuration.md)
+
+---
+
+## Multi-Pod FUSE v2 Long-Run Write Stability Verification (`v0.2.1-rc1`)
+
+DTFS `v0.2.1-rc1` passed an uninterrupted **8h 03m 20s (`29,000s`) multi-node,
+multi-pod FUSE v2 stability soak** across **5 Linux 6.8 nodes / 8 concurrent
+mounts** (3 multi-container Kubernetes Pods = 6 containers + 2 standalone host
+mounts) backed by the `DTFSC003` 10B cold-metadata engine:
+
+| Metric | Observed Result |
+| --- | --- |
+| **Duration & Scale** | **`8h 03m 20s`** uninterrupted · **5 nodes / 8 concurrent FUSE v2 mounts** (3 K8s Pods + 2 hosts) |
+| **Small Files Created & Verified** | **`10,908,872`** created · **`6,231,346`** CRC-verified reads · **`1,556,313`** renames · **`1,364,244`** unlinks |
+| **Cross-Pod `SharedCoherent` Consistency** | **`152,072`** cross-node verified checks (**`0`** errors) |
+| **Errors & Pod Restarts** | **`0`** total POSIX/I/O/integrity errors · **`0`** Pod restarts · **`0`** checkpoint failures |
+| **Zero-Lock Cold Point-Reads** | **`509,226,517`** point-reads (`250,142,764` `RawPageCache` hits · **`0`** object-storage fault misses) |
+| **Steady Client RSS** | **`482.6–492.6 MiB`** on standalone mounts (`>2.63M` proactive dentry reclaims/node); **`688–1,173 MiB`** per Pod container |
+
+See the full per-Pod metrics, server `DTFSC003` checkpoint telemetry, and
+hardening breakdown in
+**[docs/multi-pod-fuse-stability-report.md](docs/multi-pod-fuse-stability-report.md)**.
 
 ---
 
@@ -148,7 +171,7 @@ Read the complete design, consistency protocol, and full benchmark tables in
 | `bpf/` | Optional eBPF syscall tracepoint observer and Prometheus agent |
 | `bazel/` | Pure Starlark Bazel build rules (`rust_toolchain.bzl`, `cargo_vendor.bzl`, `cargo.bzl`, `kernel.bzl`) |
 | `config/` | Example server JSON configurations (local, S3, multi-bucket S3, performance) |
-| `docs/` | User guide, lazy SHA-256 Bazel optimization deep dive, architecture, and configuration reference |
+| `docs/` | Multi-pod FUSE stability report, user guide, lazy SHA-256 Bazel optimization deep dive, architecture, and configuration reference |
 
 ---
 

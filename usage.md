@@ -1,6 +1,6 @@
 # DTFS Usage Reference
 
-DTFS is a high-performance distributed temporary filesystem designed for
+DTFS (Distributed Turbo Filesystem) is a high-performance distributed filesystem designed for
 build-intensive CI/CD workloads, Bazel monorepos, and ephemeral compute nodes.
 
 ## Server Startup
